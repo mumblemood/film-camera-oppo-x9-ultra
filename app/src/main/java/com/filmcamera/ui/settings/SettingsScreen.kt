@@ -36,6 +36,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.filmcamera.R
 import com.filmcamera.data.Prefs
 import com.filmcamera.domain.GridType
@@ -83,7 +84,7 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
             .padding(top = topSystemInset()),
     ) {
         IosTopBar(onBack = onBack, backDescription = stringResource(R.string.settings_title)) {
-            Text(stringResource(R.string.settings_title), fontFamily = displayFont, color = Color.White)
+            Text(stringResource(R.string.settings_title), fontFamily = displayFont, color = Color.White, fontSize = 28.sp)
         }
 
         Column(
@@ -158,11 +159,6 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
                 }
             }
 
-            val status = remember { Prefs.lastExportStatus }
-            if (status.isNotEmpty()) {
-                Text("RAW export: $status", color = Muted55, style = FilmTokens.CaptionStyle,
-                    modifier = Modifier.padding(horizontal = 16.dp))
-            }
             Box(modifier = Modifier.padding(bottom = bottomSystemInset()))
         }
     }

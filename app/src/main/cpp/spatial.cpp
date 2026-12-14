@@ -83,7 +83,13 @@ void firRows(int y0, int y1, void* vctx) {
 
 void firChannel(const Image3& in, Image3& out, int c, float sigma) {
   if (sigma <= 0.f) {  // copy channel
-    for (size_t i = 0; i < (size_t)in.w * in.h; ++i) out.px[i * 3 + c] = in.px[i * 3 + c];
+    parallelBlocks(in.h, [&](int y0, int y1) {
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < in.w; ++x) {
+          size_t i = ((size_t)y * in.w + x) * 3 + c;
+          out.px[i] = in.px[i];
+        }
+    });
     return;
   }
   FirCtx ctx{&in, &out, nullptr, c, gaussianKernel1d(sigma, 3.0f), 0};
@@ -159,6 +165,12 @@ void iirChannel(const Image3& in, Image3& out, int c, float sigma) {
 
 }  // namespace
 
+void parallelBlocks(int h, const std::function<void(int, int)>& fn) {
+  struct Ctx { const std::function<void(int, int)>* fn; };
+  Ctx ctx{&fn};
+  parallelRows(h, [](int y0, int y1, void* v) { (*(Ctx*)v).fn->operator()(y0, y1); }, &ctx);
+}
+
 void parallelRows(int h, void (*fn)(int, int, void*), void* ctx) {
   unsigned nt = std::min(8u, std::thread::hardware_concurrency() ?: 4u);
   if (h < 64 || nt <= 1) { fn(0, h, ctx); return; }
@@ -175,7 +187,13 @@ void gaussianFilter(const Image3& in, Image3& out, const float sigma[3]) {
   for (int c = 0; c < 3; ++c) {
     float s = sigma[c];
     if (s <= 0.f) {
-      for (size_t i = 0; i < (size_t)in.w * in.h; ++i) out.px[i * 3 + c] = in.px[i * 3 + c];
+      parallelBlocks(in.h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y)
+          for (int x = 0; x < in.w; ++x) {
+            size_t i = ((size_t)y * in.w + x) * 3 + c;
+            out.px[i] = in.px[i];
+          }
+      });
     } else if (s >= 3.0f) {
       iirChannel(in, out, c, s);
     } else {
@@ -189,11 +207,14 @@ void exponentialFilter(const Image3& in, Image3& out, const float decay[3]) {
   static const float kAmp[3] = {0.1633f, 0.6496f, 0.1870f};
   static const float kRatio[3] = {0.5360f, 1.5236f, 2.7684f};
   Image3 tmp(in.w, in.h);
-  for (size_t i = 0; i < out.px.size(); ++i) out.px[i] = 0.f;
+  std::fill(out.px.begin(), out.px.end(), 0.f);
   for (int k = 0; k < 3; ++k) {
     float sig[3] = {kRatio[k] * decay[0], kRatio[k] * decay[1], kRatio[k] * decay[2]};
     gaussianFilter(in, tmp, sig);
-    for (size_t i = 0; i < out.px.size(); ++i) out.px[i] += kAmp[k] * tmp.px[i];
+    parallelBlocks(out.h, [&](int y0, int y1) {
+      const size_t rowElems = (size_t)out.w * 3;
+      for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) out.px[i] += kAmp[k] * tmp.px[i];
+    });
   }
 }
 
@@ -202,8 +223,11 @@ void unsharpMask(const Image3& in, Image3& out, float sigma, float amount) {
   Image3 blurred(in.w, in.h);
   float sig[3] = {sigma, sigma, sigma};
   gaussianFilter(in, blurred, sig);
-  for (size_t i = 0; i < in.px.size(); ++i)
-    out.px[i] = in.px[i] + amount * (in.px[i] - blurred.px[i]);
+  parallelBlocks(in.h, [&](int y0, int y1) {
+    const size_t rowElems = (size_t)in.w * 3;
+    for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i)
+      out.px[i] = in.px[i] + amount * (in.px[i] - blurred.px[i]);
+  });
 }
 
 }  // namespace fc

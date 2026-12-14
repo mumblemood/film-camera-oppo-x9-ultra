@@ -107,9 +107,11 @@ bool inflateData(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out) {
 
 void applyPredictor(std::vector<uint16_t>& data, int width, int rows, int predictor) {
   if (predictor != 2) return;
-  for (int y = 0; y < rows; ++y)
-    for (int x = 1; x < width; ++x)
-      data[(size_t)y * width + x] = (uint16_t)(data[(size_t)y * width + x] + data[(size_t)y * width + x - 1]);
+  parallelBlocks(rows, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y)
+      for (int x = 1; x < width; ++x)
+        data[(size_t)y * width + x] = (uint16_t)(data[(size_t)y * width + x] + data[(size_t)y * width + x - 1]);
+  });
 }
 
 }  // namespace

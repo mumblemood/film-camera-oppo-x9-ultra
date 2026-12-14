@@ -104,9 +104,6 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
             // leaving a dangling path that enabled Re-develop on un-developable photos.)
             if (keepDng) Prefs.putDngForUri(applicationContext, uri.toString(), dngPath)
             if (exportDng) {
-                // Copy kept DNG (+sidecar/debug) next to the JPEG for calibration (§13).
-                // Status recorded (never swallowed) — visible in Settings; toast on failure.
-                val results = mutableListOf<String>()
                 val jobs = listOf(
                     dng to "$base.dng",
                     File(dngPath.replace(".dng", ".json")) to "$base.json",
@@ -114,20 +111,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 )
                 for ((srcFile, name) in jobs) {
                     if (!srcFile.exists()) continue
-                    try {
-                        results += "$name=${MediaSaver.saveRawCopy(applicationContext, srcFile, name)}"
-                    } catch (e: Exception) {
-                        results += "$name FAILED ${e.message}"
-                    }
-                }
-                val status = results.joinToString(" | ")
-                Prefs.lastExportStatus = status
-                if (status.contains("FAILED")) {
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        android.widget.Toast.makeText(
-                            applicationContext, "RAW export failed — see Settings", android.widget.Toast.LENGTH_LONG
-                        ).show()
-                    }
+                    runCatching { MediaSaver.saveRawCopy(applicationContext, srcFile, name) }
                 }
             }
             tmpRgb.delete()

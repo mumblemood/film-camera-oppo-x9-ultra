@@ -49,6 +49,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.filmcamera.R
 import com.filmcamera.ui.IosTopBar
 import com.filmcamera.ui.Muted55
@@ -183,7 +184,7 @@ fun RollScreen(
             .padding(top = topSystemInset()),
     ) {
         IosTopBar(onBack = onBack, backDescription = backDesc) {
-            Text(stringResource(R.string.roll_title), fontFamily = FilmTokens.displayFont(), color = Color.White)
+            Text(stringResource(R.string.roll_title), fontFamily = FilmTokens.displayFont(), color = Color.White, fontSize = 28.sp)
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {

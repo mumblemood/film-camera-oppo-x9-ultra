@@ -83,12 +83,23 @@ float interpClamp(float x, const float* xs, const float* ys, int n) {
 void blurPlaneInPlace(std::vector<float>& plane, int w, int h, float sigma) {
   if (sigma <= 0.f || w <= 0 || h <= 0) return;
   Image3 img(w, h);
-  for (int c = 0; c < 3; ++c)
-    for (size_t i = 0; i < plane.size(); ++i) img.px[i * 3 + c] = plane[i];  // replicate: blur is per-channel identical
+  parallelBlocks(h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < w; ++x) {
+        const size_t p = (size_t)y * w + x;
+        for (int c = 0; c < 3; ++c) img.px[p * 3 + c] = plane[p];  // replicate: blur is per-channel identical
+      }
+  });
   Image3 out(w, h);
   float sig[3] = {sigma, sigma, sigma};
   gaussianFilter(img, out, sig);
-  for (size_t i = 0; i < plane.size(); ++i) plane[i] = out.px[i * 3];
+  parallelBlocks(h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < w; ++x) {
+        const size_t p = (size_t)y * w + x;
+        plane[p] = out.px[p * 3];
+      }
+  });
 }
 
 }  // namespace
@@ -120,10 +131,22 @@ void applyGrain(Image3& cmy, float pixelSizeUm, const Pack& pack,
       float dmax = densityMaxCurve[c] + densityMin[c];
       float nPpp = pixelArea / (F[55] * F[56 + c]);
       std::vector<float> dens(npix), grainPlane(npix);
-      for (size_t i = 0; i < npix; ++i) dens[i] = cmy.px[i * 3 + c] + densityMin[c];
+      parallelBlocks(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y)
+          for (int x = 0; x < w; ++x) {
+            const size_t p = (size_t)y * w + x;
+            dens[p] = cmy.px[p * 3 + c] + densityMin[c];
+          }
+      });
       layerParticleModel(dens.data(), grainPlane.data(), npix, dmax, nPpp, uniformity[c],
                          (uint64_t)(c), 0.f);
-      for (size_t i = 0; i < npix; ++i) out.px[i * 3 + c] = grainPlane[i] - densityMin[c];
+      parallelBlocks(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y)
+          for (int x = 0; x < w; ++x) {
+            const size_t p = (size_t)y * w + x;
+            out.px[p * 3 + c] = grainPlane[p] - densityMin[c];
+          }
+      });
     }
     if (F[68] > 0.4f) {  // grain.blur (reference: applies if sigma_blur_pixel > 0.4)
       float sig[3] = {F[68], F[68], F[68]};

@@ -4,6 +4,7 @@
 // 3-Gaussian exponential mixture (fast_exponential_filter fits).
 // Images are interleaved RGB float32, row-major, size w*h*3.
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace fc {
@@ -20,6 +21,9 @@ struct Image3 {
 
 // Run fn(rowBegin,rowEnd) over output rows in parallel (threads capped at 8).
 void parallelRows(int h, void (*fn)(int, int, void*), void* ctx);
+
+// Same row partitioning over a std::function (executed synchronously before return).
+void parallelBlocks(int h, const std::function<void(int, int)>& fn);
 
 // Separable Gaussian, per-channel sigma[3] (px). Dispatch matches reference:
 // sigma<3 -> FIR (truncate=3.0, reflect edges); sigma>=3 -> YVV IIR (replicate edges).

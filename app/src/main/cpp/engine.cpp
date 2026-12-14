@@ -112,12 +112,16 @@ void boostHighlights(Image3& img, float boostEv, float boostRange, float protect
   float k = (std::pow(2.f, boostEv) - 1.f) / denom;
   float scale = k * maxRaw;
   float invMax = 1.f / maxRaw;
-  for (float& v : img.px) {
-    if (v > rawX0) {
-      float dx = (v - rawX0) * invMax;
-      v += scale * (std::exp(a * dx) - a * dx - 1.f);
+  parallelBlocks(img.h, [&](int y0, int y1) {
+    const size_t rowElems = (size_t)img.w * 3;
+    for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) {
+      float& v = img.px[i];
+      if (v > rawX0) {
+        float dx = (v - rawX0) * invMax;
+        v += scale * (std::exp(a * dx) - a * dx - 1.f);
+      }
     }
-  }
+  });
 }
 
 void applyHalation(Image3& img, float pixelSizeUm, const Pack& p) {
@@ -135,11 +139,15 @@ void applyHalation(Image3& img, float pixelSizeUm, const Pack& p) {
     Image3 core(img.w, img.h), tail(img.w, img.h);
     gaussianFilter(img, core, sigmaCore);
     exponentialFilter(img, tail, lambdaTail);
-    for (size_t i = 0; i < img.px.size(); ++i) {
-      int c = (int)(i % 3);
-      float scattered = (1.f - wS[c]) * core.px[i] + wS[c] * tail.px[i];
-      img.px[i] = (1.f - sAmount) * img.px[i] + sAmount * scattered;
-    }
+    parallelBlocks(img.h, [&](int y0, int y1) {
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < img.w; ++x)
+          for (int c = 0; c < 3; ++c) {
+            size_t i = ((size_t)y * img.w + x) * 3 + c;
+            float scattered = (1.f - wS[c]) * core.px[i] + wS[c] * tail.px[i];
+            img.px[i] = (1.f - sAmount) * img.px[i] + sAmount * scattered;
+          }
+    });
   }
   float hAmount = F[42], hScale = F[43];
   float aTot[3] = {F[44] * hAmount, F[45] * hAmount, F[46] * hAmount};
@@ -158,14 +166,21 @@ void applyHalation(Image3& img, float pixelSizeUm, const Pack& p) {
       float sk = std::sqrt((float)(k + 1));
       float sig[3] = {sigmaH[0] * sk, sigmaH[1] * sk, sigmaH[2] * sk};
       gaussianFilter(img, tmp, sig);
-      for (size_t i = 0; i < img.px.size(); ++i) blurAcc.px[i] += wgt[k] * tmp.px[i];
+      parallelBlocks(img.h, [&](int y0, int y1) {
+        const size_t rowElems = (size_t)img.w * 3;
+        for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) blurAcc.px[i] += wgt[k] * tmp.px[i];
+      });
     }
     bool renorm = F[52] > 0.5f;
-    for (size_t i = 0; i < img.px.size(); ++i) {
-      int c = (int)(i % 3);
-      float v = img.px[i] + aTot[c] * blurAcc.px[i];
-      img.px[i] = renorm ? v / (1.f + aTot[c]) : v;
-    }
+    parallelBlocks(img.h, [&](int y0, int y1) {
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < img.w; ++x)
+          for (int c = 0; c < 3; ++c) {
+            size_t i = ((size_t)y * img.w + x) * 3 + c;
+            float v = img.px[i] + aTot[c] * blurAcc.px[i];
+            img.px[i] = renorm ? v / (1.f + aTot[c]) : v;
+          }
+    });
   }
 }
 
@@ -234,7 +249,10 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
   // Keep it here: applying EV at the print stage fights auto print-exposure and
   // clips whites (pink highlights). Reference film_ev stays 0 (box speed).
   float exposureScale = std::pow(2.f, -prm.appliedAeBiasEv) * prm.kDevice * std::pow(2.f, prm.filmEv);
-  for (float& v : img.px) v *= exposureScale;
+  parallelBlocks(img.h, [&](int y0, int y1) {
+    const size_t rowElems = (size_t)img.w * 3;
+    for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) img.px[i] *= exposureScale;
+  });
 
   if (!neutral) {
   // LUT-A: log10 axes -> linear layer raw
@@ -264,7 +282,10 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
   // B/W filming exposure correction (Path P scalar from bake; 1.0 for negatives).
   // Reference order in filming.expose: halation -> x correction -> log10.
   if (pack.filmingFactor != 1.0f)
-    for (float& v : img.px) v *= pack.filmingFactor;
+    parallelBlocks(img.h, [&](int y0, int y1) {
+      const size_t rowElems = (size_t)img.w * 3;
+      for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) img.px[i] *= pack.filmingFactor;
+    });
   progress(0.40f);
   stageMean("halation+filmingF", img);
 
@@ -324,9 +345,15 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
       gaussianFilter(corr, gBlur, sigG);
       float sigE[3] = {tailPx, tailPx, tailPx};
       exponentialFilter(corr, eBlur, sigE);
-      for (size_t i = 0; i < corr.px.size(); ++i) corr.px[i] = (1.f - tw) * gBlur.px[i] + tw * eBlur.px[i];
+      parallelBlocks(corr.h, [&](int y0, int y1) {
+        const size_t rowElems = (size_t)corr.w * 3;
+        for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) corr.px[i] = (1.f - tw) * gBlur.px[i] + tw * eBlur.px[i];
+      });
     }
-    for (size_t i = 0; i < img.px.size(); ++i) img.px[i] -= corr.px[i];
+    parallelBlocks(img.h, [&](int y0, int y1) {
+      const size_t rowElems = (size_t)img.w * 3;
+      for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) img.px[i] -= corr.px[i];
+    });
   }
   interpCurvesInPlace(img, pack.filmCurves0);
   stageMean("DIR curves0", img);
@@ -351,10 +378,13 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
     // this compensation (they are not part of sceneEv), so they still brighten/darken.
     float factor = prm.autoPrintExposure ? printFactorAt(pack, prm.sceneEv) : 1.f;
     float mul = factor * std::pow(2.f, prm.printExposureCompensationEv);
-    for (size_t i = 0; i < img.px.size(); ++i) {
-      float raw = std::pow(10.f, img.px[i]) * mul;
-      img.px[i] = std::log10(std::max(raw, 0.f) + 1e-10f);
-    }
+    parallelBlocks(img.h, [&](int y0, int y1) {
+      const size_t rowElems = (size_t)img.w * 3;
+      for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) {
+        float raw = std::pow(10.f, img.px[i]) * mul;
+        img.px[i] = std::log10(std::max(raw, 0.f) + 1e-10f);
+      }
+    });
     interpCurvesInPlace(img, pack.paperCurves);
     float plo[3] = {pack.f[8], pack.f[9], pack.f[10]};
     float phi[3] = {pack.f[11], pack.f[12], pack.f[13]};
@@ -371,7 +401,10 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
     Mat3 pp2xyz = proPhotoToXyz();
     float wy0 = pp2xyz[1][0], wy1 = pp2xyz[1][1], wy2 = pp2xyz[1][2];
     float m = pack.f[73], q = pack.f[74];
-    for (size_t i = 0; i + 2 < img.px.size(); i += 3) {
+    parallelBlocks(img.h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y)
+    for (int x = 0; x < img.w; ++x) {
+      const size_t i = ((size_t)y * img.w + x) * 3;
       float Y = wy0 * img.px[i] + wy1 * img.px[i + 1] + wy2 * img.px[i + 2];
       float scaled = m * Y + q;
       // Soft white shoulder instead of hard clip(mY+q,0,1): the hard clip made
@@ -385,6 +418,7 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
       if (Y <= 0.f) s = 0.f;
       img.px[i] *= s; img.px[i + 1] *= s; img.px[i + 2] *= s;
     }
+    });
   }
 
   // Scanner unsharp (reference applies on RGB after conversion; linear ops commute)
@@ -405,21 +439,21 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
   out.write("FCIMG1", 6);
   uint32_t wh[2] = {(uint32_t)ow, (uint32_t)oh};
   out.write((const char*)wh, sizeof(wh));
-  std::vector<uint8_t> row((size_t)ow * 3);
-  for (int y = 0; y < oh; ++y) {
-    for (int x = 0; x < ow; ++x) {
-      const int sx = x;
-      const int sy = y;
-      size_t i = ((size_t)sy * img.w + sx) * 3;
-      std::array<float, 3> in{img.px[i], img.px[i + 1], img.px[i + 2]};
-      auto o = matVec(toGamut, in);
-      row[(size_t)x * 3] = encodeByte(o[0], x, y);
-      row[(size_t)x * 3 + 1] = encodeByte(o[1], x, y);
-      row[(size_t)x * 3 + 2] = encodeByte(o[2], x, y);
-    }
-    out.write((const char*)row.data(), (std::streamsize)row.size());
-    if (!out) return -5;
-  }
+  std::vector<uint8_t> bytes((size_t)ow * oh * 3);
+  parallelBlocks(oh, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < ow; ++x) {
+        const size_t i = ((size_t)y * img.w + x) * 3;
+        std::array<float, 3> in{img.px[i], img.px[i + 1], img.px[i + 2]};
+        auto o = matVec(toGamut, in);
+        const size_t o3 = ((size_t)y * ow + x) * 3;
+        bytes[o3] = encodeByte(o[0], x, y);
+        bytes[o3 + 1] = encodeByte(o[1], x, y);
+        bytes[o3 + 2] = encodeByte(o[2], x, y);
+      }
+  });
+  out.write((const char*)bytes.data(), (std::streamsize)bytes.size());
+  if (!out) return -5;
   out.flush();
   if (!out) return -5;
   progress(1.0f);

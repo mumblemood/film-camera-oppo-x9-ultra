@@ -17,8 +17,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,6 +50,9 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -190,12 +191,8 @@ fun ViewerScreen(
     val currentMeta by produceState<PhotoMeta?>(initialValue = null, currentUri) {
         value = withContext(Dispatchers.IO) { parseMeta(context, currentUri) }
     }
-    var showBars by remember { mutableStateOf(true) }
-    val barsAlpha by animateFloatAsState(
-        targetValue = if (showBars) 1f else 0f,
-        animationSpec = if (reduceMotion) tween(100) else spring(dampingRatio = 0.75f, stiffness = 320f),
-        label = "bars",
-    )
+    var photoZoomed by remember { mutableStateOf(false) }
+    LaunchedEffect(pagerState.currentPage) { photoZoomed = false }
     var showInfo by remember { mutableStateOf(false) }
     var showRedevelop by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -216,12 +213,12 @@ fun ViewerScreen(
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
-                userScrollEnabled = true,
+                userScrollEnabled = !photoZoomed,
             ) { page ->
                 ViewerPage(
                     uri = uris[page],
                     neutralBitmap = if (showingNeutral && neutralUriState == uris[page]) neutralBitmapState else null,
-                    onToggleBars = { showBars = !showBars },
+                    onZoomedChange = { photoZoomed = it },
                     onDismissDown = onBack,
                     reduceMotion = reduceMotion,
                 )
@@ -230,8 +227,7 @@ fun ViewerScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = topSystemInset())
-                    .graphicsLayer { alpha = barsAlpha },
+                    .padding(top = topSystemInset()),
             ) {
                 IosTopBar(
                     onBack = onBack,
@@ -252,16 +248,45 @@ fun ViewerScreen(
                     TopBarTitle(title = dateTitle.ifEmpty { "Photo" }, subtitle = subtitle)
                 }
             }
-        }
-
-        // First-time hold hint
-        if (!Prefs.compareHintShown) {
-            Text(
-                stringResource(R.string.hold_to_compare_hint),
-                color = Muted55, style = FilmTokens.DataTextStyle,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
-                maxLines = 1, softWrap = false,
-            )
+            // Photo info as an in-place panel (not a separate window) so the
+            // immersive system bars stay hidden while it is shown.
+            if (showInfo) {
+                Box(
+                    modifier = Modifier.fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .clickable { showInfo = false },
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                            .background(Color(0xFF1C1C1E))
+                            .clickable(
+                                indication = null,
+                                interactionSource = remember { MutableInteractionSource() },
+                            ) {}
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                    ) {
+                        Box(
+                            Modifier.align(Alignment.CenterHorizontally).padding(bottom = 10.dp)
+                                .size(width = 36.dp, height = 4.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.White.copy(alpha = 0.3f)),
+                        )
+                        val m = currentMeta
+                        InfoRow("Film", m?.film ?: "—")
+                        InfoRow("Engine", m?.engine ?: "—")
+                        InfoRow("Data pack", m?.packHash?.take(12) ?: "—")
+                        InfoRow("Captured", m?.dateMs?.let {
+                            SimpleDateFormat("d MMM yyyy, HH:mm", Locale.US).format(Date(it))
+                        } ?: "—")
+                        InfoRow("Size", if (m != null && m.width > 0) "${m.width} × ${m.height}" else "—")
+                        InfoRow("File", if ((m?.sizeBytes ?: 0) > 0) "${(m!!.sizeBytes / 1024)} KB" else "—")
+                        Box(modifier = Modifier.padding(bottom = bottomSystemInset()))
+                    }
+                }
+            }
         }
 
         // Bottom glass toolbar
@@ -270,7 +295,6 @@ fun ViewerScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = bottomSystemInset() + 12.dp)
-                .graphicsLayer { alpha = barsAlpha }
                 .glass(RoundedCornerShape(24.dp))
                 .height(68.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -325,23 +349,6 @@ fun ViewerScreen(
                 glyph = ToolbarGlyph.DELETE, caption = stringResource(R.string.delete),
                 tint = Color(0xFFFF6B5E), modifier = Modifier.weight(1f),
             ) { showDeleteConfirm = true }
-        }
-    }
-
-    if (showInfo) {
-        ModalBottomSheet(onDismissRequest = { showInfo = false }, containerColor = Color(0xFF1C1C1E)) {
-            val m = currentMeta
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
-                InfoRow("Film", m?.film ?: "—")
-                InfoRow("Engine", m?.engine ?: "—")
-                InfoRow("Data pack", m?.packHash?.take(12) ?: "—")
-                InfoRow("Captured", m?.dateMs?.let {
-                    SimpleDateFormat("d MMM yyyy, HH:mm", Locale.US).format(Date(it))
-                } ?: "—")
-                InfoRow("Size", if (m != null && m.width > 0) "${m.width} × ${m.height}" else "—")
-                InfoRow("File", if ((m?.sizeBytes ?: 0) > 0) "${(m!!.sizeBytes / 1024)} KB" else "—")
-                Box(modifier = Modifier.padding(bottom = bottomSystemInset()))
-            }
         }
     }
 
@@ -476,7 +483,7 @@ private fun CompareButton(
 private fun ViewerPage(
     uri: Uri,
     neutralBitmap: Bitmap? = null,
-    onToggleBars: () -> Unit,
+    onZoomedChange: (Boolean) -> Unit,
     onDismissDown: () -> Unit,
     reduceMotion: Boolean,
 ) {
@@ -492,6 +499,7 @@ private fun ViewerPage(
     val scaleA = remember(uri) { Animatable(1f) }
     val offXA = remember(uri) { Animatable(0f) }
     val offYA = remember(uri) { Animatable(0f) }
+    LaunchedEffect(scaleA.value) { onZoomedChange(scaleA.value > 1.01f) }
     var dismissDy by remember(uri) { mutableStateOf(0f) }
     var dragging by remember(uri) { mutableStateOf(false) }
     var boxW by remember(uri) { mutableStateOf(1) }
@@ -511,22 +519,6 @@ private fun ViewerPage(
         return ox.coerceIn(-maxX, maxX) to oy.coerceIn(-maxY, maxY)
     }
 
-    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
-        val s0 = scaleA.value
-        // At rest, single-finger gestures belong to the pager / dismiss-drag below.
-        if (s0 <= 1.01f && zoomChange == 1f) return@rememberTransformableState
-        val s1 = (s0 * zoomChange).coerceIn(1f, 6f)
-        val ratio = if (s0 > 0f) s1 / s0 else 1f
-        // Zoom about the content center under the accumulated pan, plus finger pan.
-        val ox = offXA.value * ratio + panChange.x
-        val oy = offYA.value * ratio + panChange.y
-        val (cox, coy) = clampedOffsets(s1, ox, oy)
-        scope.launch {
-            scaleA.snapTo(s1)
-            offXA.snapTo(cox)
-            offYA.snapTo(coy)
-        }
-    }
     val animatedDismiss by animateFloatAsState(
         targetValue = if (dragging) dismissDy else 0f,
         animationSpec = if (reduceMotion) tween(100) else spring(dampingRatio = 0.75f, stiffness = 320f),
@@ -539,7 +531,6 @@ private fun ViewerPage(
             .onSizeChanged { boxW = it.width.coerceAtLeast(1); boxH = it.height.coerceAtLeast(1) }
             .pointerInput(uri) {
                 detectTapGestures(
-                    onTap = { onToggleBars() },
                     onDoubleTap = { tap ->
                         scope.launch {
                             val spec = spring<Float>(dampingRatio = 0.85f, stiffness = 320f)
@@ -577,7 +568,57 @@ private fun ViewerPage(
                     },
                 )
             }
-            .transformable(transformState),
+            .pointerInput(uri) {
+                // Two-finger pinch/pan only: single-finger gestures are left alone so
+                // horizontal photo swiping (pager) and vertical dismiss-drag keep working.
+                // At zoom > 1x a single finger pans instead (pager is locked then).
+                awaitPointerEventScope {
+                    var prevCentroid: Offset? = null
+                    var prevDist = 0f
+                    var prevSingle: Offset? = null
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val active = event.changes.filter { it.pressed }
+                        if (active.size >= 2) {
+                            prevSingle = null
+                            val centroid = active.fold(Offset.Zero) { acc, c -> acc + c.position } / active.size.toFloat()
+                            val dist = (active[0].position - active[1].position).getDistance()
+                            val pc = prevCentroid
+                            val pd = prevDist
+                            val s0 = scaleA.value
+                            if (pc != null && pd > 0f && dist > 0f && (s0 > 1.01f || dist != pd)) {
+                                val s1 = (s0 * (dist / pd)).coerceIn(1f, 6f)
+                                val ratio = if (s0 > 0f) s1 / s0 else 1f
+                                val pan = centroid - pc
+                                val (cox, coy) = clampedOffsets(s1, offXA.value * ratio + pan.x, offYA.value * ratio + pan.y)
+                                scaleA.snapTo(s1)
+                                offXA.snapTo(cox)
+                                offYA.snapTo(coy)
+                                event.changes.forEach { it.consume() }
+                            }
+                            prevCentroid = centroid
+                            prevDist = dist
+                        } else if (active.size == 1 && scaleA.value > 1.01f) {
+                            prevCentroid = null
+                            prevDist = 0f
+                            val pos = active[0].position
+                            val pp = prevSingle
+                            if (pp != null) {
+                                val d = pos - pp
+                                val (cox, coy) = clampedOffsets(scaleA.value, offXA.value + d.x, offYA.value + d.y)
+                                offXA.snapTo(cox)
+                                offYA.snapTo(coy)
+                                event.changes.forEach { it.consume() }
+                            }
+                            prevSingle = pos
+                        } else {
+                            prevCentroid = null
+                            prevDist = 0f
+                            prevSingle = null
+                        }
+                    }
+                }
+            },
         contentAlignment = Alignment.Center,
     ) {
         if (bmp != null) {

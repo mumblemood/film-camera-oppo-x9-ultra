@@ -186,7 +186,7 @@ fun IosToggle(
 ) {
     val thumbOffset by animateDpAsState(
         targetValue = if (checked) 22.dp else 2.dp,
-        animationSpec = if (reduceMotion) tween(100) else spring(dampingRatio = 0.75f, stiffness = 420f),
+        animationSpec = if (reduceMotion) tween(100) else spring(dampingRatio = 1f, stiffness = 420f),
         label = "iosToggle",
     )
     Box(
@@ -200,7 +200,7 @@ fun IosToggle(
         Box(
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .offset(x = thumbOffset, y = 2.dp)
+                .offset(x = thumbOffset.coerceIn(2.dp, 22.dp), y = 2.dp)
                 .size(27.dp)
                 .background(Color.White, CircleShape),
         )

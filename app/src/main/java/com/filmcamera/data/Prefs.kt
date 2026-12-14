@@ -19,7 +19,7 @@ object Prefs {
     private lateinit var prefsCached: PrefsImpl
     private class PrefsImpl(val sp: SharedPreferences) {
         var keepDng: Boolean
-            get() = sp.getBoolean("keep_dng", true)
+            get() = sp.getBoolean("keep_dng", false)
             set(v) = sp.edit().putBoolean("keep_dng", v).apply()
         var gamut: Int  // 0=sRGB, 1=Display P3
             get() = sp.getInt("gamut", 0)
@@ -28,11 +28,8 @@ object Prefs {
             get() = sp.getBoolean("haptics", true)
             set(v) = sp.edit().putBoolean("haptics", v).apply()
         var exportDng: Boolean
-            get() = sp.getBoolean("export_dng", true)  // default ON: RAW exported next to JPEGs for calibration
+            get() = sp.getBoolean("export_dng", false)
             set(v) = sp.edit().putBoolean("export_dng", v).apply()
-        var lastExportStatus: String
-            get() = sp.getString("last_export_status", "") ?: ""
-            set(v) = sp.edit().putString("last_export_status", v).apply()
         var grid: String
             get() = sp.getString("grid", "OFF") ?: "OFF"
             set(v) = sp.edit().putString("grid", v).apply()
@@ -54,7 +51,7 @@ object Prefs {
         // Save State (opt-in): when on, session choices (film via lastFilm, EV, lens, zoom)
         // are persisted continuously and restored on next launch. Always persisted itself.
         var saveState: Boolean
-            get() = sp.getBoolean("save_state", false)
+            get() = sp.getBoolean("save_state", true)
             set(v) = sp.edit().putBoolean("save_state", v).apply()
         var sessionEv: Float
             get() = sp.getFloat("session_ev", 0f)
@@ -80,9 +77,6 @@ object Prefs {
     var exportDng: Boolean
         get() = prefsCached.exportDng
         set(v) { prefsCached.exportDng = v }
-    var lastExportStatus: String
-        get() = prefsCached.lastExportStatus
-        set(v) { prefsCached.lastExportStatus = v }
     var grid: String
         get() = prefsCached.grid
         set(v) { prefsCached.grid = v }
