@@ -161,7 +161,7 @@ object MediaSaver {
                 exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "$effMm/1")
             }
             val evNum = kotlin.math.round(evCompensationEv * 100f).toInt()
-            exif.setAttribute(ExifInterface.TAG_EXPOSURE_BIAS_EV, "$evNum/100")
+            exif.setAttribute("ExposureBiasValue", "$evNum/100")
             exif.saveAttributes()
 
             val values = ContentValues().apply {
