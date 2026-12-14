@@ -511,17 +511,15 @@ private fun ViewerPage(
         return ox.coerceIn(-maxX, maxX) to oy.coerceIn(-maxY, maxY)
     }
 
-    val transformState = rememberTransformableState { zoomChange, panChange, centroid ->
+    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
         val s0 = scaleA.value
         // At rest, single-finger gestures belong to the pager / dismiss-drag below.
         if (s0 <= 1.01f && zoomChange == 1f) return@rememberTransformableState
         val s1 = (s0 * zoomChange).coerceIn(1f, 6f)
         val ratio = if (s0 > 0f) s1 / s0 else 1f
-        val cx = boxW / 2f
-        val cy = boxH / 2f
-        // Keep the content point under the pinch centroid stationary, plus finger pan.
-        val ox = (centroid.x - cx) - ((centroid.x - cx) - offXA.value) * ratio + panChange.x
-        val oy = (centroid.y - cy) - ((centroid.y - cy) - offYA.value) * ratio + panChange.y
+        // Zoom about the content center under the accumulated pan, plus finger pan.
+        val ox = offXA.value * ratio + panChange.x
+        val oy = offYA.value * ratio + panChange.y
         val (cox, coy) = clampedOffsets(s1, ox, oy)
         scope.launch {
             scaleA.snapTo(s1)
