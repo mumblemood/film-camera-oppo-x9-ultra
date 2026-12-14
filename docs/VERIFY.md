@@ -1,0 +1,144 @@
+# VERIFY ledger — spec [VERIFY] items
+
+Resolved at M0 (2026-12-13) unless marked OPEN. "Resolved" = checked against
+primary source (pinned reference tree / official Android docs), not assumed.
+
+## Resolved
+| Item | Resolution | Source |
+|---|---|---|
+| Film/paper profile IDs (§9) | `kodak_portra_400`, `kodak_gold_200`, `fujifilm_c200`, `fujifilm_provia_100f`, `kodak_kodachrome_64`; papers `kodak_portra_endura`, `kodak_endura_premier`, `fujifilm_crystal_archive_typeii` | pinned `data/profiles/*.json` |
+| Classic Chrome bases exist (§9) | Both Provia 100F + Kodachrome 64 present ⇒ fit both, keep lower ΔE | pinned tree |
+| Lut topology splits (§3, §8.2) | 3lut = L1→log_e_film, L2→cmy_film, L3→rgb_out; halation@L1, grain@cmy_film w/ d_min=−0.2. See ADR-001 | `builders.py`, `bundle_text.py` |
+| Stage order/math (§5) | Confirmed in `pipeline.py`+stages; halation pre-log10 on linear raw; DIR+grain inside develop | pinned tree |
+| CameraX 1.7 API (§6.1) | 1.7.0; `SessionConfig`+`Preview.setSurfaceProvider`+`awaitInstance`; viewfinder built-in gestures (1.7.0+) | developer.android.com/media/camera/camerax/compose |
+| Compose/M3 versions (§11.2) | compose 1.13.1, material3 1.5.0 stable; camera 1.7.0; work 2.12.0; lifecycle 2.11.1; room 2.8.5 | androidx releases table 2026-12-03 |
+| Halation 5× claim (§9, §13) | Portra preset R-strength 0.015 vs Gold/C200 0.08 ≈ 5.3× | `params_builder._HALATION_PRESETS` |
+| B/W correction factorizability (§8.4) | Stock-constant scalars (m,q from stock curves), not image-adaptive ⇒ keep out of tables | `color_reference.py` |
+| LUT licence (§3/§4) | CC BY-SA 4.0 for profiles/LUTs at this pin (spec text stale) | `SPEKTRAFILM_LICENSE.txt` |
+
+## OPEN — need hardware / desktop build / owner
+| Item | Needed | Blocks |
+|---|---|---|
+| M0 goldens: target-phone DNGs → reference outputs, look sign-off, per-film defaults (§13 Phase 0) | Physical Pixel/Galaxy + charts | M2/M3 exit sign-off |
+| K_device per model; DNG matrix daylight/tungsten (§13) | Grey card + chart on each target model | M8 |
+| OEM RAW purity per device (§15) | Test DNGs per model | M1/M2 |
+| Vulkan/OpenCL availability; foreground-service type for targetSdk (§12) | Target devices + final targetSdk | M5 |
+| AGP/Kotlin exact pins compatible with BOM 2026.11.01 + compileSdk 37.1 (§11.2) | First desktop/Android Studio build (this env: no SDK, aarch64 host — aapt2 is x86_64) | APK build |
+| Scanner white target 235–245/255 per film (§8.4) | Visual tuning vs M0 goldens | M5 |
+| Fuji X RAW+Chrome JPEG pairs for M8 fit (§9) | Fuji X camera, neutral settings | M8 (start collection at M0) |
+| C200 = old emulsion vs 2021+ "Fujifilm 200" (§9) | Owner confirmation | M3 bake choice |
+| Haptic constant names, icon/mono-font licences (§11.3) | SDK docs at build; pick fonts (Roboto Mono/JetBrains Mono) | M6 |
+| darktable module licence (§3) | Only if redistributing darktable outputs/code — goldens for testing only | — |
+| minSdk/targetSdk final (scaffold: 26/36) | Revisit vs CameraX 1.7 + FGS rules at build | M1/M5 |
+
+## Smoke evidence (2026-12-13, Termux aarch64 host)
+- Pure-Kotlin core: 35 JVM tests pass (`tools/run_core_tests.sh`, JDK21 + kotlinc 2.5.0).
+- Gradle wrapper generated (8.13); `./gradlew help` resolves all plugin pins and fails only at
+  "SDK location not found" (expected here). Version existence checked live: AGP 8.13.1, Kotlin 2.2.21,
+  CameraX 1.7.0, Compose BOM 2026.11.01, Work 2.12.0 all resolve.
+- Bake/validate plumbing smoke-tested against the pinned reference using import stubs for
+  GUI/IO-only deps (exiv2/OpenImageIO/lensfunpy/rawpy/skimage/numba — NOT usable for goldens,
+  desktop env required): tap-based bake produces correct wires/scalars (Portra halation σ=65µm,
+  strength 0.015). Tetrahedral sampler unit-verified exact on linear fields (err ~1e-15).
+  Tap-by-tap diagnosis at 5³/17³ shows pure interpolation-error scaling (stage-A MAE 0.27→0.029 dex
+  for 4× finer grid) — no chain bug found. Full-res (65³) ΔE gate (spec §13) remains a desktop M3 step.
+- Reference Python deps unavailable natively here (numba/scikit-image: no cp314/aarch64 wheels);
+  colour-science/scipy/numpy import fine. Goldens + full bake = desktop.
+
+## CI evidence (2026-12-13, tag v0.2.0-alpha.1 @ c7b6d36)
+- Bake (CI, pinned reference, real deps): all 4 packs baked; **ΔE gate passed** (mean ≤1.0, p95 ≤2.5, n=100000, both paths).
+- Core JVM tests pass; debug APK builds; signed release APK/AAB published (25.3MB/24.3MB, packs + native lib inside, v2 signature).
+- Host verification before CI: colour matrices vs colour-science (exact to ~0.5% Bradford variant diff);
+  DNG synthetic-neutral test (grey→ProPhoto grey 0.530); engine neutral render (154 grey, exact);
+  tetra sampler exact on linear fields; grain layer-layout bug ([log][sublayer][channel]) found via stage means and fixed.
+
+## Known v1 deviations (documented, deliberate)
+- Viewing glare (print path) skipped: baked LUT-C excludes it (lut_mode); ~3% veiling effect absent.
+- Denoise: gentle chroma-only blur instead of SENSOR_NOISE_PROFILE-aware denoise (§7.7); luma untouched.
+- Lens shading: assumed HAL-applied (STATISTICS_LENS_SHADING_MAP_MODE_ON at capture); no residual map applied.
+- Dither: interleaved gradient noise instead of blue-noise texture (§10).
+- PNG16: not yet (JPEG path only; worker fails honestly if requested).
+- XMP: EXIF ImageDescription carries film/engine/pack provenance; full XMP deferred (§10).
+- Proof thumbnail: last finished photo (no instant proof frame from RAW capture in v1).
+- Classic Chrome base = Provia 100F candidate; M8 ΔE fit vs Fuji X pairs still pending (no Fuji camera yet).
+- K_device = 1.0 pending per-model grey-card calibration (M8); on-device DNG goldens pending hardware.
+- Auto print exposure is keyed to the capture wheel EV (reference `camera.exposure_compensation_ev` equivalent, threaded through worker→JNI as `sceneEv`); the +1.0 develop baseline and re-develop rescue EV are intentional lifts outside that compensation. (Keying at 0 previously left wheel exposure uncompensated: +2 EV blew highlights pink, −1 EV stayed crushed.)
+- Positive-film grain mapping (runtime `grain.cpp`, v0.5.3): `interp_density_cmy_layers` negates both the density axis and the query for `profile_type == positive`; the two clamp bounds were swapped, returning the maximum layer density for every pixel below Dmax. Result: every Path-P stock (Kodachrome 64, Velvia 100, Provia 100F) rendered as a near-black frame with bright edge strips where density exceeded Dmax. Fixed to match the reference formula; verified that the summed sublayer densities now reconstruct the input pixel density exactly (0→0, 2.0→2.0 on all three positive packs). Note the CI ΔE gate only validates baked tables, not this runtime stage — hence it passed.
+- JPEG EXIF (v0.5.3): metadata was written through a ContentResolver `"rw"` file descriptor inside `runCatching`, so on providers that return a read-only fd every photo shipped with **no EXIF at all** (Roll grouping, viewer metadata and external tooling all empty). `MediaSaver.saveJpeg` now encodes and tags a temp JPEG with file-based `ExifInterface`, then streams it into MediaStore; provenance string format unchanged.
+- Physical lens switching (v0.5.4/v0.5.5) was **replaced in v0.5.6** by zoom on one logical session: binding the real physical camera (Camera2 ID from the logical multi-camera's `physicalCameraInfos`) is accepted by this device's HAL in 8-17 ms (`boundId=4/3`, `selectorPhysical=4/3`) but never delivers a capture result, so every UW/TELE tap waited out the settle window and fell back; any logical rebind with a RAW output re-emits a `SurfaceRequest` and stalls 3-9 s before `streamState=1`. v0.5.7 keeps that single session but **always binds at 1.0** and applies the selected lens only after the first streaming frame: a session created at tele × restored pinch (3.47 × 1.994 = 6.92) stayed `activePhysical=2` and then refused every later UW tap (14:48:09 log), while a session bound at 1.0/0.74 handed off correctly in the same build (14:47:57 log). Lens ratios are now the 35 mm-equivalent (angle) ratios, `15/23 = 0.652` UW and `85/23 = 3.696` tele, because CameraX's focal-length `intrinsicZoomRatio` reports 0.74/3.47 and 3.47 is **below** the periscope's native 3.7x, which keeps this HAL on the main sensor. Nothing is unbound/rebound; `activePhysical=...` from `ANDROID_LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` still proves optical vs digital.
+- Device evidence (v0.5.6/v0.5.7 logs): topology `logical=0` with physical children `2` (main 6.54 mm), `3` (tele 22.48 mm), `4` (UW 2.32 mm), zoom range 0.67-10x. A UW shot taken through the logical session at zoom 0.652 is a real UW DNG (focal length tag 2.32 mm) and the probe reported `activePhysical=4`, i.e. logical zoom is genuinely optical for UW here. At tele 3.695 the active sensor stayed `2` in a dim indoor sample (ISO 339, 1/33 s), which may be HAL low-light policy; the 14:55 test frames were bright (ISO 72, 1/385 s) but all three were captured on main at 1.0 (DNG focal 6.54 mm, full 4080×3056 crop) and no lens-tap line appears after 14:48:20, so v0.5.7 logs every tap, the bind/deferred zoom, each capture's lens/pinch/zoom/activePhysical, and the actual frame number. The old RAW check also accepted `BACKWARD_COMPATIBLE` as RAW; it now requires `REQUEST_AVAILABLE_CAPABILITIES_RAW` and logs each physical camera's capability list.
+- Main-sensor CFA check (v0.5.7): the new main DNG declares `BGGR` (`2,1,1,0`) with `cfaCostDeclared=0.0002` and `cfaUsed=----`, so the v0.5.6 phase detector correctly leaves a well-tagged sensor alone; offline render is neutral (mean sRGB 0.267/0.266/0.264).
+- Wrong Bayer phase in OEM DNGs (v0.5.6): the ultra-wide DNG from the vivo V2405A declares `CFAPattern` "BGGR" (`2,1,1,0`) while the readout is really GRBG. Demosaicing with the declared phase puts the bright sites into red/blue and the dimmer pair into green, so green is the darkest channel and every film stock renders a uniform magenta veil (reproduced offline from the exported DNG: mean sRGB (0.32, 0.14, 0.35); GRBG gives neutral (0.25, 0.24, 0.23) with the correct wooden desk and black keyboard). `dng.cpp` now scores all four phase rotations from the pixels and `AsShotNeutral` (green must be the brightest CFA planes; R/B must match the shot neutral) and rotates the pattern only when the declared tag fails decisively (green pair >8 % darker than both other planes and a >2x better fit). Correct DNGs are untouched; the decision is recorded in the exported sidecar as `cfaDeclared`/`cfaUsed`/`cfaCost*`/`cfaGreenRatio`. Existing purple UW DNGs develop correctly on re-develop, since the fix is in the decoder.
+# VERIFY ledger — spec [VERIFY] items
+
+Resolved at M0 (2026-12-13) unless marked OPEN. "Resolved" = checked against
+primary source (pinned reference tree / official Android docs), not assumed.
+
+## Resolved
+| Item | Resolution | Source |
+|---|---|---|
+| Film/paper profile IDs (§9) | `kodak_portra_400`, `kodak_gold_200`, `fujifilm_c200`, `fujifilm_provia_100f`, `kodak_kodachrome_64`; papers `kodak_portra_endura`, `kodak_endura_premier`, `fujifilm_crystal_archive_typeii` | pinned `data/profiles/*.json` |
+| Classic Chrome bases exist (§9) | Both Provia 100F + Kodachrome 64 present ⇒ fit both, keep lower ΔE | pinned tree |
+| Lut topology splits (§3, §8.2) | 3lut = L1→log_e_film, L2→cmy_film, L3→rgb_out; halation@L1, grain@cmy_film w/ d_min=−0.2. See ADR-001 | `builders.py`, `bundle_text.py` |
+| Stage order/math (§5) | Confirmed in `pipeline.py`+stages; halation pre-log10 on linear raw; DIR+grain inside develop | pinned tree |
+| CameraX 1.7 API (§6.1) | 1.7.0; `SessionConfig`+`Preview.setSurfaceProvider`+`awaitInstance`; viewfinder built-in gestures (1.7.0+) | developer.android.com/media/camera/camerax/compose |
+| Compose/M3 versions (§11.2) | compose 1.13.1, material3 1.5.0 stable; camera 1.7.0; work 2.12.0; lifecycle 2.11.1; room 2.8.5 | androidx releases table 2026-12-03 |
+| Halation 5× claim (§9, §13) | Portra preset R-strength 0.015 vs Gold/C200 0.08 ≈ 5.3× | `params_builder._HALATION_PRESETS` |
+| B/W correction factorizability (§8.4) | Stock-constant scalars (m,q from stock curves), not image-adaptive ⇒ keep out of tables | `color_reference.py` |
+| LUT licence (§3/§4) | CC BY-SA 4.0 for profiles/LUTs at this pin (spec text stale) | `SPEKTRAFILM_LICENSE.txt` |
+
+## OPEN — need hardware / desktop build / owner
+| Item | Needed | Blocks |
+|---|---|---|
+| M0 goldens: target-phone DNGs → reference outputs, look sign-off, per-film defaults (§13 Phase 0) | Physical Pixel/Galaxy + charts | M2/M3 exit sign-off |
+| K_device per model; DNG matrix daylight/tungsten (§13) | Grey card + chart on each target model | M8 |
+| OEM RAW purity per device (§15) | Test DNGs per model | M1/M2 |
+| Vulkan/OpenCL availability; foreground-service type for targetSdk (§12) | Target devices + final targetSdk | M5 |
+| AGP/Kotlin exact pins compatible with BOM 2026.11.01 + compileSdk 37.1 (§11.2) | First desktop/Android Studio build (this env: no SDK, aarch64 host — aapt2 is x86_64) | APK build |
+| Scanner white target 235–245/255 per film (§8.4) | Visual tuning vs M0 goldens | M5 |
+| Fuji X RAW+Chrome JPEG pairs for M8 fit (§9) | Fuji X camera, neutral settings | M8 (start collection at M0) |
+| C200 = old emulsion vs 2021+ "Fujifilm 200" (§9) | Owner confirmation | M3 bake choice |
+| Haptic constant names, icon/mono-font licences (§11.3) | SDK docs at build; pick fonts (Roboto Mono/JetBrains Mono) | M6 |
+| darktable module licence (§3) | Only if redistributing darktable outputs/code — goldens for testing only | — |
+| minSdk/targetSdk final (scaffold: 26/36) | Revisit vs CameraX 1.7 + FGS rules at build | M1/M5 |
+
+## Smoke evidence (2026-12-13, Termux aarch64 host)
+- Pure-Kotlin core: 35 JVM tests pass (`tools/run_core_tests.sh`, JDK21 + kotlinc 2.5.0).
+- Gradle wrapper generated (8.13); `./gradlew help` resolves all plugin pins and fails only at
+  "SDK location not found" (expected here). Version existence checked live: AGP 8.13.1, Kotlin 2.2.21,
+  CameraX 1.7.0, Compose BOM 2026.11.01, Work 2.12.0 all resolve.
+- Bake/validate plumbing smoke-tested against the pinned reference using import stubs for
+  GUI/IO-only deps (exiv2/OpenImageIO/lensfunpy/rawpy/skimage/numba — NOT usable for goldens,
+  desktop env required): tap-based bake produces correct wires/scalars (Portra halation σ=65µm,
+  strength 0.015). Tetrahedral sampler unit-verified exact on linear fields (err ~1e-15).
+  Tap-by-tap diagnosis at 5³/17³ shows pure interpolation-error scaling (stage-A MAE 0.27→0.029 dex
+  for 4× finer grid) — no chain bug found. Full-res (65³) ΔE gate (spec §13) remains a desktop M3 step.
+- Reference Python deps unavailable natively here (numba/scikit-image: no cp314/aarch64 wheels);
+  colour-science/scipy/numpy import fine. Goldens + full bake = desktop.
+
+## CI evidence (2026-12-13, tag v0.2.0-alpha.1 @ c7b6d36)
+- Bake (CI, pinned reference, real deps): all 4 packs baked; **ΔE gate passed** (mean ≤1.0, p95 ≤2.5, n=100000, both paths).
+- Core JVM tests pass; debug APK builds; signed release APK/AAB published (25.3MB/24.3MB, packs + native lib inside, v2 signature).
+- Host verification before CI: colour matrices vs colour-science (exact to ~0.5% Bradford variant diff);
+  DNG synthetic-neutral test (grey→ProPhoto grey 0.530); engine neutral render (154 grey, exact);
+  tetra sampler exact on linear fields; grain layer-layout bug ([log][sublayer][channel]) found via stage means and fixed.
+
+## Known v1 deviations (documented, deliberate)
+- Viewing glare (print path) skipped: baked LUT-C excludes it (lut_mode); ~3% veiling effect absent.
+- Denoise: gentle chroma-only blur instead of SENSOR_NOISE_PROFILE-aware denoise (§7.7); luma untouched.
+- Lens shading: assumed HAL-applied (STATISTICS_LENS_SHADING_MAP_MODE_ON at capture); no residual map applied.
+- Dither: interleaved gradient noise instead of blue-noise texture (§10).
+- PNG16: not yet (JPEG path only; worker fails honestly if requested).
+- XMP: EXIF ImageDescription carries film/engine/pack provenance; full XMP deferred (§10).
+- Proof thumbnail: last finished photo (no instant proof frame from RAW capture in v1).
+- Classic Chrome base = Provia 100F candidate; M8 ΔE fit vs Fuji X pairs still pending (no Fuji camera yet).
+- K_device = 1.0 pending per-model grey-card calibration (M8); on-device DNG goldens pending hardware.
+- Auto print exposure is keyed to the capture wheel EV (reference `camera.exposure_compensation_ev` equivalent, threaded through worker→JNI as `sceneEv`); the +1.0 develop baseline and re-develop rescue EV are intentional lifts outside that compensation. (Keying at 0 previously left wheel exposure uncompensated: +2 EV blew highlights pink, −1 EV stayed crushed.)
+- Positive-film grain mapping (runtime `grain.cpp`, v0.5.3): `interp_density_cmy_layers` negates both the density axis and the query for `profile_type == positive`; the two clamp bounds were swapped, returning the maximum layer density for every pixel below Dmax. Result: every Path-P stock (Kodachrome 64, Velvia 100, Provia 100F) rendered as a near-black frame with bright edge strips where density exceeded Dmax. Fixed to match the reference formula; verified that the summed sublayer densities now reconstruct the input pixel density exactly (0→0, 2.0→2.0 on all three positive packs). Note the CI ΔE gate only validates baked tables, not this runtime stage — hence it passed.
+- JPEG EXIF (v0.5.3): metadata was written through a ContentResolver `"rw"` file descriptor inside `runCatching`, so on providers that return a read-only fd every photo shipped with **no EXIF at all** (Roll grouping, viewer metadata and external tooling all empty). `MediaSaver.saveJpeg` now encodes and tags a temp JPEG with file-based `ExifInterface`, then streams it into MediaStore; provenance string format unchanged.
+
+## Build-environment note
+This Termux host (aarch64) has Python3/git/clang but initially no JDK/Android SDK.
+Pure-Kotlin `domain/`+`engine/` code is compiled and tested on JVM here
+(`tools/run_core_tests.sh`). APK assembly requires a desktop or CI x86_64/arm64-linux
+host with Android SDK — scaffold is standard Gradle so it builds unchanged there.

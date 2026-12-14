@@ -1,0 +1,405 @@
+package com.filmcamera.capture
+
+import android.content.Context
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureFailure
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.DngCreator
+import android.hardware.camera2.params.MeteringRectangle
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Size
+import android.view.Surface
+import android.graphics.SurfaceTexture
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import kotlin.coroutines.resume
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * Direct Camera2 controller (the path other RAW apps use): one session per physical
+ * camera on a single persistent TextureView surface, RAW ImageReader + DngCreator.
+ * Lens switching = close session/device, open the target physical camera, recreate
+ * the session with that sensor's own stream sizes.
+ */
+class Camera2Controller(
+    private val context: Context,
+) {
+    data class LensInfo(
+        val cameraId: String,
+        /** Parent logical camera id when this is a physical sensor of one, else null. */
+        val logicalId: String? = null,
+        val mm: Int,
+        val focalMm: Float,
+        val sensorRotation: Int,
+        val previewSize: Size,
+        val captureSize: Size,
+        val pixelArray: Rect,
+        val aeRange: IntRange,
+        val aeStep: Float,
+        val zoomMin: Float,
+        val zoomMax: Float,
+        val characteristics: CameraCharacteristics,
+    )
+
+    private val manager = context.getSystemService(CameraManager::class.java)
+    private val thread = HandlerThread("cam2").apply { start() }
+    private val handler = Handler(thread.looper)
+
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var reader: ImageReader? = null
+    private var previewSurface: Surface? = null
+    private var pendingOpen: Pair<LensInfo, CompletableDeferred<Boolean>>? = null
+
+    var current: LensInfo? = null
+        private set
+    var evSteps: Int = 0
+        private set
+    var zoomRatio: Float = 1f
+        private set
+    var onFocusResult: ((Boolean) -> Unit)? = null
+    var onFirstFrame: (() -> Unit)? = null
+    private var firstFramePending = false
+    /** Active tap-focus/metering region (sensor coords); applied to every preview request. */
+    private var focusRect: MeteringRectangle? = null
+    private var focusGen = 0
+
+    fun discover(): List<LensInfo> {
+        val out = mutableListOf<LensInfo>()
+        val logicalId = manager.cameraIdList.firstOrNull { id ->
+            runCatching {
+                manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                    ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true
+            }.getOrDefault(false)
+        }
+        val physicalIds: List<String> = if (logicalId != null &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P
+        ) {
+            runCatching {
+                manager.getCameraCharacteristics(logicalId).physicalCameraIds.toList()
+            }.getOrDefault(emptyList())
+        } else emptyList()
+        // Physical cameras first (pure sensors), then logical.
+        val orderedIds = (physicalIds + manager.cameraIdList.toList()).distinct()
+        for (id in orderedIds) {
+            val ch = runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: continue
+            if (ch.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+            val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+            val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: continue
+            val phys = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: continue
+            val diag = sqrt(phys.width * phys.width + phys.height * phys.height)
+            if (diag <= 0f) continue
+            val effFocal = focal * (43.267f / diag)
+            val pixelArray = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+                ?.let { Rect(0, 0, it.width, it.height) } ?: continue
+            val sensorAspect = pixelArray.width().toFloat() / pixelArray.height().coerceAtLeast(1)
+            val previewSizes = runCatching { map.getOutputSizes(SurfaceTexture::class.java) }.getOrNull()?.toList()
+                ?: runCatching { map.getOutputSizes(ImageFormat.YUV_420_888) }.getOrNull()?.toList()
+            if (previewSizes.isNullOrEmpty()) continue
+            val previewSize = previewSizes
+                .filter { val a = it.width.toFloat() / it.height.coerceAtLeast(1); abs(a - sensorAspect) / sensorAspect < 0.06f }
+                .minByOrNull { abs(it.width * it.height - 1_920_000) }
+                ?: previewSizes.minByOrNull { abs(it.width * it.height - 1_920_000) } ?: continue
+            val captureSizes = runCatching { map.getOutputSizes(ImageFormat.RAW_SENSOR) }.getOrNull()?.toList()
+            if (captureSizes.isNullOrEmpty()) continue
+            val captureSize = captureSizes.maxByOrNull { it.width * it.height } ?: continue
+            val aeRangeArr = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            val aeRange = if (aeRangeArr != null) aeRangeArr.lower..aeRangeArr.upper else -12..12
+            val aeStep = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble()?.toFloat() ?: 0.5f
+            val zr = ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            out += LensInfo(
+                cameraId = id,
+                logicalId = if (id in physicalIds) logicalId else null,
+                mm = effFocal.roundToInt(),
+                focalMm = effFocal,
+                sensorRotation = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
+                previewSize = previewSize,
+                captureSize = captureSize,
+                pixelArray = pixelArray,
+                aeRange = aeRange,
+                aeStep = aeStep,
+                zoomMin = zr?.lower ?: 1f,
+                zoomMax = zr?.upper ?: 10f,
+                characteristics = ch,
+            )
+        }
+        return out
+    }
+
+    fun setPreviewSurface(surface: Surface) {
+        val replaced = previewSurface != null && previewSurface !== surface
+        previewSurface = surface
+        val pending = pendingOpen
+        if (pending != null && device != null) {
+            pendingOpen = null
+            createSession(pending.first, pending.second)
+            return
+        }
+        if (pending != null) {
+            device?.let { createSession(pending.first, pending.second) }
+            return
+        }
+        // No open in flight: a replaced surface (returning from another screen recreates
+        // the TextureView) or a missing session needs the session rebuilt on this surface —
+        // sessions are bound to their surfaces at creation time.
+        val info = current
+        if (info != null && device != null && (session == null || replaced)) {
+            runCatching { session?.close() }
+            session = null
+            createSession(info, CompletableDeferred<Boolean>().also { it.complete(true) })
+        }
+    }
+
+    /** Surface destroyed (leaving the camera screen): drop the session, keep the device. */
+    fun clearPreviewSurface() {
+        previewSurface = null
+        runCatching { session?.close() }
+        session = null
+    }
+
+    private fun cropRectFor(info: LensInfo, zoom: Float): Rect {
+        val pa = info.pixelArray
+        val z = zoom.coerceIn(info.zoomMin.coerceAtLeast(0.1f), info.zoomMax.coerceAtLeast(1f))
+        val cw = (pa.width() / z).roundToInt().coerceAtLeast(2)
+        val chh = (pa.height() / z).roundToInt().coerceAtLeast(2)
+        val l = pa.left + (pa.width() - cw) / 2
+        val t = pa.top + (pa.height() - chh) / 2
+        return Rect(l, t, l + cw, t + chh)
+    }
+
+    fun cropRect(): Rect {
+        val info = current ?: return Rect(0, 0, 1, 1)
+        return cropRectFor(info, zoomRatio)
+    }
+
+    private fun previewBuilder(dev: CameraDevice): CaptureRequest.Builder {
+        val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+        previewSurface?.let { b.addTarget(it) }
+        b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+        b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+        b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps)
+        current?.let { b.set(CaptureRequest.SCALER_CROP_REGION, cropRectFor(it, zoomRatio)) }
+        focusRect?.let { rect ->
+            val arr = arrayOf(rect)
+            b.set(CaptureRequest.CONTROL_AF_REGIONS, arr)
+            b.set(CaptureRequest.CONTROL_AE_REGIONS, arr)
+            b.set(CaptureRequest.CONTROL_AWB_REGIONS, arr)
+        }
+        return b
+    }
+
+    private fun startRepeating() {
+        val dev = device ?: return
+        val ses = session ?: return
+        val surf = previewSurface ?: return
+        firstFramePending = true
+        val cb = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: android.hardware.camera2.TotalCaptureResult) {
+                if (firstFramePending) { firstFramePending = false; onFirstFrame?.invoke() }
+            }
+        }
+        runCatching { ses.setRepeatingRequest(previewBuilder(dev).build(), cb, handler) }
+            .onFailure {  }
+        @Suppress("UNUSED_EXPRESSION") surf
+    }
+
+    fun setZoom(ratio: Float) {
+        val info = current ?: return
+        focusRect = null // crop changed: stored region coordinates no longer apply
+        zoomRatio = ratio.coerceIn(info.zoomMin.coerceAtLeast(0.1f), info.zoomMax.coerceAtLeast(1f))
+        val dev = device ?: return
+        val ses = session ?: return
+        runCatching { ses.setRepeatingRequest(previewBuilder(dev).build(), null, handler) }
+    }
+
+    fun setExposureSteps(steps: Int) {
+        val info = current ?: return
+        evSteps = steps.coerceIn(info.aeRange.first, info.aeRange.last)
+        val dev = device ?: return
+        val ses = session ?: return
+        runCatching { ses.setRepeatingRequest(previewBuilder(dev).build(), null, handler) }
+    }
+
+    private fun closeSessionAndDevice() {
+        focusRect = null
+        runCatching { session?.close() }
+        session = null
+        runCatching { device?.close() }
+        device = null
+        runCatching { reader?.close() }
+        reader = null
+    }
+
+    suspend fun openLens(info: LensInfo): Boolean {
+        closeSessionAndDevice()
+        current = info
+        val r = ImageReader.newInstance(info.captureSize.width, info.captureSize.height, ImageFormat.RAW_SENSOR, 2)
+        reader = r
+        val deferred = CompletableDeferred<Boolean>()
+        pendingOpen = info to deferred
+        try {
+            manager.openCamera(info.cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(dev: CameraDevice) {
+                    device = dev
+                    if (previewSurface != null) {
+                        pendingOpen = null
+                        createSession(info, deferred)
+                    }
+                    // else: setPreviewSurface() will create the session when the surface arrives
+                }
+                override fun onDisconnected(dev: CameraDevice) { dev.close(); if (!deferred.isCompleted) deferred.complete(false) }
+                override fun onError(dev: CameraDevice, err: Int) {
+                    dev.close()
+                    if (!deferred.isCompleted) deferred.complete(false)
+                }
+            }, handler)
+        } catch (e: Exception) {
+            return false
+        }
+        return withTimeoutOrNull(6000) { deferred.await() } ?: false
+    }
+
+    private fun createSession(info: LensInfo, done: CompletableDeferred<Boolean>) {
+        val dev = device ?: run { if (!done.isCompleted) done.complete(false); return }
+        val surf = previewSurface ?: run { pendingOpen = info to done; return }
+        val surfaces = listOfNotNull(surf, reader?.surface)
+        @Suppress("DEPRECATION")
+        dev.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(s: CameraCaptureSession) {
+                session = s
+                startRepeating()
+                if (!done.isCompleted) done.complete(true)
+            }
+            override fun onConfigureFailed(s: CameraCaptureSession) {
+                if (!done.isCompleted) done.complete(false)
+            }
+        }, handler)
+    }
+
+    /** Focus+metering at a display-space fraction (0..1). [cwDegrees] = display rotation CW needed. */
+    fun focusAtDisplay(fx: Float, fy: Float, cwDegrees: Int) {
+        val dev = device ?: return
+        val ses = session ?: return
+        val info = current ?: return
+        val crop = cropRectFor(info, zoomRatio)
+        // Rotate the display fraction into sensor space (inverse of the CW display rotation).
+        val cw = ((cwDegrees % 360) + 360) % 360
+        val (sx, sy) = when (cw) {
+            90 -> fy to (1f - fx)
+            180 -> (1f - fx) to (1f - fy)
+            270 -> (1f - fy) to fx
+            else -> fx to fy
+        }
+        val cx = crop.left + (sx * crop.width()).roundToInt()
+        val cy = crop.top + (sy * crop.height()).roundToInt()
+        val w = (crop.width() / 6).coerceIn(16, crop.width())
+        val h = (crop.height() / 6).coerceIn(16, crop.height())
+        val rect = MeteringRectangle(
+            (cx - w / 2).coerceIn(crop.left, crop.right - w),
+            (cy - h / 2).coerceIn(crop.top, crop.bottom - h),
+            w, h, 800,
+        )
+        focusRect = rect
+        val gen = ++focusGen
+        var reported = false
+        fun finish(ok: Boolean, reason: String) {
+            if (reported || gen != focusGen) return
+            reported = true
+            onFocusResult?.invoke(ok)
+            // Resume continuous AF/AE at the tapped region.
+            val b = previewBuilder(dev)
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+            runCatching { ses.setRepeatingRequest(b.build(), null, handler) }
+                .onFailure {  }
+        }
+        val b = previewBuilder(dev)
+        b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+        b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+        b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+        val cb = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: android.hardware.camera2.TotalCaptureResult) {
+                when (result.get(CaptureResult.CONTROL_AF_STATE)) {
+                    CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED -> finish(true, "focused_locked")
+                    CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> finish(false, "not_focused_locked")
+                }
+            }
+        }
+        val submitted = runCatching { ses.setRepeatingRequest(b.build(), cb, handler) }
+        if (submitted.isFailure) {
+            finish(false, "submit failed")
+            return
+        }
+        handler.postDelayed({ finish(false, "timeout") }, 3000)
+    }
+
+    /** Capture one RAW frame to [file] via DngCreator. Returns true on success. */
+    suspend fun captureRaw(file: File): Boolean {
+        val info = current ?: return false
+        val dev = device ?: return false
+        val ses = session ?: return false
+        val rdr = reader ?: return false
+        val resultDeferred = CompletableDeferred<CaptureResult?>()
+        val imageDeferred = CompletableDeferred<android.media.Image?>()
+        rdr.setOnImageAvailableListener({ reader ->
+            val img = runCatching { reader.acquireLatestImage() }.getOrNull()
+            if (img != null && !imageDeferred.isCompleted) imageDeferred.complete(img)
+        }, handler)
+        val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+        previewSurface?.let { b.addTarget(it) }
+        b.addTarget(rdr.surface)
+        b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+        b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+        b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps)
+        b.set(CaptureRequest.SCALER_CROP_REGION, cropRectFor(info, zoomRatio))
+        b.set(CaptureRequest.JPEG_ORIENTATION, info.sensorRotation)
+        val cb = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: android.hardware.camera2.TotalCaptureResult) {
+                if (!resultDeferred.isCompleted) resultDeferred.complete(result)
+            }
+            override fun onCaptureFailed(s: CameraCaptureSession, req: CaptureRequest, failure: CaptureFailure) {
+                if (!resultDeferred.isCompleted) resultDeferred.complete(null)
+            }
+        }
+        @Suppress("UNUSED_EXPRESSION") ses
+        val captureOk = runCatching { session?.capture(b.build(), cb, handler) }.isSuccess
+        if (!captureOk) { rdr.setOnImageAvailableListener(null, null); return false }
+        val result = withTimeoutOrNull(8000) { resultDeferred.await() }
+        val image = withTimeoutOrNull(8000) { imageDeferred.await() }
+        rdr.setOnImageAvailableListener(null, null)
+        if (result == null || image == null) {
+            image?.close()
+            return false
+        }
+        return try {
+            val chars = manager.getCameraCharacteristics(info.cameraId)
+            DngCreator(chars, result).use { creator ->
+                file.outputStream().use { out -> creator.writeImage(out, image) }
+            }
+            true
+        } catch (e: Exception) {
+            false
+        } finally {
+            image.close()
+        }
+    }
+
+    fun close() {
+        closeSessionAndDevice()
+        runCatching { thread.quitSafely() }
+    }
+}

@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Offline bake v2: pinned spektrafilm reference -> mobile factorization tables (spec §8.2, ADR-001).
+
+Desktop/CI-only tool. NEVER bake on device. Physics comes exclusively from the
+reference runtime via pipeline TAPS under lut_mode bake conditions
+(spatial/stochastic off, auto-exposure off, print-comp off, halation boost off,
+scanner B/W corrections off, unsharp off). Runtime scalars ship in scalars.json.
+
+Working space is LINEAR ProPhoto RGB end-to-end (LUT-A input and LUT-C/C' output):
+one pack serves both sRGB and Display P3 encodes (runtime converts at save).
+B/W-point scalars (m/q) are stock-constant (color_reference.py) — computed here
+from the reference service with corrections forced ON, exported, applied at
+runtime as a per-pixel Y scalar (scaling XYZ == scaling linear RGB).
+
+Outputs per pack dir:
+  lut_a.f16       log10(linear ProPhoto) grid -> LINEAR film layer raw (pre-halation)
+  lut_b.f16       cmy_film density -> log_e_print            (Path N)
+  lut_c.f16       cmy_print density -> linear ProPhoto RGB   (Path N)
+  lut_cp.f16      cmy_film density -> linear ProPhoto RGB    (Path P)
+  film_curves.f32     log_exposure + FINAL normalized D-logH (DIR input density)
+  film_curves0.f32    log_exposure + DIR-precorrected curves (runtime output interp)
+  film_layers.f32     density_curves_layers (256 x 3ch x 3sublayer) for grain
+  paper_curves.f32    log_exposure + paper curves sweep      (Path N)
+  wires.json / scalars.json / pack.sha256
+
+CI usage (see .github/workflows): clone reference @ REF_COMMIT, PYTHONPATH=<ref>/src,
+pip install runtime deps only, then run per film (see workflows for exact commands).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+REF_COMMIT = "3bb2c2d2801ff68b92019cf1dbcbb133d60832bc"  # ADR-001 pin
+
+LOG_MIN, LOG_MAX = -4.0, 2.1      # lut_a input axes: log10(linear ProPhoto); ceiling ~126x for +2EV develop EV
+RES_A = 65                        # spec §8.2 ~65^3
+RES_BC = 41                       # spec §8.2 33-49^3
+WORKING_GAMUT = "ProPhoto RGB"    # internal linear working space (D50)
+
+
+def require_reference():
+    try:
+        from spektrafilm.runtime.api import digest_params, init_params  # noqa: F401
+        from spektrafilm.runtime.pipeline import SimulationPipeline  # noqa: F401
+        return True
+    except Exception as e:  # pragma: no cover - env guard
+        print(f"ERROR: spektrafilm reference not importable ({e}).\n"
+              f"Install pinned commit {REF_COMMIT} (see docstring / CI workflow).", file=sys.stderr)
+        sys.exit(2)
+
+
+def make_pipeline(film_id: str, print_id: str | None, positive: bool, *, lut_mode: bool = True):
+    from spektrafilm.runtime.params_builder import digest_params, init_params
+    from spektrafilm.runtime.pipeline import SimulationPipeline
+
+    params = init_params(film_profile=film_id, print_profile=print_id or film_id)
+    params.io.scan_film = positive
+    params.io.output_color_space = WORKING_GAMUT
+    params.io.output_cctf_encoding = False  # linear out; runtime encodes at save
+    params.io.crop = False                  # identity resize (ADR-001)
+    params.io.upscale_factor = 1.0
+    params.debug.lut_mode = lut_mode        # bake conditions (ADR-001)
+    params = digest_params(params)
+    return SimulationPipeline(params), params
+
+
+def run_tap(pipeline, points, inject: str, collect: str, chunk: int = 200_000):
+    import numpy as np
+    outs = []
+    for i in range(0, len(points), chunk):
+        img = points[i:i + chunk].reshape(-1, 1, 3).astype(np.float64)
+        out = pipeline.process(img, inject=inject, collect=collect)
+        outs.append(np.asarray(out, dtype=np.float64).reshape(-1, 3))
+    return np.concatenate(outs, axis=0)
+
+
+def compute_bw_scalars(film_id: str, print_id: str | None, positive: bool):
+    """m/q for black_white_xyz_correction with BOTH corrections on, mirroring
+    ColorReferenceService._correction_fucntion. Fails loud if refs unset."""
+    import numpy as np
+    from spektrafilm.runtime.params_builder import digest_params, init_params
+    from spektrafilm.runtime.pipeline import SimulationPipeline
+
+    params = init_params(film_profile=film_id, print_profile=print_id or film_id)
+    params.io.scan_film = positive
+    params.io.output_color_space = WORKING_GAMUT
+    params.io.output_cctf_encoding = False
+    params.scanner.white_correction = True
+    params.scanner.black_correction = True
+    params = digest_params(params)  # NOT lut_mode (that would force corrections off)
+    pipeline = SimulationPipeline(params)
+    # 1px neutral run triggers filming/printing correction ref updates end-to-end.
+    pipeline.process(np.full((1, 1, 3), 0.18), inject="rgb_in", collect="rgb_out")
+    svc = pipeline._color_reference_service
+    if svc._y_black is None or svc._y_white is None:
+        raise RuntimeError(
+            "B/W reference densities not computed by reference service — refusing to guess m/q. "
+            "Inspect ColorReferenceService._update_cmy_black_white_references for this stock/path.")
+    y_black = float(np.asarray(svc._y_black, dtype=np.float64).reshape(-1)[0])
+    y_white = float(np.asarray(svc._y_white, dtype=np.float64).reshape(-1)[0])
+    white_level, black_level = float(svc._white_level), float(svc._black_level)
+    m = (white_level - black_level) / (y_white - y_black + 1e-10)
+    q = black_level - m * y_black
+    filming_factor = float(np.asarray(svc.black_white_filming_exposure_correction()).reshape(-1)[0])  # Path P only; 1.0 for negatives
+    return {"enabled": True, "white_level": white_level, "black_level": black_level,
+            "y_black": y_black, "y_white": y_white, "m": m, "q": q,
+            "filming_exposure_factor": filming_factor,
+            "note": "Runtime: Ycorr=clip(m*Y+q,0,1); scale=Ycorr/max(Y,1e-10) applied to linear RGB (== XYZ scaling). Filming factor multiplies linear layer raw before log10 (Path P)."}
+
+
+def compute_print_factors(film_id: str, print_id: str) -> list[float]:
+    """Auto print-exposure factors (normalize+compensate semantics) for EV -4..4 step .5,
+    via reference PrintingStage._compute_exposure_factor_midgray per EV. Path N only."""
+    import numpy as np
+    from spektrafilm.model.illuminants import standard_illuminant
+    from spektrafilm.runtime.params_builder import digest_params, init_params
+    from spektrafilm.runtime.pipeline import SimulationPipeline
+
+    factors = []
+    for ev_i in range(-8, 9):
+        ev = ev_i * 0.5
+        params = init_params(film_profile=film_id, print_profile=print_id)
+        params.io.scan_film = False
+        params.camera.exposure_compensation_ev = float(ev)
+        params.enlarger.print_exposure_compensation = True
+        params.enlarger.normalize_print_exposure = True
+        params = digest_params(params)
+        pipeline = SimulationPipeline(params)
+        stage = pipeline._printing_stage
+        sensitivity = np.nan_to_num(10 ** np.asarray(stage._print.data.log_sensitivity, dtype=np.float64))
+        illum = stage._enlarger_service.enlarger_filtered_illuminant(
+            standard_illuminant(params.enlarger.illuminant))
+        factors.append(float(np.asarray(stage._compute_exposure_factor_midgray(sensitivity, illum)).reshape(-1)[0]))
+    return factors
+
+
+def write_pack_bin(outdir: Path, args, wires: dict, scalars: dict) -> None:
+    """Binary runtime manifest (layout MUST match cpp/pack.h). All LE.
+
+    Header: magic[8]='FCPAK1\\0\\0', u32 version=1, u32 resA, u32 resBC,
+    u32 pathPositive, u32 nFilmPts, u32 nPaperPts, u32 nLayersPts.
+    Then 78 f32 in the exact order documented in cpp/pack.h (indices 0..77).
+    """
+    import struct
+    h = scalars["halation"]; g = scalars["grain"]; d = scalars["dir_couplers"]; bw = scalars["bw_correction"]
+    cmy_min = wires["cmy_film"]["d_min"]; cmy_max = wires["cmy_film"]["d_max"]
+    if args.positive:
+        p_min = p_max = [0.0, 0.0, 0.0]; n_paper = 0
+    else:
+        p_min = wires["lut_c"]["d_min"]; p_max = wires["lut_c"]["d_max"]; n_paper = wires["paper_curves"]["n"]
+    f: list[float] = []
+    f += [LOG_MIN, LOG_MAX]                                                     # 0,1
+    f += list(cmy_min) + list(cmy_max) + list(p_min) + list(p_max)              # 2..13
+    f += [float(x) for row in d["matrix"] for x in row]                         # 14..22
+    f += [1.0 if d["active"] else 0.0, d["diffusion_size_um"], d["diffusion_tail_um"], d["diffusion_tail_weight"]]  # 23..26
+    f += [1.0 if h["active"] else 0.0, h["boost_ev"], h["boost_range"], h["protect_ev"]]  # 27..30
+    f += [h["scatter_amount"], h["scatter_spatial_scale"]]                      # 31,32
+    f += list(h["scatter_core_um"]) + list(h["scatter_tail_um"]) + list(h["scatter_tail_weight"])  # 33..41
+    f += [h["halation_amount"], h["halation_spatial_scale"]]                    # 42,43
+    f += list(h["halation_strength"]) + list(h["halation_first_sigma_um"])      # 44..49
+    f += [float(h["halation_n_bounces"]), h["halation_bounce_decay"], 1.0 if h["halation_renormalize"] else 0.0]  # 50..52
+    f += [1.0 if g["active"] else 0.0, 1.0 if g["sublayers_active"] else 0.0, g["particle_area_um2"]]  # 53..55
+    f += list(g["particle_scale"]) + list(g["particle_scale_layers"])           # 56..61
+    f += list(g["density_min"]) + list(g["uniformity"])                         # 62..67
+    f += [g["blur"], g["blur_dye_clouds_um"], g["micro_structure"][0], g["micro_structure"][1]]  # 68..71
+    f += [1.0 if bw["enabled"] else 0.0, bw["m"], bw["q"]]                      # 72..74
+    f += [scalars["scanner"]["unsharp_mask"][0], scalars["scanner"]["unsharp_mask"][1]]  # 75,76
+    f += [scalars["density_curve_gamma"]]                                       # 77
+    # Extras (index >=78, optional for older packs): 78 filming_bw_factor, 79..95 print factors EV -4..4 (.5)
+    f += [float(bw.get("filming_exposure_factor", 1.0))]
+    if args.positive:
+        f += [0.0] * 17
+    else:
+        pf = compute_print_factors(args.film, args.print_id)
+        assert len(pf) == 17
+        f += pf
+    assert len(f) == 96, len(f)
+    header = struct.pack("<8s7I", b"FCPAK1\x00\x00", 1, args.res_a, args.res_bc,
+                         1 if args.positive else 0, wires["film_curves"]["n"], n_paper,
+                         wires["film_layers"]["shape"][0])
+    (outdir / "pack.bin").write_bytes(header + struct.pack(f"<{len(f)}f", *f))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--film", required=True, help="spektrafilm film profile id, e.g. kodak_portra_400")
+    ap.add_argument("--print", dest="print_id", default="kodak_portra_endura")
+    ap.add_argument("--positive", action="store_true", help="Path P: scan_film (Classic Chrome candidate)")
+    ap.add_argument("--res-a", type=int, default=RES_A)
+    ap.add_argument("--res-bc", type=int, default=RES_BC)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args()
+
+    require_reference()
+    import numpy as np
+    outdir = Path(args.out)
+    outdir.mkdir(parents=True, exist_ok=True)
+    pipeline, params = make_pipeline(args.film, args.print_id, args.positive, lut_mode=True)
+
+    profile = params.film
+    paper = params.print
+    film_curves = np.asarray(profile.data.density_curves, dtype=np.float64)
+    log_exp = np.asarray(profile.data.log_exposure, dtype=np.float64)
+    norm_curves = film_curves - np.nanmin(film_curves, axis=0)
+
+    # --- LUT-A: log10(linear ProPhoto) grid -> linear layer raw ---
+    axes_a = np.linspace(LOG_MIN, LOG_MAX, args.res_a)
+    grid = np.stack(np.meshgrid(axes_a, axes_a, axes_a, indexing="ij"), axis=-1).reshape(-1, 3)
+    log_e = run_tap(pipeline, 10 ** grid, "rgb_in", "log_e_film")
+    (10 ** log_e).reshape(args.res_a, args.res_a, args.res_a, 3).astype("<f2").tofile(outdir / "lut_a.f16")
+
+    wires = {
+        "reference_commit": REF_COMMIT,
+        "film": args.film, "print": (None if args.positive else args.print_id),
+        "path": "P" if args.positive else "N", "working_gamut": WORKING_GAMUT,
+        "lut_a": {"res": args.res_a, "input": "log10(linear ProPhoto RGB)", "log_min": LOG_MIN, "log_max": LOG_MAX,
+                  "output": "linear film layer raw (pre-halation)"},
+    }
+    dmin_film = -np.asarray(params.film_render.grain.density_min, dtype=np.float64)
+    dmax_film = np.nanmax(film_curves, axis=0)
+    wires["cmy_film"] = {"d_min": dmin_film.tolist(), "d_max": dmax_film.tolist()}
+
+    if not args.positive:
+        axes_b = [np.linspace(dmin_film[c], dmax_film[c], args.res_bc) for c in range(3)]
+        gridb = np.stack(np.meshgrid(*axes_b, indexing="ij"), axis=-1).reshape(-1, 3)
+        log_ep = run_tap(pipeline, gridb, "cmy_film", "log_e_print")
+        log_ep.reshape(args.res_bc, args.res_bc, args.res_bc, 3).astype("<f2").tofile(outdir / "lut_b.f16")
+        wires["lut_b"] = {"res": args.res_bc, "input": "cmy_film density", "output": "log_e_print"}
+
+        pcurves = np.asarray(paper.data.density_curves, dtype=np.float64)
+        dmin_p, dmax_p = np.nanmin(pcurves, axis=0), np.nanmax(pcurves, axis=0)
+        axes_c = [np.linspace(dmin_p[c], dmax_p[c], args.res_bc) for c in range(3)]
+        gridc = np.stack(np.meshgrid(*axes_c, indexing="ij"), axis=-1).reshape(-1, 3)
+        rgb = run_tap(pipeline, gridc, "cmy_print", "rgb_out")
+        rgb.reshape(args.res_bc, args.res_bc, args.res_bc, 3).astype("<f2").tofile(outdir / "lut_c.f16")
+        wires["lut_c"] = {"res": args.res_bc, "input": "cmy_print density", "output": f"linear {WORKING_GAMUT}",
+                          "d_min": dmin_p.tolist(), "d_max": dmax_p.tolist()}
+        lo = float(np.nanmin(np.asarray(paper.data.log_exposure))); hi = float(np.nanmax(np.asarray(paper.data.log_exposure)))
+        sweep_axis = np.linspace(lo, hi, 4096)
+        mid = float(np.mean(sweep_axis))
+        sweeps = []
+        for c in range(3):
+            pts = np.full((len(sweep_axis), 3), mid); pts[:, c] = sweep_axis
+            sweeps.append(run_tap(pipeline, pts, "log_e_print", "cmy_print")[:, c])
+        np.stack([sweep_axis] + sweeps, axis=1).astype("<f4").tofile(outdir / "paper_curves.f32")
+        wires["paper_curves"] = {"log_exposure_min": lo, "log_exposure_max": hi, "n": 4096}
+    else:
+        axes_c = [np.linspace(dmin_film[c], dmax_film[c], args.res_bc) for c in range(3)]
+        gridc = np.stack(np.meshgrid(*axes_c, indexing="ij"), axis=-1).reshape(-1, 3)
+        rgb = run_tap(pipeline, gridc, "cmy_film", "rgb_out")
+        rgb.reshape(args.res_bc, args.res_bc, args.res_bc, 3).astype("<f2").tofile(outdir / "lut_cp.f16")
+        wires["lut_cp"] = {"res": args.res_bc, "input": "cmy_film density", "output": f"linear {WORKING_GAMUT}"}
+
+    # --- Film curves: final (normalized) + DIR-precorrected (curves_0) + grain layers ---
+    np.stack([log_exp] + [norm_curves[:, c] for c in range(3)], axis=1).astype("<f4").tofile(outdir / "film_curves.f32")
+    wires["film_curves"] = {"n": int(len(log_exp))}
+
+    from spektrafilm.model.couplers import (compute_density_curves_before_dir_couplers,
+                                            compute_dir_couplers_matrix)
+    dc = params.film_render.dir_couplers
+    matrix = compute_dir_couplers_matrix(dc) * float(dc.amount)
+    curves_0 = compute_density_curves_before_dir_couplers(
+        norm_curves, log_exp, matrix, positive=(profile.info.type == "positive"))
+    np.stack([log_exp] + [curves_0[:, c] for c in range(3)], axis=1).astype("<f4").tofile(outdir / "film_curves0.f32")
+    wires["film_curves0"] = {"n": int(len(log_exp))}
+
+    layers = np.asarray(profile.data.density_curves_layers, dtype=np.float64)  # (256,3,3)
+    layers.astype("<f4").tofile(outdir / "film_layers.f32")
+    wires["film_layers"] = {"shape": list(layers.shape), "order": "log_point x sublayer x channel (profile JSON layout; verified vs interp_density_cmy_layers)"}
+
+    # --- Scalars from NON-lut digest (stock specifics applied; lut_mode zeroes spatial params) ---
+    from spektrafilm.runtime.params_builder import digest_params as _digest, init_params as _init
+    _p = _init(film_profile=args.film, print_profile=args.print_id)
+    _p.io.scan_film = args.positive
+    _p = _digest(_p)
+    h, g = _p.film_render.halation, _p.film_render.grain
+    scalars = {
+        "note": "Runtime-applied scalars (NOT baked). B/W corrections ON (our DECISION, spec §8.4/§8.1-P); boost uses frame max.",
+        "density_curve_gamma": float(_p.film_render.density_curve_gamma),
+        "halation": {
+            "active": bool(h.active), "boost_ev": float(h.boost_ev), "boost_range": float(h.boost_range),
+            "protect_ev": float(h.protect_ev),
+            "scatter_amount": float(h.scatter_amount), "scatter_spatial_scale": float(h.scatter_spatial_scale),
+            "scatter_core_um": [float(x) for x in h.scatter_core_um],
+            "scatter_tail_um": [float(x) for x in h.scatter_tail_um],
+            "scatter_tail_weight": [float(x) for x in h.scatter_tail_weight],
+            "halation_amount": float(h.halation_amount), "halation_spatial_scale": float(h.halation_spatial_scale),
+            "halation_strength": [float(x) for x in h.halation_strength],
+            "halation_first_sigma_um": [float(x) for x in h.halation_first_sigma_um],
+            "halation_n_bounces": int(h.halation_n_bounces), "halation_bounce_decay": float(h.halation_bounce_decay),
+            "halation_renormalize": bool(h.halation_renormalize),
+        },
+        "dir_couplers": {
+            "active": bool(dc.active), "amount": float(dc.amount),
+            "matrix": [[float(x) for x in row] for row in matrix],
+            "diffusion_size_um": float(dc.diffusion_size_um), "diffusion_tail_um": float(dc.diffusion_tail_um),
+            "diffusion_tail_weight": float(dc.diffusion_tail_weight),
+        },
+        "grain": {
+            "active": bool(g.active), "sublayers_active": bool(g.sublayers_active),
+            "particle_area_um2": float(g.particle_area_um2),
+            "particle_scale": [float(x) for x in g.particle_scale],
+            "particle_scale_layers": [float(x) for x in g.particle_scale_layers],
+            "density_min": [float(x) for x in g.density_min],
+            "uniformity": [float(x) for x in g.uniformity],
+            "blur": float(g.blur), "blur_dye_clouds_um": float(g.blur_dye_clouds_um),
+            "micro_structure": [float(x) for x in g.micro_structure],
+            "n_sub_layers": int(g.n_sub_layers),
+        },
+        "scanner": {"unsharp_mask": [float(x) for x in _p.scanner.unsharp_mask],
+                    "lens_blur": float(_p.scanner.lens_blur)},
+        "bw_correction": compute_bw_scalars(args.film, args.print_id, args.positive),
+        "profile_type": profile.info.type,
+    }
+    (outdir / "wires.json").write_text(json.dumps(wires, indent=2))
+    (outdir / "scalars.json").write_text(json.dumps(scalars, indent=2))
+    write_pack_bin(outdir, args, wires, scalars)
+
+    hh = hashlib.sha256()
+    for name in sorted(p.name for p in outdir.iterdir() if p.name != "pack.sha256"):
+        hh.update((outdir / name).read_bytes())
+    (outdir / "pack.sha256").write_text(hh.hexdigest() + "\n")
+    print(f"baked {args.film} ({'P' if args.positive else 'N'}) -> {outdir}  pack={hh.hexdigest()[:16]}...")
+    print("NEXT (mandatory): bake/validate.py ΔE gate — tables untrusted until it passes (spec §8.2/§13).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

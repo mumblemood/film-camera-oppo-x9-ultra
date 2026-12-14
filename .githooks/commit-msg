@@ -1,0 +1,7 @@
+#!/bin/sh
+# Append OpenCode co-author trailer if missing.
+msg_file="$1"
+if ! grep -qi '^Co-authored-by:.*opencode' "$msg_file"; then
+  printf '\nCo-authored-by: OpenCode <noreply@opencode.ai>\n' >> "$msg_file"
+fi
+exit 0

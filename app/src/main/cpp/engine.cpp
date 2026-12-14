@@ -1,0 +1,429 @@
+// Film engine chain (ADR-001 order):
+//   LUT-A -> boost -> scatter/halation (linear) -> log10 -> DIR (curves_0 + spatial inhibitor)
+//   -> grain -> [N: LUT-B -> xprintFactor -> paper curves -> LUT-C | P: LUT-C']
+//   -> B/W Y-scalar -> unsharp -> gamut convert -> CCTF + IGN dither -> bytes.
+// All scalars from pack.bin (see pack.h); physics ports in spatial.cpp/grain.cpp.
+#include "engine.h"
+
+#include "color.h"
+#include "dng.h"
+#include "grain.h"
+#include "pack.h"
+#include "spatial.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <cstdlib>
+
+namespace fc {
+namespace {
+
+// Tetrahedral sampling (same decomposition as bake/validate.py, unit-verified there).
+void tetraSampleChannel(const float* table, int res, float x, float y, float z, float out3[3]) {
+  float px = std::clamp(x, 0.f, 1.f) * (res - 1), py = std::clamp(y, 0.f, 1.f) * (res - 1), pz = std::clamp(z, 0.f, 1.f) * (res - 1);
+  int x0 = std::clamp((int)std::floor(px), 0, res - 2);
+  int y0 = std::clamp((int)std::floor(py), 0, res - 2);
+  int z0 = std::clamp((int)std::floor(pz), 0, res - 2);
+  float fx = px - x0, fy = py - y0, fz = pz - z0;
+  float fr[3] = {fx, fy, fz};
+  int perm[3] = {0, 1, 2};
+  // descending order of fractions
+  for (int i = 0; i < 3; ++i) for (int j = i + 1; j < 3; ++j) if (fr[perm[j]] > fr[perm[i]]) std::swap(perm[i], perm[j]);
+  int a = perm[0], b = perm[1], c = perm[2];
+  float fa = fr[a], fb = fr[b], fc_ = fr[c];
+  int base[3] = {x0, y0, z0};
+  int ca_off[3] = {0, 0, 0}; ca_off[a] = 1;
+  int cb_off[3] = {0, 0, 0}; cb_off[a] = 1; cb_off[b] = 1;
+  for (int ch = 0; ch < 3; ++ch) {
+    auto at = [&](int i, int j, int k) { return table[(((size_t)i * res + j) * res + k) * 3 + ch]; };
+    float c000 = at(base[0], base[1], base[2]);
+    float c111 = at(base[0] + 1, base[1] + 1, base[2] + 1);
+    float ca = at(base[0] + ca_off[0], base[1] + ca_off[1], base[2] + ca_off[2]);
+    float cb = at(base[0] + cb_off[0], base[1] + cb_off[1], base[2] + cb_off[2]);
+    out3[ch] = c000 + (fa - fb) * (ca - c000) + (fb - fc_) * (cb - c000) + fc_ * (c111 - c000);
+  }
+}
+
+// Sample a 3D LUT in place over img. coords per channel normalized via (v-lo)/(hi-lo).
+void sampleLut(Image3& img, const std::vector<float>& table, int res,
+               const float lo[3], const float hi[3]) {
+  auto fn = [](int y0, int y1, void* v) {
+    struct C { Image3* img; const std::vector<float>* t; int res; float lo[3], hi[3]; };
+    auto* ctx = (C*)v;
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < ctx->img->w; ++x) {
+        size_t i = ((size_t)y * ctx->img->w + x) * 3;
+        float in[3] = {ctx->img->px[i], ctx->img->px[i + 1], ctx->img->px[i + 2]};
+        float co[3];
+        for (int c = 0; c < 3; ++c) co[c] = (in[c] - ctx->lo[c]) / (ctx->hi[c] - ctx->lo[c]);
+        float o[3];
+        tetraSampleChannel(ctx->t->data(), ctx->res, co[0], co[1], co[2], o);
+        ctx->img->px[i] = o[0]; ctx->img->px[i + 1] = o[1]; ctx->img->px[i + 2] = o[2];
+      }
+  };
+  struct Ctx { Image3* img; const std::vector<float>* t; int res; float lo[3], hi[3]; };
+  Ctx ctx{&img, &table, res, {lo[0], lo[1], lo[2]}, {hi[0], hi[1], hi[2]}};
+  parallelRows(img.h, fn, &ctx);
+}
+
+void interpCurvesInPlace(Image3& img, const std::vector<float>& curves /*n x4*/) {
+  int n = (int)(curves.size() / 4);
+  if (n <= 0) return;
+  auto fn = [](int y0, int y1, void* v) {
+    struct C { Image3* img; const std::vector<float>* curves; int n; };
+    auto* ctx = (C*)v;
+    const float* cu = ctx->curves->data();
+    int nn = ctx->n;
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < ctx->img->w; ++x) {
+        size_t i = ((size_t)y * ctx->img->w + x) * 3;
+        for (int c = 0; c < 3; ++c) {
+          float xv = ctx->img->px[i + c];
+          if (xv <= cu[0]) { ctx->img->px[i + c] = cu[1 + c]; continue; }
+          if (xv >= cu[(size_t)(nn - 1) * 4]) { ctx->img->px[i + c] = cu[(size_t)(nn - 1) * 4 + 1 + c]; continue; }
+          int lo = 0, hi = nn - 1;
+          while (hi - lo > 1) { int mid = (lo + hi) / 2; if (cu[(size_t)mid * 4] <= xv) lo = mid; else hi = mid; }
+          float x0 = cu[(size_t)lo * 4], x1 = cu[(size_t)hi * 4];
+          float t = x1 > x0 ? (xv - x0) / (x1 - x0) : 0.f;
+          float yv0 = cu[(size_t)lo * 4 + 1 + c], yv1 = cu[(size_t)hi * 4 + 1 + c];
+          ctx->img->px[i + c] = yv0 + t * (yv1 - yv0);
+        }
+      }
+  };
+  struct Ctx { Image3* img; const std::vector<float>* curves; int n; };
+  Ctx ctx{&img, &curves, n};
+  parallelRows(img.h, fn, &ctx);
+}
+
+void boostHighlights(Image3& img, float boostEv, float boostRange, float protectEv) {
+  if (boostEv <= 0.f) return;
+  float maxRaw = 0.f;
+  for (float v : img.px) maxRaw = std::max(maxRaw, v);
+  if (maxRaw == 0.f) return;
+  float rawX0 = std::clamp(0.184f * std::pow(2.f, protectEv), 0.f, maxRaw);
+  if (rawX0 >= maxRaw) return;
+  float a = std::pow(28.f, 1.f - boostRange);
+  float x0 = rawX0 / maxRaw;
+  float denom = std::exp(a * (1.f - x0)) - a * (1.f - x0) - 1.f;
+  if (denom <= 0.f) return;
+  float k = (std::pow(2.f, boostEv) - 1.f) / denom;
+  float scale = k * maxRaw;
+  float invMax = 1.f / maxRaw;
+  for (float& v : img.px) {
+    if (v > rawX0) {
+      float dx = (v - rawX0) * invMax;
+      v += scale * (std::exp(a * dx) - a * dx - 1.f);
+    }
+  }
+}
+
+void applyHalation(Image3& img, float pixelSizeUm, const Pack& p) {
+  const float* F = p.f;
+  if (F[27] < 0.5f) return;  // hal_active
+  boostHighlights(img, F[28], F[29], F[30]);
+  float sAmount = F[31], sScale = F[32];
+  float wS[3] = {F[39], F[40], F[41]};
+  float sigmaCore[3], lambdaTail[3];
+  for (int c = 0; c < 3; ++c) {
+    sigmaCore[c] = F[33 + c] * sScale / pixelSizeUm;
+    lambdaTail[c] = F[36 + c] * sScale / pixelSizeUm;
+  }
+  if (sAmount > 0.f) {
+    Image3 core(img.w, img.h), tail(img.w, img.h);
+    gaussianFilter(img, core, sigmaCore);
+    exponentialFilter(img, tail, lambdaTail);
+    for (size_t i = 0; i < img.px.size(); ++i) {
+      int c = (int)(i % 3);
+      float scattered = (1.f - wS[c]) * core.px[i] + wS[c] * tail.px[i];
+      img.px[i] = (1.f - sAmount) * img.px[i] + sAmount * scattered;
+    }
+  }
+  float hAmount = F[42], hScale = F[43];
+  float aTot[3] = {F[44] * hAmount, F[45] * hAmount, F[46] * hAmount};
+  float sigmaH[3] = {F[47] * hScale / pixelSizeUm, F[48] * hScale / pixelSizeUm, F[49] * hScale / pixelSizeUm};
+  int nB = (int)std::round(F[50]);
+  float rho = F[51];
+  bool anyH = (aTot[0] > 0 || aTot[1] > 0 || aTot[2] > 0);
+  if (nB >= 1 && anyH) {
+    float decaySum = 0.f;
+    float wgt[16];
+    int nn = std::min(nB, 16);
+    for (int k = 0; k < nn; ++k) { wgt[k] = std::pow(rho, (float)k); decaySum += wgt[k]; }
+    for (int k = 0; k < nn; ++k) wgt[k] /= decaySum;
+    Image3 blurAcc(img.w, img.h), tmp(img.w, img.h);
+    for (int k = 0; k < nn; ++k) {
+      float sk = std::sqrt((float)(k + 1));
+      float sig[3] = {sigmaH[0] * sk, sigmaH[1] * sk, sigmaH[2] * sk};
+      gaussianFilter(img, tmp, sig);
+      for (size_t i = 0; i < img.px.size(); ++i) blurAcc.px[i] += wgt[k] * tmp.px[i];
+    }
+    bool renorm = F[52] > 0.5f;
+    for (size_t i = 0; i < img.px.size(); ++i) {
+      int c = (int)(i % 3);
+      float v = img.px[i] + aTot[c] * blurAcc.px[i];
+      img.px[i] = renorm ? v / (1.f + aTot[c]) : v;
+    }
+  }
+}
+
+float printFactorAt(const Pack& p, float ev) {
+  if (p.printFactors.size() != 17) return 1.f;
+  float t = std::clamp((ev + 4.f) * 2.f, 0.f, 16.f);  // index in 0.5EV steps
+  int i = (int)std::floor(t);
+  if (i >= 16) return p.printFactors[16];
+  float frac = t - i;
+  return p.printFactors[i] * (1 - frac) + p.printFactors[i + 1] * frac;
+}
+
+float ignDither(int x, int y) {
+  // Jimenez interleaved gradient noise (blue-noise-like ordered dither).
+  float px = (float)x + 5.588238f, py = (float)y + 5.588238f;
+  float v = 0.06711056f * px + 0.00583715f * py;
+  v = 52.4523f * (v - std::floor(v));
+  return v - std::floor(v);
+}
+
+uint8_t encodeByte(float lin, int x, int y) {
+  float c = std::max(lin, 0.f);
+  float enc = (c <= 0.0031308f) ? 12.92f * c : 1.055f * std::pow(c, 1.f / 2.4f) - 0.055f;
+  float q = enc * 255.f + ignDither(x, y);
+  int qi = (int)std::floor(q);
+  return (uint8_t)std::clamp(qi, 0, 255);
+}
+
+}  // namespace
+
+int developFilm(const std::string& dngPath, const std::string& outPath,
+                const std::string& packDir, const EngineParams& prm,
+                const std::function<void(float)>& progressCb) {
+  auto progress = [&](float f) { if (progressCb) progressCb(f); };
+  const bool dbg = std::getenv("FC_DEBUG") != nullptr;
+  auto stageMean = [&](const char* name, const Image3& im) {
+    if (!dbg) return;
+    double s[3] = {0, 0, 0};
+    for (size_t i = 0; i + 2 < im.px.size(); i += 3) for (int c = 0; c < 3; ++c) s[c] += im.px[i + c];
+    size_t n = im.px.size() / 3;
+    std::fprintf(stderr, "[fc] %-18s mean %.4f %.4f %.4f\n", name, s[0] / n, s[1] / n, s[2] / n);
+  };
+  // Neutral compare render (Viewer hold-to-compare, spec §11.4 S4): packDir
+  // ends with /__neutral__ -> plain develop (DNG->linear->crop->encode), no film.
+  const bool neutral = packDir.size() >= 11 && packDir.compare(packDir.size() - 11, 11, "__neutral__") == 0;
+  Pack pack;
+  if (!neutral && !loadPack(packDir, pack)) return -1;
+
+  LinearImage lin = developDngToLinear(dngPath, prm.rotationDegrees);
+  if (!lin.ok) return -4;
+  if (!lin.debugJson.empty()) {
+    std::ofstream dbg(outPath + ".debug.json");
+    dbg << lin.debugJson;
+  }
+  progress(0.10f);
+  Image3 img(lin.w, lin.h);
+  img.px = std::move(lin.rgb);
+
+  // FULL SENSOR — no crop (owner decision 2026-12-13, overrides spec §7.11 3:2 crop):
+  // developed frame = the entire sensor readout (already orientation-corrected by dng.cpp).
+  const float pixelSizeUm = 36000.0f / (float)std::max(img.w, img.h);  // 36mm = sensor long edge reference
+
+  // Exposure normalisation (§7.9) + film_ev scalar (homogeneous, see ADR-001 notes).
+  // appliedAeBiasEv is SIGNED compensation (-0.7): restore is 2^(-bias) (see Exposure.kt).
+  // User EV wheel = scene exposure at develop time (linear light, before the film).
+  // Keep it here: applying EV at the print stage fights auto print-exposure and
+  // clips whites (pink highlights). Reference film_ev stays 0 (box speed).
+  float exposureScale = std::pow(2.f, -prm.appliedAeBiasEv) * prm.kDevice * std::pow(2.f, prm.filmEv);
+  for (float& v : img.px) v *= exposureScale;
+
+  if (!neutral) {
+  // LUT-A: log10 axes -> linear layer raw
+  float logLo[3] = {pack.f[0], pack.f[0], pack.f[0]};
+  float logHi[3] = {pack.f[1], pack.f[1], pack.f[1]};
+  {
+    auto fn = [](int y0, int y1, void* v) {
+      struct C { Image3* img; };
+      auto* ctx = (C*)v;
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < ctx->img->w; ++x) {
+          size_t i = ((size_t)y * ctx->img->w + x) * 3;
+          for (int c = 0; c < 3; ++c)
+            ctx->img->px[i + c] = std::log10(std::max(ctx->img->px[i + c], 1e-10f));
+        }
+    };
+    struct Ctx { Image3* img; };
+    Ctx ctx{&img};
+    parallelRows(img.h, fn, &ctx);
+  }
+  sampleLut(img, pack.lutA, (int)pack.resA, logLo, logHi);
+  stageMean("LUT-A", img);
+  progress(0.25f);
+
+  // Halation (linear layer raw; includes boost when configured)
+  applyHalation(img, pixelSizeUm, pack);
+  // B/W filming exposure correction (Path P scalar from bake; 1.0 for negatives).
+  // Reference order in filming.expose: halation -> x correction -> log10.
+  if (pack.filmingFactor != 1.0f)
+    for (float& v : img.px) v *= pack.filmingFactor;
+  progress(0.40f);
+  stageMean("halation+filmingF", img);
+
+  // log10 -> DIR + curves_0
+  {
+    auto fn = [](int y0, int y1, void* v) {
+      struct C { Image3* img; };
+      auto* ctx = (C*)v;
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < ctx->img->w; ++x) {
+          size_t i = ((size_t)y * ctx->img->w + x) * 3;
+          for (int c = 0; c < 3; ++c)
+            ctx->img->px[i + c] = std::log10(std::max(ctx->img->px[i + c], 0.f) + 1e-10f);
+        }
+    };
+    struct Ctx { Image3* img; };
+    Ctx ctx{&img};
+    parallelRows(img.h, fn, &ctx);
+  }
+  if (pack.f[23] > 0.5f) {  // DIR active
+    Image3 dFinal = img;
+    interpCurvesInPlace(dFinal, pack.filmCurves);
+    Image3 corr(img.w, img.h);
+    float dmaxF[3] = {-1e30f, -1e30f, -1e30f};
+    int nf = pack.nFilm();
+    for (int i = 0; i < nf; ++i)
+      for (int c = 0; c < 3; ++c) dmaxF[c] = std::max(dmaxF[c], pack.filmCurves[(size_t)i * 4 + 1 + c]);
+    // corr = silver @ M (donor rows -> receiver cols)
+    struct DirCtx { Image3* silver; Image3* corr; float M[9]; bool positive; float dmax[3]; };
+    DirCtx dctx{&dFinal, &corr,
+                {pack.f[14], pack.f[15], pack.f[16], pack.f[17], pack.f[18], pack.f[19], pack.f[20], pack.f[21], pack.f[22]},
+                pack.positive, {dmaxF[0], dmaxF[1], dmaxF[2]}};
+    parallelRows(img.h, [](int y0, int y1, void* v) {
+      auto* ctx = (DirCtx*)v;
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < ctx->silver->w; ++x) {
+          size_t i = ((size_t)y * ctx->silver->w + x) * 3;
+          float sil[3];
+          for (int c = 0; c < 3; ++c) {
+            float d = ctx->silver->px[i + c];
+            sil[c] = ctx->positive ? (ctx->dmax[c] - d) : d;
+          }
+          for (int m = 0; m < 3; ++m) {
+            float s = 0.f;
+            for (int k = 0; k < 3; ++k) s += sil[k] * ctx->M[k * 3 + m];
+            ctx->corr->px[i + m] = s;
+          }
+        }
+    }, &dctx);
+    // Spatial inhibitor diffusion (reference formula), skipped when diffusion_size == 0 (lut pointwise path)
+    float diffPx = pack.f[24] / pixelSizeUm;
+    if (diffPx > 0.f) {
+      float tailPx = pack.f[25] / pixelSizeUm;
+      float tw = pack.f[26];
+      Image3 gBlur(img.w, img.h), eBlur(img.w, img.h);
+      float sigG[3] = {diffPx, diffPx, diffPx};
+      gaussianFilter(corr, gBlur, sigG);
+      float sigE[3] = {tailPx, tailPx, tailPx};
+      exponentialFilter(corr, eBlur, sigE);
+      for (size_t i = 0; i < corr.px.size(); ++i) corr.px[i] = (1.f - tw) * gBlur.px[i] + tw * eBlur.px[i];
+    }
+    for (size_t i = 0; i < img.px.size(); ++i) img.px[i] -= corr.px[i];
+  }
+  interpCurvesInPlace(img, pack.filmCurves0);
+  stageMean("DIR curves0", img);
+  progress(0.55f);
+
+  // Grain (density domain, in place)
+  applyGrain(img, pixelSizeUm, pack, pack.filmCurves, pack.filmLayers, pack.positive);
+  stageMean("grain", img);
+  progress(0.65f);
+
+  if (!pack.positive) {
+    float lo[3] = {pack.f[2], pack.f[3], pack.f[4]};
+    float hi[3] = {pack.f[5], pack.f[6], pack.f[7]};
+    sampleLut(img, pack.lutB, (int)pack.resBC, lo, hi);  // -> log_e_print
+    // Auto print exposure (spec §8.1, reference _compute_exposure_factor_midgray with
+    // normalize+compensation): the baked per-EV factor table is keyed by the equivalent
+    // CAMERA exposure compensation — here the capture wheel EV (prm.sceneEv), which is
+    // already baked into the RAW. Keying at 0 (previous behaviour) left wheel exposure
+    // uncompensated: +2 EV blew highlights pink past the paper shoulder and -1 EV
+    // stayed crushed dark — a lab printer would have held print midgrey in both cases.
+    // The +1.0 develop baseline and re-develop rescue EV are intentional lifts OUTSIDE
+    // this compensation (they are not part of sceneEv), so they still brighten/darken.
+    float factor = prm.autoPrintExposure ? printFactorAt(pack, prm.sceneEv) : 1.f;
+    float mul = factor * std::pow(2.f, prm.printExposureCompensationEv);
+    for (size_t i = 0; i < img.px.size(); ++i) {
+      float raw = std::pow(10.f, img.px[i]) * mul;
+      img.px[i] = std::log10(std::max(raw, 0.f) + 1e-10f);
+    }
+    interpCurvesInPlace(img, pack.paperCurves);
+    float plo[3] = {pack.f[8], pack.f[9], pack.f[10]};
+    float phi[3] = {pack.f[11], pack.f[12], pack.f[13]};
+    sampleLut(img, pack.lutC, (int)pack.resBC, plo, phi);  // -> linear ProPhoto
+  } else {
+    float lo[3] = {pack.f[2], pack.f[3], pack.f[4]};
+    float hi[3] = {pack.f[5], pack.f[6], pack.f[7]};
+    sampleLut(img, pack.lutC, (int)pack.resBC, lo, hi);  // LUT-C' -> linear ProPhoto
+  }
+  progress(0.80f);
+
+  // B/W correction scalar (stock-constant m/q from bake; Y from linear ProPhoto)
+  if (pack.f[72] > 0.5f) {
+    Mat3 pp2xyz = proPhotoToXyz();
+    float wy0 = pp2xyz[1][0], wy1 = pp2xyz[1][1], wy2 = pp2xyz[1][2];
+    float m = pack.f[73], q = pack.f[74];
+    for (size_t i = 0; i + 2 < img.px.size(); i += 3) {
+      float Y = wy0 * img.px[i] + wy1 * img.px[i + 1] + wy2 * img.px[i + 2];
+      float scaled = m * Y + q;
+      // Soft white shoulder instead of hard clip(mY+q,0,1): the hard clip made
+      // develop EV > ~0.15 EV saturate to a flat pink-ish white (owner report).
+      // For values above the white level, compress gently toward 1 while preserving
+      // relative channel differences (no hue flip). 1.0 is still diffuse white.
+      float Yc;
+      if (scaled <= 1.f) Yc = std::max(scaled, 0.f);
+      else Yc = 1.f + (scaled - 1.f) / (1.f + (scaled - 1.f));  // x/(1+x): 2->1.5, 4->1.75
+      float s = Yc / (Y + 1e-10f);
+      if (Y <= 0.f) s = 0.f;
+      img.px[i] *= s; img.px[i + 1] *= s; img.px[i + 2] *= s;
+    }
+  }
+
+  // Scanner unsharp (reference applies on RGB after conversion; linear ops commute)
+  if (pack.f[76] > 0.f && pack.f[75] > 0.f) {
+    Image3 sharp(img.w, img.h);
+    unsharpMask(img, sharp, pack.f[75], pack.f[76]);
+    img.px.swap(sharp.px);
+  }
+  progress(0.90f);
+  }
+
+  // Gamut convert + CCTF + dither, write bytes
+  Mat3 toGamut = (prm.gamut == 1) ? proPhotoToP3() : proPhotoToSrgb();
+  const int ow = img.w;
+  const int oh = img.h;
+  std::ofstream out(outPath, std::ios::binary);
+  if (!out) return -5;
+  out.write("FCIMG1", 6);
+  uint32_t wh[2] = {(uint32_t)ow, (uint32_t)oh};
+  out.write((const char*)wh, sizeof(wh));
+  std::vector<uint8_t> row((size_t)ow * 3);
+  for (int y = 0; y < oh; ++y) {
+    for (int x = 0; x < ow; ++x) {
+      const int sx = x;
+      const int sy = y;
+      size_t i = ((size_t)sy * img.w + sx) * 3;
+      std::array<float, 3> in{img.px[i], img.px[i + 1], img.px[i + 2]};
+      auto o = matVec(toGamut, in);
+      row[(size_t)x * 3] = encodeByte(o[0], x, y);
+      row[(size_t)x * 3 + 1] = encodeByte(o[1], x, y);
+      row[(size_t)x * 3 + 2] = encodeByte(o[2], x, y);
+    }
+    out.write((const char*)row.data(), (std::streamsize)row.size());
+    if (!out) return -5;
+  }
+  out.flush();
+  if (!out) return -5;
+  progress(1.0f);
+  return 0;
+}
+
+}  // namespace fc

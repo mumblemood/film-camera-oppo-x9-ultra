@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Lens ring -->
+    <path
+        android:fillColor="#F5F3EE"
+        android:fillType="evenOdd"
+        android:pathData="M26.5,54a27.5,27.5 0 1,0 55,0a27.5,27.5 0 1,0 -55,0ZM31.5,54a22.5,22.5 0 1,0 45,0a22.5,22.5 0 1,0 -45,0Z" />
+    <!-- Lens glass -->
+    <path
+        android:fillColor="#F5B93A"
+        android:pathData="M38,54a16,16 0 1,0 32,0a16,16 0 1,0 -32,0Z" />
+    <!-- Highlight -->
+    <path
+        android:fillColor="#F5F3EE"
+        android:pathData="M44.5,47.5a3,3 0 1,0 6,0a3,3 0 1,0 -6,0Z" />
+</vector>

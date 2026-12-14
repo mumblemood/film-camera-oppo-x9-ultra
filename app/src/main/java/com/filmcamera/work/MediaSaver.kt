@@ -1,0 +1,198 @@
+package com.filmcamera.work
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.exifinterface.media.ExifInterface
+import java.io.File
+import java.io.DataInputStream
+import java.io.FileInputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Encoded-RGB temp file (FCIMG1 from native) -> JPEG in DCIM/FilmCamera via
+ * MediaStore (spec §10). EXIF: description carries film/engine/pack hash;
+ * full XMP writing is deferred (androidx ExifInterface XMP support is partial).
+ */
+object MediaSaver {
+
+    data class RgbImage(val w: Int, val h: Int, val rgb: ByteArray)
+
+    fun readRgbFile(file: File): RgbImage {
+        DataInputStream(FileInputStream(file)).use { input ->
+            val magic = ByteArray(6)
+            input.readFully(magic)
+            require(String(magic, Charsets.US_ASCII) == "FCIMG1") { "bad magic in encoded image" }
+            val w = input.readInt().let { java.lang.Integer.reverseBytes(it) }
+            val h = input.readInt().let { java.lang.Integer.reverseBytes(it) }
+            val rgb = ByteArray(w * h * 3)
+            input.readFully(rgb)
+            return RgbImage(w, h, rgb)
+        }
+    }
+
+    fun toBitmap(img: RgbImage): Bitmap {
+        val bmp = Bitmap.createBitmap(img.w, img.h, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(img.w * img.h)
+        for (i in pixels.indices) {
+            val r = img.rgb[i * 3].toInt() and 0xFF
+            val g = img.rgb[i * 3 + 1].toInt() and 0xFF
+            val b = img.rgb[i * 3 + 2].toInt() and 0xFF
+            pixels[i] = Color.rgb(r, g, b)
+        }
+        bmp.setPixels(pixels, 0, img.w, 0, 0, img.w, img.h)
+        return bmp
+    }
+
+    /**
+     * Copy a kept DNG/sidecar into DCIM/FilmCamera (SAME folder as JPEGs, owner request)
+     * for calibration/debugging. Tries, in order: MediaStore Files, MediaStore Downloads,
+     * direct File path. Returns description of the winning strategy or throws with all
+     * failures chained (never fails silently — worker records it in Prefs/Settings).
+     */
+    fun saveRawCopy(context: Context, src: File, displayName: String): String {
+        val mime = when {
+            displayName.endsWith(".dng", true) -> "application/octet-stream"  // Vivo MediaStore rejects x-adobe-dng mime
+            displayName.endsWith(".json", true) -> "application/json"
+            else -> "application/octet-stream"
+        }
+        val errors = mutableListOf<String>()
+        // A) MediaStore Files -> DCIM/FilmCamera
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/FilmCamera")
+                if (Build.VERSION.SDK_INT >= 29) put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(MediaStore.Files.getContentUri("external"), values)
+                ?: error("Files insert returned null")
+            context.contentResolver.openOutputStream(uri, "w")?.use { out ->
+                src.inputStream().use { it.copyTo(out) }
+            } ?: error("Files openOutputStream null")
+            if (Build.VERSION.SDK_INT >= 29) {
+                values.clear(); values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                context.contentResolver.update(uri, values, null, null)
+            }
+            return "files:$uri"
+        } catch (e: Exception) { errors += "files:${e.javaClass.simpleName}:${e.message}" }
+        // B) MediaStore Downloads -> Download/FilmCamera (API 29+ only)
+        if (Build.VERSION.SDK_INT >= 29) try {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FilmCamera")
+                if (Build.VERSION.SDK_INT >= 29) put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("Downloads insert returned null")
+            context.contentResolver.openOutputStream(uri, "w")?.use { out ->
+                src.inputStream().use { it.copyTo(out) }
+            } ?: error("Downloads openOutputStream null")
+            if (Build.VERSION.SDK_INT >= 29) {
+                values.clear(); values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                context.contentResolver.update(uri, values, null, null)
+            }
+            return "downloads:$uri"
+        } catch (e: Exception) { errors += "downloads:${e.javaClass.simpleName}:${e.message}" }
+        // C) Direct file path (may be blocked by scoped storage on modern Android; last resort)
+        try {
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), "FilmCamera")
+            dir.mkdirs()
+            val dest = File(dir, displayName)
+            src.copyTo(dest, overwrite = true)
+            return "direct:${dest.absolutePath}"
+        } catch (e: Exception) { errors += "direct:${e.javaClass.simpleName}:${e.message}" }
+        error("RAW export failed all strategies: " + errors.joinToString(" | "))
+    }
+
+    fun saveJpeg(
+        context: Context,
+        rgbFile: File,
+        displayName: String,
+        filmLabel: String,
+        engineVersion: String,
+        dataPackHash: String,
+        epochMs: Long,
+        lensMm: Int = 0,
+        zoomRatio: Float = 1f,
+        evCompensationEv: Float = 0f,
+        jpegQuality: Int = 95,
+    ): Uri {
+        val img = readRgbFile(rgbFile)
+        val bmp = toBitmap(img)
+        // Encode + tag in a real temp file, THEN copy into MediaStore. The previous
+        // implementation tagged the JPEG through a ContentResolver "rw" file descriptor
+        // and swallowed the exception, so on devices whose provider returns a read-only
+        // fd every saved photo ended up with NO EXIF at all — which broke Roll grouping
+        // (film label lives in ImageDescription), the viewer's metadata card and any
+        // external tooling. File-based ExifInterface.saveAttributes() is reliable.
+        val staged = File(context.cacheDir, "exif_${System.nanoTime()}.jpg")
+        try {
+            staged.outputStream().use { out ->
+                check(bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)) { "JPEG encode failed" }
+            }
+            bmp.recycle()
+            val stamp = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(epochMs))
+            val exif = ExifInterface(staged.absolutePath)
+            // Provenance string is parsed by RollScreen/ViewerScreen: film · engine · pack.
+            exif.setAttribute(
+                ExifInterface.TAG_IMAGE_DESCRIPTION,
+                "FilmCamera · $filmLabel · $engineVersion · pack ${dataPackHash.take(16)}"
+            )
+            exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, stamp)
+            exif.setAttribute(ExifInterface.TAG_DATETIME, stamp)
+            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, stamp)
+            exif.setAttribute(ExifInterface.TAG_MAKE, "FilmCamera")
+            exif.setAttribute(ExifInterface.TAG_MODEL, "FilmCamera")
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, engineVersion)
+            exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+            if (lensMm > 0) {
+                val effMm = kotlin.math.round(lensMm * zoomRatio).toInt().coerceAtLeast(1)
+                exif.setAttribute(ExifInterface.TAG_LENS_MAKE, "FilmCamera")
+                exif.setAttribute(ExifInterface.TAG_LENS_MODEL, "${lensMm}mm")
+                exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "$effMm/1")
+            }
+            val evNum = kotlin.math.round(evCompensationEv * 100f).toInt()
+            exif.setAttribute(ExifInterface.TAG_EXPOSURE_BIAS_EV, "$evNum/100")
+            exif.saveAttributes()
+
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/FilmCamera")
+                put(MediaStore.Images.Media.DATE_TAKEN, epochMs)
+                if (Build.VERSION.SDK_INT >= 29) put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("MediaStore insert failed")
+            try {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    staged.inputStream().use { it.copyTo(out) }
+                } ?: error("cannot open MediaStore output")
+            } catch (e: Exception) {
+                try {
+                    context.contentResolver.delete(uri, null, null)
+                } catch (ignored: Exception) {
+                    // Best-effort cleanup of the pending row; the original error wins.
+                }
+                throw e
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                context.contentResolver.update(uri, values, null, null)
+            }
+            return uri
+        } finally {
+            staged.delete()
+        }
+    }
+}

@@ -1,0 +1,22 @@
+.gradle/
+build/
+app/build/
+local.properties
+# Signing material — NEVER commit (CI injects from GitHub Actions secrets)
+keystore.properties
+*.keystore
+*.jks
+*.apk
+*.aab
+# M0 goldens + baked packs are versioned artifacts on desktop; keep out of git by default
+goldens/
+packs/
+*.f16
+*.f32
+__pycache__/
+
+# Baked packs are CI artifacts (regenerated from pinned reference)
+app/src/main/assets/packs/
+*.o
+# Owner-supplied on-device calibration shots (large JPEGs/DNGs; local only)
+debug/

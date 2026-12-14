@@ -1,0 +1,268 @@
+package com.filmcamera.capture
+
+import android.content.Context
+import android.os.SystemClock
+import android.view.Surface
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.filmcamera.data.Prefs
+import com.filmcamera.domain.CameraLens
+import com.filmcamera.domain.CameraUiState
+import com.filmcamera.domain.Exposure
+import com.filmcamera.domain.Film
+import com.filmcamera.domain.GridType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * Camera layer on direct Camera2 (Camera2Controller). One session per physical lens
+ * on a persistent preview surface; switching reopens that lens only (the path that
+ * works on this HAL — CameraX physical binds stall their preview for seconds).
+ * Public API is unchanged for the UI: uiState, availableLenses, lensMm, switchLens,
+ * onEvCompChanged (real camera exposure compensation), focusAtDisplay, captureRaw.
+ */
+class CameraViewModel : ViewModel() {
+
+    private val _uiState = MutableStateFlow(CameraUiState())
+    val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
+
+    private val _availableLenses = MutableStateFlow<Set<CameraLens>>(emptySet())
+    val availableLenses: StateFlow<Set<CameraLens>> = _availableLenses.asStateFlow()
+
+    private val _lensMm = MutableStateFlow<Map<CameraLens, Int>>(emptyMap())
+    val lensMm: StateFlow<Map<CameraLens, Int>> = _lensMm.asStateFlow()
+
+    /** Device tilt degrees provider (set by MainActivity from its OrientationEventListener). */
+    var deviceDegreesProvider: () -> Int = { 0 }
+
+    private var appContext: Context? = null
+    private var controller: Camera2Controller? = null
+    private var specs = mutableMapOf<CameraLens, Camera2Controller.LensInfo>()
+    private var lensZoomBase = 1f
+    private var boundLens: CameraLens = CameraLens.MAIN
+    private var switchSeq = 0
+    private var switchJob: Job? = null
+    private var switchStartMs = 0L
+    /** Latest preview surface, stashed so a surface that arrives before the controller
+     *  exists (cold-start race) can be replayed instead of being silently dropped. */
+    private var pendingSurface: Surface? = null
+    /** Set when the initial openLens timed out/failed with no fallback left; the next
+     *  surface delivery retries the open (the usual cause is the race above). */
+    private var initialOpenFailed = false
+
+    fun start(appContext: Context) {
+        this.appContext = appContext.applicationContext
+        val ctl = Camera2Controller(appContext.applicationContext)
+        controller = ctl
+        ctl.onFocusResult = { ok ->
+            _uiState.update { it.copy(focusState = if (ok) 1 else 3) }
+        }
+        ctl.onFirstFrame = {
+            val total = SystemClock.elapsedRealtime() - switchStartMs
+            if (_uiState.value.isSwitching) _uiState.update { it.copy(isSwitching = false) }
+        }
+        pendingSurface?.let { surf ->
+            if (runCatching { surf.isValid }.getOrDefault(false)) {
+                ctl.setPreviewSurface(surf)
+            } else {
+                pendingSurface = null
+            }
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            val infos = runCatching { ctl.discover() }.getOrDefault(emptyList())
+            val found = mutableSetOf<CameraLens>()
+            val mm = mutableMapOf<CameraLens, Int>()
+            for (info in infos) {
+                val lens = classify(info.mm) ?: continue
+                if (lens in found) continue
+                found += lens
+                specs[lens] = info
+                mm[lens] = info.mm
+            }
+            _lensMm.value = mm
+            _availableLenses.value = found
+            if (found.isEmpty()) {
+                _uiState.update { it.copy(rawSupported = false) }
+                return@launch
+            }
+            val initial = if (_uiState.value.lens in found) _uiState.value.lens else CameraLens.MAIN
+            openLens(initial, seq = ++switchSeq)
+        }
+    }
+
+    private fun classify(mm: Int): CameraLens? = when {
+        mm < 19 -> CameraLens.ULTRA_WIDE
+        mm > 34 -> CameraLens.TELE
+        mm in 15..40 -> CameraLens.MAIN
+        else -> null
+    }
+
+    fun previewSizeForLens(lens: CameraLens): android.util.Size? = specs[lens]?.previewSize
+
+    fun setPreviewSurface(surface: Surface) {
+        pendingSurface = surface
+        val ctl = controller
+        if (ctl == null) {
+            return
+        }
+        ctl.setPreviewSurface(surface)
+        if (initialOpenFailed) {
+            initialOpenFailed = false
+            val lens = _uiState.value.lens
+            _uiState.update { it.copy(rawSupported = true) }
+            switchJob?.cancel()
+            switchJob = viewModelScope.launch { openLens(lens, seq = ++switchSeq) }
+        }
+    }
+
+    fun onPreviewSurfaceDestroyed() {
+        pendingSurface = null
+        controller?.clearPreviewSurface()
+    }
+
+    private suspend fun openLens(lens: CameraLens, seq: Int) {
+        val ctl = controller ?: return
+        val info = specs[lens] ?: return
+        val t0 = SystemClock.elapsedRealtime()
+        switchStartMs = t0
+        boundLens = lens
+        lensZoomBase = 1f
+        _uiState.update {
+            it.copy(
+                lens = lens,
+                zoom = 1f,
+                focusPoint = null,
+                focusState = 0,
+                isSwitching = true,
+                sensorRotationDegrees = info.sensorRotation,
+                sensorAspect = if (info.pixelArray.height() > 0)
+                    info.pixelArray.width().toFloat() / info.pixelArray.height() else it.sensorAspect,
+            )
+        }
+        val ok = withContext(Dispatchers.IO) { runCatching { ctl.openLens(info) }.getOrDefault(false) }
+        val dt = SystemClock.elapsedRealtime() - t0
+        if (seq != switchSeq) { ; return }
+        if (!ok) {
+            // Fall back to main physical camera.
+            val main = specs[CameraLens.MAIN]
+            if (main != null && lens != CameraLens.MAIN) {
+                val ok2 = withContext(Dispatchers.IO) { runCatching { ctl.openLens(main) }.getOrDefault(false) }
+                if (ok2) {
+                    boundLens = CameraLens.MAIN
+                    lensZoomBase = (info.focalMm / (specs[CameraLens.MAIN]?.focalMm ?: 23f)).coerceAtLeast(0.1f)
+                    _uiState.update { it.copy(lens = CameraLens.MAIN, isSwitching = false) }
+                    applyBiasAndZoom()
+                    return
+                }
+            }
+            initialOpenFailed = true
+            _uiState.update { it.copy(isSwitching = false, rawSupported = false) }
+            return
+        }
+        initialOpenFailed = false
+        applyBiasAndZoom()
+        // First-frame callback clears isSwitching; backstop clears it anyway.
+        viewModelScope.launch {
+            delay(800)
+            if (_uiState.value.isSwitching && seq == switchSeq) _uiState.update { it.copy(isSwitching = false) }
+        }
+    }
+
+    /** Switch lens: serialized; last tap wins. Physical session per lens (Camera2 direct). */
+    fun switchLens(lens: CameraLens) {
+        val seq = ++switchSeq
+        if (lens == boundLens && lens == _uiState.value.lens) {
+            // Same pill tapped: drop pinch offset, re-centre.
+            _uiState.update { it.copy(zoom = 1f) }
+            applyBiasAndZoom()
+            return
+        }
+        if (lens !in _availableLenses.value) {
+            return
+        }
+        switchJob?.cancel()
+        switchJob = viewModelScope.launch { openLens(lens, seq) }
+    }
+
+    /** Real exposure compensation on the camera: user EV + protective bias, snapped/clamped by device. */
+    private fun applyBiasAndZoom() {
+        val ctl = controller ?: return
+        val info = ctl.current ?: return
+        val step = info.aeStep.takeIf { it > 0f } ?: 0.5f
+        val total = Exposure.AE_BIAS_EV + _uiState.value.evComp
+        val idxTotal = (total / step).roundToInt().coerceIn(info.aeRange.first, info.aeRange.last)
+        val idxBias = (Exposure.AE_BIAS_EV / step).roundToInt().coerceIn(info.aeRange.first, info.aeRange.last)
+        ctl.setExposureSteps(idxTotal)
+        val effZoom = (lensZoomBase * _uiState.value.zoom)
+            .coerceIn(info.zoomMin.coerceAtLeast(0.1f), info.zoomMax.coerceAtLeast(1f))
+        ctl.setZoom(effZoom)
+        _uiState.update { it.copy(appliedAeBiasEv = idxBias * step) }
+    }
+
+    fun onFilmSelected(film: Film) {
+        _uiState.update { it.copy(film = film) }
+        appContext?.let { ctx -> runCatching { Prefs.init(ctx); Prefs.lastFilmId = film.profileId } }
+    }
+
+    fun onEvCompChanged(ev: Float) {
+        _uiState.update { it.copy(evComp = Exposure.clampEvComp(ev)) }
+        applyBiasAndZoom() // live preview brightens/darkens immediately
+    }
+
+    /** Set the focus ring position (layout fraction) without starting metering. */
+    fun onFocusAt(xFraction: Float, yFraction: Float, focusState: Int) {
+        _uiState.update {
+            it.copy(focusPoint = xFraction.coerceIn(0f, 1f) to yFraction.coerceIn(0f, 1f), focusState = focusState)
+        }
+    }
+
+    fun clearFocusIndicator() = _uiState.update { it.copy(focusPoint = null) }
+
+    /** Tap-to-focus at a display fraction; rotation handled inside the controller. */
+    fun focusAtDisplay(fx: Float, fy: Float) {
+        _uiState.update { it.copy(focusPoint = fx.coerceIn(0f, 1f) to fy.coerceIn(0f, 1f), focusState = 0) }
+        val cw = Exposure.displayRotationCw(_uiState.value.sensorRotationDegrees, deviceDegreesProvider())
+        controller?.focusAtDisplay(fx, fy, cw)
+    }
+
+    /** Pinch gesture factor (multiplicative). */
+    fun onPinchZoom(factor: Float) {
+        val pinch = (_uiState.value.zoom * factor).coerceIn(0.5f, 4f)
+        _uiState.update { it.copy(zoom = pinch) }
+        applyBiasAndZoom()
+    }
+
+    fun setZoomRatioAbsolute(absoluteZoom: Float) {
+        val pinch = (absoluteZoom / lensZoomBase).coerceIn(0.5f, 4f)
+        _uiState.update { it.copy(zoom = pinch) }
+    }
+
+    fun setGrid(grid: GridType) = _uiState.update { it.copy(grid = grid) }
+
+    fun markCaptureStarted() = _uiState.update { it.copy(capture = com.filmcamera.domain.CaptureState.Capturing) }
+    fun markCaptureIdle() = _uiState.update { it.copy(capture = com.filmcamera.domain.CaptureState.Idle) }
+
+    /** Capture one RAW frame to [file] from the currently open lens session. */
+    suspend fun captureRaw(file: File): Boolean {
+        val ok = controller?.captureRaw(file) ?: false
+        return ok
+    }
+
+    fun currentZoomRatio(): Float = (lensZoomBase * _uiState.value.zoom).coerceAtLeast(0.1f)
+
+    override fun onCleared() {
+        controller?.close()
+        super.onCleared()
+    }
+
+}

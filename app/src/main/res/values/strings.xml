@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- All user-visible strings externalised (spec §11.7). Film copy owned by product owner (§11.4 S2). -->
+<resources>
+    <string name="app_name">Film Camera</string>
+
+    <!-- S1 Camera -->
+    <string name="shutter_take_photo">Take photo</string>
+    <string name="settings">Settings</string>
+    <string name="ev_control">Exposure compensation. Tap to expand the ruler, drag to change, double-tap to reset.</string>
+    <string name="lens_control">Choose camera lens</string>
+    <string name="film_info">Film info</string>
+    <string name="film_label">Film</string>
+    <string name="iso_format">ISO %1$d</string>
+    <string name="film_carousel_format">Film, %1$s, ISO %2$d, %3$d of %4$d</string>
+    <string name="preview_approximate_tip">Preview is approximate. Grain and glow appear when the photo is developed.</string>
+    <string name="crop_reduces_quality_tip">Crop reduces quality.</string>
+    <string name="edge_print_format">%1$s ▸ %2$d ▸ %3$dA</string>
+
+    <!-- §11.5 develop feedback (truthful stage names) -->
+    <string name="stage_raw">Developing raw</string>
+    <string name="stage_film">Developing film</string>
+    <string name="stage_printing">Printing</string>
+    <string name="stage_scanning">Scanning</string>
+    <string name="stage_saving">Saving</string>
+    <string name="developing_count">Developing %1$d photos</string>
+    <string name="saved_to_roll">Saved to Roll</string>
+    <string name="develop_failed_retry">Couldn\'t develop this photo. Retry</string>
+    <string name="thermal_warning">Phone is warm. Developing may take longer.</string>
+
+    <!-- S6 system states -->
+    <string name="raw_unavailable_title">RAW not available</string>
+    <string name="raw_unavailable_message">This camera cannot shoot RAW, so Film Camera cannot develop film on this device.</string>
+    <string name="permission_rationale">Film Camera needs the camera to shoot RAW photos for development.</string>
+
+    <!-- About / licences (§4) -->
+    <string name="about_film_modeling">Film modeling powered by spektrafilm</string>
+    <string name="open_source_licenses">Open-source licenses</string>
+
+    <!-- Roll / Viewer / Settings (S3/S4/S5) -->
+    <string name="roll_title">Roll</string>
+    <string name="roll_empty">No photos yet. Take your first shot.</string>
+    <string name="back_to_camera">Back to camera</string>
+    <string name="share">Share</string>
+    <string name="delete">Delete</string>
+    <string name="compare_hold">Hold to compare</string>
+    <string name="redevelop_as">Re-develop as…</string>
+    <string name="redevelop_unavailable">Original RAW not kept for this photo.</string>
+    <string name="redevelop_exposure">Exposure</string>
+    <string name="redevelop_ev_reset">Reset exposure</string>
+    <string name="settings_title">Settings</string>
+    <string name="output_section">Output</string>
+    <string name="gamut_srgb">sRGB</string>
+    <string name="gamut_p3">Display P3</string>
+    <string name="keep_dng">Keep RAW (DNG)</string>
+    <string name="keep_dng_subtitle">Needed to re-develop photos on another film stock.</string>
+    <string name="camera_section">Camera</string>
+    <string name="viewfinder_section">Viewfinder</string>
+    <string name="haptics">Haptics</string>
+    <string name="export_dng">Export RAW next to JPEG</string>
+    <string name="export_dng_subtitle">Copies each kept DNG + sidecar into DCIM/FilmCamera (calibration/debugging).</string>
+    <string name="preview_section">Preview</string>
+    <string name="about_section">About</string>
+    <string name="version_format">Version %1$s</string>
+    <string name="licenses_text">Film modeling powered by spektrafilm (GPLv3 code; profiles/data CC BY-SA 4.0 with attribution — see docs/adr/0001 in the source repository). This app is GPLv3. AndroidX / Jetpack Compose / CameraX (Apache-2.0). Kotlin (Apache-2.0). Icons: Lucide (ISC License, https://lucide.dev). Kodak, Portra, Gold and Fujifilm are trademarks of their owners; film names are used as plain descriptive labels only.</string>
+
+    <!-- Film info sheets (S2, owner copy §11.4) -->
+    <string name="film_portra_desc">Natural skin, soft contrast, gentle colour, very little glow.</string>
+    <string name="film_portra_best">Best in daylight, shade, and portraits.</string>
+    <string name="film_gold_desc">Warm, saturated consumer colour with a golden glow around highlights.</string>
+    <string name="film_gold_best">Best in sun, autumn colour, and everyday snapshots.</string>
+    <string name="film_c200_desc">Cool, clean consumer colour with a gentle glow.</string>
+    <string name="film_c200_best">Best in daylight and mixed light.</string>
+    <string name="film_chrome_desc">An imagined film. Muted colour, deep tones, cool shadows. Inspired by documentary magazine photography.</string>
+    <string name="film_chrome_best">Best in documentary light — highlights clip honestly, like slide film.</string>
+    <string name="film_ektar_desc">Extremely fine grain and highly saturated colour. The sharpest stock here for landscapes.</string>
+    <string name="film_ektar_best">Best in bright daylight, landscape and travel.</string>
+    <string name="film_portra800_desc">The fastest Portra: soft, natural colour with fine grain in low light.</string>
+    <string name="film_portra800_best">Best after dark, indoors, and available-light portraits.</string>
+    <string name="film_pro400h_desc">Soft pastel colour and gentle contrast — a reportage and wedding favourite.</string>
+    <string name="film_pro400h_best">Best for soft daylight, shade and skin tones.</string>
+    <string name="film_velvia_desc">Very high saturation and contrast slide film. Colours are vivid and punchy.</string>
+    <string name="film_velvia_best">Best for landscapes and saturated subjects in bright light.</string>
+    <string name="film_kodachrome_desc">The classic warm slide film: deep reds, rich yellows, timeless colour.</string>
+    <string name="film_kodachrome_best">Best in sunlight and for documentary scenes.</string>
+    <string name="save_state">Save state</string>
+    <string name="save_state_subtitle">Next time, reopen with the same film, EV, lens and zoom as last time.</string>
+    <string name="glow_label">Glow</string>
+    <string name="grain_label">Grain</string>
+    <string name="level_low">low</string>
+    <string name="level_medium">medium</string>
+    <string name="level_high">high</string>
+    <string name="simulated_from_data">Simulated from the maker\'s film data, not a filter.</string>
+    <string name="capture_failed">Capture failed. Try again.</string>
+    <string name="saved_toast">Saved to Roll</string>
+    <string name="compare_caption">Compare</string>
+    <string name="hold_to_compare_hint">Hold to compare</string>
+    <string name="develop">Develop</string>
+    <string name="delete_confirm">Delete this photo? The original RAW is kept.</string>
+    <string name="cancel">Cancel</string>
+</resources>

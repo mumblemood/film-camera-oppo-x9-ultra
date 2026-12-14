@@ -1,0 +1,307 @@
+package com.filmcamera.ui.settings
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import com.filmcamera.R
+import com.filmcamera.data.Prefs
+import com.filmcamera.domain.GridType
+import com.filmcamera.ui.IosSegmented
+import com.filmcamera.ui.IosToggle
+import com.filmcamera.ui.IosTopBar
+import com.filmcamera.ui.Muted55
+import com.filmcamera.ui.glass
+import com.filmcamera.ui.lastFilmAccent
+import com.filmcamera.ui.rememberReduceMotionFromSettings
+import com.filmcamera.ui.theme.FilmTokens
+import com.filmcamera.ui.theme.bottomSystemInset
+import com.filmcamera.ui.theme.topSystemInset
+
+/**
+ * Settings — iOS-style grouped inset cards, one accent (last-used film), no Material chrome.
+ * Order: Output, Camera, Viewfinder, About.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    Prefs.init(context)
+    val accent = lastFilmAccent()
+    val reduceMotion = rememberReduceMotionFromSettings()
+    var keepDng by remember { mutableStateOf(Prefs.keepDng) }
+    var gamut by remember { mutableStateOf(Prefs.gamut) }
+    var haptics by remember { mutableStateOf(Prefs.haptics) }
+    var exportDng by remember { mutableStateOf(Prefs.exportDng) }
+    var saveState by remember { mutableStateOf(Prefs.saveState) }
+    var grid by remember { mutableStateOf(Prefs.grid) }
+    var showLicenses by remember { mutableStateOf(false) }
+    var showGridPicker by remember { mutableStateOf(false) }
+    val version = remember {
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
+    }
+    val displayFont = FilmTokens.displayFont()
+    fun tick() { if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(FilmTokens.Bg)
+            .padding(top = topSystemInset()),
+    ) {
+        IosTopBar(onBack = onBack, backDescription = stringResource(R.string.settings_title)) {
+            Text(stringResource(R.string.settings_title), fontFamily = displayFont, color = Color.White)
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp),
+        ) {
+            IosGroup(stringResource(R.string.output_section), displayFont) {
+                IosRow(label = "Colour space", last = false) {
+                    IosSegmented(
+                        options = listOf("sRGB", "Display P3"),
+                        selected = gamut,
+                        accent = accent,
+                        reduceMotion = reduceMotion,
+                        description = "Colour space",
+                    ) { index -> gamut = index; Prefs.gamut = index; tick() }
+                }
+                IosSeparator()
+                IosToggleRow(
+                    label = "Keep RAW (DNG)", checked = keepDng, accent = accent,
+                    reduceMotion = reduceMotion, hapticsOn = Prefs.haptics, onTick = { tick() },
+                ) { keepDng = it; Prefs.keepDng = it }
+                IosFooter("Lets you re-develop photos on another film later")
+                IosSeparator()
+                IosToggleRow(
+                    label = "Export RAW next to photo", checked = exportDng, accent = accent,
+                    reduceMotion = reduceMotion, hapticsOn = Prefs.haptics, onTick = { tick() },
+                ) { exportDng = it; Prefs.exportDng = it }
+                IosFooter("Also copies the RAW next to the photo so you can share or calibrate from it")
+            }
+
+            IosGroup(stringResource(R.string.camera_section), displayFont) {
+                IosToggleRow(
+                    label = "Haptics", checked = haptics, accent = accent,
+                    reduceMotion = reduceMotion, hapticsOn = true, onTick = {},
+                ) { haptics = it; Prefs.haptics = it }
+                IosSeparator()
+                IosToggleRow(
+                    label = stringResource(R.string.save_state), checked = saveState, accent = accent,
+                    reduceMotion = reduceMotion, hapticsOn = Prefs.haptics, onTick = { tick() },
+                ) { on ->
+                    saveState = on
+                    Prefs.saveState = on
+                    if (!on) Prefs.clearSessionState()
+                }
+                IosFooter(stringResource(R.string.save_state_subtitle))
+            }
+
+            IosGroup(stringResource(R.string.viewfinder_section), displayFont) {
+                val gridLabels = mapOf(
+                    GridType.OFF to "Off", GridType.THIRDS to "Thirds", GridType.GOLDEN to "Golden",
+                    GridType.GRID_4X4 to "4×4", GridType.CROSSHAIR to "Cross",
+                )
+                val current = runCatching { GridType.valueOf(grid) }.getOrDefault(GridType.OFF)
+                IosChevronRow(label = "Grid", value = gridLabels[current] ?: "Off") { showGridPicker = true }
+            }
+
+            IosGroup(stringResource(R.string.about_section), displayFont) {
+                IosValueRow("Version", version)
+                IosSeparator()
+                IosChevronRow(stringResource(R.string.open_source_licenses), value = null) { showLicenses = !showLicenses }
+                if (showLicenses) {
+                    Text(
+                        stringResource(R.string.licenses_text),
+                        color = Color.White.copy(alpha = 0.55f),
+                        style = FilmTokens.CaptionStyle,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            }
+
+            val status = remember { Prefs.lastExportStatus }
+            if (status.isNotEmpty()) {
+                Text("RAW export: $status", color = Muted55, style = FilmTokens.CaptionStyle,
+                    modifier = Modifier.padding(horizontal = 16.dp))
+            }
+            Box(modifier = Modifier.padding(bottom = bottomSystemInset()))
+        }
+    }
+
+    if (showGridPicker) {
+        ModalBottomSheet(
+            onDismissRequest = { showGridPicker = false },
+            containerColor = Color(0xFF1C1C1E),
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
+                val entries = listOf(
+                    GridType.OFF to "Off", GridType.THIRDS to "Thirds", GridType.GOLDEN to "Golden",
+                    GridType.GRID_4X4 to "4×4", GridType.CROSSHAIR to "Cross",
+                )
+                entries.forEach { (type, label) ->
+                    val selected = grid == type.name
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .clickable {
+                                grid = type.name; Prefs.grid = type.name
+                                runCatching { onGridChanged(type) }
+                                tick()
+                                showGridPicker = false
+                            }
+                            .semantics { contentDescription = label },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(label, color = Color.White, style = FilmTokens.BodyStyle, modifier = Modifier.weight(1f),
+                            maxLines = 1, softWrap = false)
+                        if (selected) CheckGlyph(accent)
+                    }
+                }
+                Box(modifier = Modifier.padding(bottom = bottomSystemInset()))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CheckGlyph(accent: Color) {
+    com.filmcamera.ui.AppIcon(com.filmcamera.ui.AppIcons.Check, accent, Modifier.size(20.dp))
+}
+
+@Composable
+private fun IosGroup(title: String, font: androidx.compose.ui.text.font.FontFamily, content: @Composable () -> Unit) {
+    Column {
+        Text(
+            title.uppercase(),
+            fontFamily = font,
+            color = Muted55,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            maxLines = 1, softWrap = false,
+        )
+        Column(
+            modifier = Modifier.fillMaxWidth().glass(RoundedCornerShape(20.dp)),
+        ) { content() }
+    }
+}
+
+@Composable
+private fun IosSeparator() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp)
+            .height(0.5.dp)
+            .background(Color.White.copy(alpha = 0.08f)),
+    )
+}
+
+@Composable
+private fun IosFooter(text: String) {
+    Text(
+        text,
+        color = Color.White.copy(alpha = 0.55f),
+        style = FilmTokens.DataTextStyle,
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+        maxLines = 2,
+    )
+}
+
+@Composable
+private fun IosRow(label: String, last: Boolean, content: @Composable () -> Unit) {
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+        Text(label, color = Color.White, style = FilmTokens.BodyStyle, maxLines = 1, softWrap = false)
+        Box(modifier = Modifier.padding(top = 8.dp)) { content() }
+    }
+}
+
+@Composable
+private fun IosToggleRow(
+    label: String,
+    checked: Boolean,
+    accent: Color,
+    reduceMotion: Boolean,
+    hapticsOn: Boolean,
+    onTick: () -> Unit,
+    onChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = Color.White, style = FilmTokens.BodyStyle, modifier = Modifier.weight(1f),
+            maxLines = 1, softWrap = false)
+        IosToggle(
+            checked = checked, accent = accent, reduceMotion = reduceMotion, description = label,
+        ) { v -> onChange(v); onTick() }
+    }
+}
+
+@Composable
+private fun IosValueRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = Color.White, style = FilmTokens.BodyStyle, modifier = Modifier.weight(1f),
+            maxLines = 1, softWrap = false)
+        Text(value, color = Muted55, style = FilmTokens.DataTextStyle, maxLines = 1, softWrap = false)
+    }
+}
+
+@Composable
+private fun IosChevronRow(label: String, value: String?, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp)
+            .clickable(onClick = onClick)
+            .semantics { contentDescription = label },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = Color.White, style = FilmTokens.BodyStyle, modifier = Modifier.weight(1f),
+            maxLines = 1, softWrap = false)
+        if (value != null) {
+            Text(value, color = Muted55, style = FilmTokens.DataTextStyle, maxLines = 1, softWrap = false,
+                modifier = Modifier.padding(end = 4.dp))
+        }
+        com.filmcamera.ui.AppIcon(com.filmcamera.ui.AppIcons.ChevronRight, Muted55, Modifier.size(14.dp))
+    }
+}

@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-37.1 build-tools;37.0.0 platform-tools cmake;3.22.1"
+
+      - name: Set up Python 3.13 (bake toolchain)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Checkout pinned spektrafilm reference (bake only, never shipped)
+        uses: actions/checkout@v4
+        with:
+          repository: andreavolpato/spektrafilm
+          ref: 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc
+          path: ref-spektrafilm
+
+      - name: Install bake runtime deps
+        run: pip install --quiet numpy scipy colour-science scikit-image matplotlib opt-einsum numba OpenImageIO exiv2 Pillow rawpy lensfunpy
+
+      - name: Restore baked packs cache
+        id: packs
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/packs
+          key: film-packs-v3-${{ hashFiles('bake/bake_tables.py', 'bake/validate.py') }}-3bb2c2d2801
+
+      - name: Bake film packs (offline, spec §8.2) + ΔE gate (§13, n=100000)
+        if: steps.packs.outputs.cache-hit != 'true'
+        env:
+          PYTHONPATH: ref-spektrafilm/src
+        run: |
+          set -e
+          python3 bake/bake_tables.py --film kodak_portra_400 --print kodak_portra_endura --out app/src/main/assets/packs/kodak_portra_400
+          python3 bake/bake_tables.py --film kodak_gold_200 --print kodak_endura_premier --out app/src/main/assets/packs/kodak_gold_200
+          python3 bake/bake_tables.py --film fujifilm_c200 --print fujifilm_crystal_archive_typeii --out app/src/main/assets/packs/fujifilm_c200
+          python3 bake/bake_tables.py --film fujifilm_provia_100f --positive --out app/src/main/assets/packs/fujifilm_provia_100f
+          python3 bake/bake_tables.py --film kodak_ektar_100 --print kodak_portra_endura --out app/src/main/assets/packs/kodak_ektar_100
+          python3 bake/bake_tables.py --film kodak_portra_800 --print kodak_portra_endura --out app/src/main/assets/packs/kodak_portra_800
+          python3 bake/bake_tables.py --film fujifilm_pro_400h --print fujifilm_crystal_archive_typeii --out app/src/main/assets/packs/fujifilm_pro_400h
+          python3 bake/bake_tables.py --film fujifilm_velvia_100 --positive --out app/src/main/assets/packs/fujifilm_velvia_100
+          python3 bake/bake_tables.py --film kodak_kodachrome_64 --positive --out app/src/main/assets/packs/kodak_kodachrome_64
+          python3 bake/validate.py --pack app/src/main/assets/packs/kodak_portra_400 --film kodak_portra_400 --print kodak_portra_endura
+          python3 bake/validate.py --pack app/src/main/assets/packs/kodak_gold_200 --film kodak_gold_200 --print kodak_endura_premier
+          python3 bake/validate.py --pack app/src/main/assets/packs/fujifilm_c200 --film fujifilm_c200 --print fujifilm_crystal_archive_typeii
+          python3 bake/validate.py --pack app/src/main/assets/packs/fujifilm_provia_100f --film fujifilm_provia_100f --positive
+          python3 bake/validate.py --pack app/src/main/assets/packs/kodak_ektar_100 --film kodak_ektar_100 --print kodak_portra_endura
+          python3 bake/validate.py --pack app/src/main/assets/packs/kodak_portra_800 --film kodak_portra_800 --print kodak_portra_endura
+          python3 bake/validate.py --pack app/src/main/assets/packs/fujifilm_pro_400h --film fujifilm_pro_400h --print fujifilm_crystal_archive_typeii
+          python3 bake/validate.py --pack app/src/main/assets/packs/fujifilm_velvia_100 --film fujifilm_velvia_100 --positive
+          python3 bake/validate.py --pack app/src/main/assets/packs/kodak_kodachrome_64 --film kodak_kodachrome_64 --positive
+
+      # Pure-Kotlin core tests (no SDK needed) — see tools/run_core_tests.sh.
+      - name: Core domain tests (JVM)
+        run: |
+          curl -sL -o /tmp/kotlin.zip https://github.com/JetBrains/kotlin/releases/download/v2.2.21/kotlin-compiler-2.2.21.zip
+          unzip -q /tmp/kotlin.zip -d /tmp
+          KOTLINC=/tmp/kotlinc/bin/kotlinc bash tools/run_core_tests.sh
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --stacktrace

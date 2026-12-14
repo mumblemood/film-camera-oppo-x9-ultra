@@ -1,0 +1,112 @@
+import com.filmcamera.domain.CameraUiState
+import com.filmcamera.domain.DevelopJob
+import com.filmcamera.domain.DevelopJobState
+import com.filmcamera.domain.DevelopTransitions
+import com.filmcamera.domain.Exposure
+import com.filmcamera.domain.Film
+import com.filmcamera.domain.FilmPath
+import com.filmcamera.domain.FrameFit
+import com.filmcamera.domain.Stage
+import com.filmcamera.domain.stageLabel
+import kotlin.math.abs
+import kotlin.system.exitProcess
+
+/**
+ * JVM tests for the pure-Kotlin core (spec §11.4 frame-fit, §11.5 labels,
+ * §11.6 state model, §6.3/§7.9 exposure, §9 stocks). Run via
+ * tools/run_core_tests.sh. Exit code 0 = all pass.
+ */
+private var failures = 0
+
+private fun check(name: String, cond: Boolean, detail: String = "") {
+    if (cond) println("PASS $name") else { println("FAIL $name $detail"); failures++ }
+}
+
+private fun approx(a: Float, b: Float, eps: Float = 1e-4f) = abs(a - b) <= eps
+
+fun main() {
+    // --- §11.9: frame equals developed crop on three aspect ratios ---
+    // Tall phone: width-bound. screen 1080x2400, bottom 200dp@2.625 ≈ 525px.
+    val tall = FrameFit.frameSizeForScreen(1080f, 2400f, bottomAreaPx = 525f)
+    check("frame tall width-bound", approx(tall.width, 1080f) && approx(tall.height, 1620f), "$tall")
+    check("frame tall aspect 2:3", approx(tall.aspect, 2f / 3f))
+    // Short phone: height-bound (narrower, side bars).
+    val short = FrameFit.frameSizeForScreen(1080f, 1600f, bottomAreaPx = 525f)
+    check("frame short height-bound", approx(short.height, 1075f) && short.width < 1080f, "$short")
+    check("frame short aspect 2:3", approx(short.aspect, 2f / 3f))
+    // Direct avail-height API.
+    val direct = FrameFit.frameSize(900f, 2000f)
+    check("frame direct", approx(direct.height, 1350f) && approx(direct.width, 900f), "$direct")
+    check("bottom area constant", FrameFit.BOTTOM_AREA_DP == FrameFit.CAROUSEL_DP + FrameFit.SHUTTER_ROW_DP + FrameFit.PADDING_DP)
+
+    // --- §9 stocks: 4, paths, papers, verified profile ids ---
+    check("nine films", Film.entries.size == 9, "${Film.entries}")
+    check("ektar profile id", Film.EKTAR_100.profileId == "kodak_ektar_100" && Film.EKTAR_100.paperProfileId == "kodak_portra_endura")
+    check("portra800 profile id", Film.PORTRA_800.profileId == "kodak_portra_800" && Film.PORTRA_800.iso == 800)
+    check("pro400h profile id", Film.PRO_400H.profileId == "fujifilm_pro_400h" && Film.PRO_400H.paperProfileId == "fujifilm_crystal_archive_typeii")
+    check("velvia is positive, no paper", Film.VELVIA_100.path == FilmPath.POSITIVE_SCAN && Film.VELVIA_100.paperProfileId == null)
+    check("kodachrome is positive, no paper", Film.KODACHROME_64.path == FilmPath.POSITIVE_SCAN && Film.KODACHROME_64.iso == 64)
+    check("chrome is positive, no paper", Film.CLASSIC_CHROME.path == FilmPath.POSITIVE_SCAN && Film.CLASSIC_CHROME.paperProfileId == null)
+    check("negatives have papers", listOf(Film.PORTRA_400, Film.GOLD_200, Film.FUJI_C200).all { it.paperProfileId != null })
+    check("portra profile id", Film.PORTRA_400.profileId == "kodak_portra_400")
+    check("gold profile id", Film.GOLD_200.profileId == "kodak_gold_200")
+    check("c200 profile id", Film.FUJI_C200.profileId == "fujifilm_c200")
+    check("edge print format", Film.PORTRA_400.edgePrint(14) == "PORTRA 400 ▸ 14 ▸ 14A", Film.PORTRA_400.edgePrint(14))
+
+    // --- §6.3/§7.9 exposure ---
+    check("ae bias -0.3", Exposure.AE_BIAS_EV == -0.3f)
+    check("restore factor 2^0.7 (signed bias -0.7)", approx(Exposure.restoreFactor(-0.7f), 1.624505f, 1e-5f), "${Exposure.restoreFactor(-0.7f)}")
+    check("ev clamp", Exposure.clampEvComp(3f) == 2f && Exposure.clampEvComp(-3f) == -2f)
+    check("grey card norm: 0.18 at K", run {
+        val k = Exposure.kDeviceFromGreyCard(0.09f) // measured post-restore grey = 0.09
+        approx(Exposure.normalize(0.09f, biasEv = 0f, kDevice = k), 0.18f, 1e-5f)
+    })
+    check("sigma mm->px (36mm frame)", approx(Exposure.sigmaPx(0.065f, 4000, ), 0.065f * 4000f / 36f, 1e-4f))
+    check("pixel size um", approx(Exposure.pixelSizeUm(3600), 10f))
+
+    // --- §11.5 stage labels ---
+    check("label printing N", stageLabel(Stage.PRINT_OR_SCAN, FilmPath.NEGATIVE_PRINT) == "Printing")
+    check("label scanning P", stageLabel(Stage.PRINT_OR_SCAN, FilmPath.POSITIVE_SCAN) == "Scanning")
+    check("label raw/film/save", stageLabel(Stage.RAW, FilmPath.NEGATIVE_PRINT) == "Developing raw" &&
+        stageLabel(Stage.FILM, FilmPath.POSITIVE_SCAN) == "Developing film" &&
+        stageLabel(Stage.ENCODE, FilmPath.NEGATIVE_PRINT) == "Saving")
+
+    // --- §11.5/§11.6 job state machine ---
+    var job = DevelopJob(id = "j1", film = Film.GOLD_200, dngPath = "/tmp/a.dng", frameNumber = 1)
+    check("job queued", job.state is DevelopJobState.Queued && DevelopTransitions.isDeveloping(job))
+    job = job.copy(state = DevelopTransitions.next(job.state))
+    check("queued->RAW", (job.state as DevelopJobState.Running).stage == Stage.RAW)
+    job = job.copy(state = DevelopTransitions.progress(job.state as DevelopJobState.Running, 0.5f))
+    check("progress stored", ((job.state as DevelopJobState.Running).progress) == 0.5f)
+    val backwardsRejected = runCatching {
+        DevelopTransitions.progress(job.state as DevelopJobState.Running, 0.4f)
+    }.isFailure
+    check("progress monotonic (no fake/backwards)", backwardsRejected)
+    job = job.copy(state = DevelopTransitions.next(job.state))
+    check("RAW->FILM", (job.state as DevelopJobState.Running).stage == Stage.FILM)
+    job = job.copy(state = DevelopTransitions.next(job.state))
+    check("FILM->PRINT_OR_SCAN", (job.state as DevelopJobState.Running).stage == Stage.PRINT_OR_SCAN)
+    job = job.copy(state = DevelopTransitions.next(job.state))
+    check("->ENCODE", (job.state as DevelopJobState.Running).stage == Stage.ENCODE)
+    job = job.copy(state = DevelopTransitions.complete("content://media/1"))
+    check("done terminal", job.state is DevelopJobState.Done && !DevelopTransitions.isDeveloping(job))
+    check("done next() rejected", runCatching { DevelopTransitions.next(job.state) }.isFailure)
+    val failed = job.copy(state = DevelopTransitions.fail("engine not baked"))
+    check("retry requeues", DevelopTransitions.retry(failed).state is DevelopJobState.Queued)
+
+    // --- §11.6 UiState invariants ---
+    check("ui defaults", CameraUiState().film == Film.PORTRA_400 && CameraUiState().rawSupported)
+    check("ui ev range enforced", runCatching { CameraUiState(evComp = 3f) }.isFailure)
+    check("ui zoom range enforced", runCatching { CameraUiState(zoom = 3f) }.isFailure)
+
+    // --- Orientation snap (hysteresis, flat keeps previous) ---
+    check("snap 10 -> 0", Exposure.snapOrientationDegrees(10, 0) == 0)
+    check("snap 50 -> 0 (hysteresis holds)", Exposure.snapOrientationDegrees(50, 0) == 0)
+    check("snap 60 -> 90", Exposure.snapOrientationDegrees(60, 0) == 90)
+    check("snap flat keeps prev", Exposure.snapOrientationDegrees(-1, 90) == 90)
+    check("snap 350 -> 0", Exposure.snapOrientationDegrees(350, 0) == 0)
+    check("display rotation cw (sensor+device)", Exposure.displayRotationCw(90, 0) == 90 && Exposure.displayRotationCw(90, 90) == 180 && Exposure.displayRotationCw(90, 270) == 0)
+
+    println(if (failures == 0) "\nALL PASS" else "\n$failures FAILURES")
+    exitProcess(if (failures == 0) 0 else 1)
+}

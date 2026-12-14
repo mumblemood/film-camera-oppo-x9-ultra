@@ -1,0 +1,549 @@
+// DNG parser + develop (see dng.h). TIFF/DNG tag constants per DNG spec.
+#include "dng.h"
+
+#include "color.h"
+#include "spatial.h"
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <map>
+
+namespace fc {
+namespace {
+
+struct Tags {
+  std::map<uint32_t, std::vector<double>> num;   // numeric tags as double (rationals evaluated)
+  std::map<uint32_t, std::vector<uint8_t>> bytes;
+  bool has(uint32_t t) const { return num.count(t) || bytes.count(t); }
+  double get(uint32_t t, double def = 0) const {
+    auto it = num.find(t);
+    return (it != num.end() && !it->second.empty()) ? it->second[0] : def;
+  }
+  const std::vector<double>* arr(uint32_t t) const {
+    auto it = num.find(t);
+    return it != num.end() ? &it->second : nullptr;
+  }
+};
+
+uint16_t rd16(const std::vector<uint8_t>& b, size_t off, bool le) {
+  return le ? (uint16_t)(b[off] | (b[off + 1] << 8)) : (uint16_t)((b[off] << 8) | b[off + 1]);
+}
+uint32_t rd32(const std::vector<uint8_t>& b, size_t off, bool le) {
+  return le ? (uint32_t)b[off] | ((uint32_t)b[off + 1] << 8) | ((uint32_t)b[off + 2] << 16) | ((uint32_t)b[off + 3] << 24)
+            : ((uint32_t)b[off] << 24) | ((uint32_t)b[off + 1] << 16) | ((uint32_t)b[off + 2] << 8) | (uint32_t)b[off + 3];
+}
+
+int typeSize(uint16_t t) {
+  switch (t) {
+    case 1: case 2: case 6: case 7: return 1;
+    case 3: case 8: return 2;
+    case 4: case 9: case 11: return 4;
+    case 5: case 10: case 12: return 8;
+    default: return 1;
+  }
+}
+
+bool parseIfd(const std::vector<uint8_t>& buf, uint32_t off, bool le, Tags& tags) {
+  if (off + 2 > buf.size()) return false;
+  uint32_t n = rd16(buf, off, le);
+  if (off + 2 + (size_t)n * 12 > buf.size()) return false;
+  for (uint32_t i = 0; i < n; ++i) {
+    size_t e = off + 2 + (size_t)i * 12;
+    uint32_t tag = rd16(buf, e, le);
+    uint16_t type = rd16(buf, e + 2, le);
+    uint32_t count = rd32(buf, e + 4, le);
+    size_t total = (size_t)typeSize(type) * count;
+    size_t voff = (total <= 4) ? e + 8 : rd32(buf, e + 8, le);
+    if (voff + total > buf.size()) continue;
+    if (type == 1 || type == 2 || type == 6 || type == 7) {
+      std::vector<uint8_t> v(buf.begin() + voff, buf.begin() + voff + total);
+      tags.bytes[tag] = std::move(v);
+      tags.num[tag].assign(v.begin(), v.end());
+      continue;
+    }
+    std::vector<double> vals;
+    vals.reserve(count);
+    for (uint32_t k = 0; k < count; ++k) {
+      size_t o = voff + (size_t)k * typeSize(type);
+      switch (type) {
+        case 3: vals.push_back(rd16(buf, o, le)); break;
+        case 4: vals.push_back((double)rd32(buf, o, le)); break;
+        case 8: { int16_t v = (int16_t)rd16(buf, o, le); vals.push_back(v); break; }
+        case 9: vals.push_back((double)(int32_t)rd32(buf, o, le)); break;
+        case 5: { uint32_t num = rd32(buf, o, le), den = rd32(buf, o + 4, le); vals.push_back(den ? (double)num / den : 0); break; }
+        case 10: { int32_t num = (int32_t)rd32(buf, o, le), den = (int32_t)rd32(buf, o + 4, le); vals.push_back(den ? (double)num / den : 0); break; }
+        case 11: { uint32_t u = rd32(buf, o, le); float f; std::memcpy(&f, &u, 4); vals.push_back(f); break; }
+        case 12: { uint64_t u = 0; for (int q = 0; q < 8; ++q) u |= (uint64_t)buf[o + q] << (le ? 8 * q : 8 * (7 - q)); double d; std::memcpy(&d, &u, 8); vals.push_back(d); break; }
+        default: vals.push_back(0); break;
+      }
+    }
+    tags.num[tag] = std::move(vals);
+  }
+  return true;
+}
+
+bool inflateData(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out) {
+  z_stream zs{};
+  if (inflateInit(&zs) != Z_OK) return false;
+  zs.next_in = const_cast<Bytef*>(src);
+  zs.avail_in = (uInt)srcLen;
+  uint8_t chunk[65536];
+  int ret;
+  do {
+    zs.next_out = chunk;
+    zs.avail_out = sizeof(chunk);
+    ret = inflate(&zs, Z_NO_FLUSH);
+    if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) { inflateEnd(&zs); return false; }
+    size_t have = sizeof(chunk) - zs.avail_out;
+    out.insert(out.end(), chunk, chunk + have);
+  } while (ret != Z_STREAM_END);
+  inflateEnd(&zs);
+  return true;
+}
+
+void applyPredictor(std::vector<uint16_t>& data, int width, int rows, int predictor) {
+  if (predictor != 2) return;
+  for (int y = 0; y < rows; ++y)
+    for (int x = 1; x < width; ++x)
+      data[(size_t)y * width + x] = (uint16_t)(data[(size_t)y * width + x] + data[(size_t)y * width + x - 1]);
+}
+
+}  // namespace
+
+LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
+  LinearImage result;
+  std::ifstream in(path, std::ios::binary);
+  if (!in) { result.error = "cannot open DNG"; return result; }
+  std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (buf.size() < 8) { result.error = "DNG too small"; return result; }
+  bool le;
+  if (buf[0] == 'I' && buf[1] == 'I') le = true;
+  else if (buf[0] == 'M' && buf[1] == 'M') le = false;
+  else { result.error = "not TIFF"; return result; }
+  if (rd16(buf, 2, le) != 42) { result.error = "TIFF magic != 42"; return result; }
+  Tags tags;
+  if (!parseIfd(buf, rd32(buf, 4, le), le, tags)) { result.error = "IFD parse failed"; return result; }
+
+  int W = (int)tags.get(256), H = (int)tags.get(257);
+  int bits = (int)tags.get(258, 16);
+  int compression = (int)tags.get(259, 1);
+  int predictor = (int)tags.get(317, 1);
+  if (W <= 0 || H <= 0 || (bits != 8 && bits != 16)) { result.error = "unsupported dimensions/bits"; return result; }
+
+  // --- decode sample plane (uint16 native sample values) ---
+  std::vector<uint16_t> samples((size_t)W * H, 0);
+  auto decodeBlock = [&](size_t off, size_t byteCount, int dstX, int dstY, int bw, int bh, std::vector<uint16_t>& dst, int dstW) -> bool {
+    if (off + byteCount > buf.size()) return false;
+    std::vector<uint8_t> raw;
+    const uint8_t* data = buf.data() + off;
+    size_t dataLen = byteCount;
+    std::vector<uint8_t> inflated;
+    if (compression == 32946 || compression == 8) {
+      if (!inflateData(data, byteCount, inflated)) return false;
+      data = inflated.data(); dataLen = inflated.size();
+    } else if (compression != 1) {
+      result.error = "unsupported compression " + std::to_string(compression);
+      return false;
+    }
+    size_t need = (size_t)bw * bh * (bits / 8);
+    if (dataLen < need) return false;
+    std::vector<uint16_t> blk((size_t)bw * bh);
+    if (bits == 16) {
+      for (size_t i = 0; i < blk.size(); ++i)
+        blk[i] = le ? (uint16_t)(data[i * 2] | (data[i * 2 + 1] << 8))
+                    : (uint16_t)((data[i * 2] << 8) | data[i * 2 + 1]);
+    } else {
+      for (size_t i = 0; i < blk.size(); ++i) blk[i] = data[i];
+    }
+    applyPredictor(blk, bw, bh, predictor);
+    for (int y = 0; y < bh; ++y)
+      for (int x = 0; x < bw; ++x) {
+        int gx = dstX + x, gy = dstY + y;
+        if (gx >= 0 && gx < W && gy >= 0 && gy < H) dst[(size_t)gy * dstW + gx] = blk[(size_t)y * bw + x];
+      }
+    return true;
+  };
+
+  bool decoded = false;
+  if (tags.has(324)) {  // tiles
+    int tw = (int)tags.get(322), th = (int)tags.get(323);
+    auto* offs = tags.arr(324); auto* counts = tags.arr(325);
+    if (tw > 0 && th > 0 && offs && counts) {
+      decoded = true;
+      int tilesX = (W + tw - 1) / tw;
+      for (size_t t = 0; t < offs->size() && decoded; ++t) {
+        int tx = (int)(t % tilesX) * tw, ty = (int)(t / tilesX) * th;
+        int bw = std::min(tw, W - tx), bh = std::min(th, H - ty);
+        decoded = decodeBlock((size_t)(*offs)[t], (size_t)(*counts)[t], tx, ty, bw, bh, samples, W);
+      }
+    }
+  } else if (tags.has(273)) {  // strips
+    auto* offs = tags.arr(273); auto* counts = tags.arr(279);
+    int rowsPerStrip = (int)tags.get(278, (double)H);
+    if (rowsPerStrip <= 0) rowsPerStrip = H;
+    if (offs && counts) {
+      decoded = true;
+      for (size_t s = 0; s < offs->size() && decoded; ++s) {
+        int y0 = (int)s * rowsPerStrip;
+        int bh = std::min(rowsPerStrip, H - y0);
+        decoded = decodeBlock((size_t)(*offs)[s], (size_t)(*counts)[s], 0, y0, W, bh, samples, W);
+      }
+    }
+  }
+  if (!decoded) { if (result.error.empty()) result.error = "no strip/tile data"; return result; }
+
+  uint32_t sampleMax = 0;
+  for (uint16_t v : samples) sampleMax = std::max(sampleMax, (uint32_t)v);
+
+  // --- CFA pattern / planes / levels ---
+  int patRows = 2, patCols = 2;
+  if (auto* a = tags.arr(33421); a && a->size() >= 2) { patRows = (int)(*a)[0]; patCols = (int)(*a)[1]; }
+  std::vector<uint8_t> pattern;
+  if (auto it = tags.bytes.find(33422); it != tags.bytes.end()) pattern = it->second;
+  if (pattern.size() < (size_t)(patRows * patCols)) pattern = {0, 1, 1, 2};  // RGGB fallback
+  if (patRows * patCols != (int)pattern.size()) { patRows = 2; patCols = 2; }
+  auto colorAt = [&](int x, int y, int ox, int oy) -> int {
+    int v = pattern[((y + oy) % patRows) * patCols + ((x + ox) % patCols)];
+    return (v >= 0 && v <= 2) ? v : 1;  // R0 G1 B2; others -> G
+  };
+  std::vector<uint8_t> planeColor = {0, 1, 2};
+  if (auto it = tags.bytes.find(50710); it != tags.bytes.end() && it->second.size() >= 3)
+    planeColor = {it->second[0], it->second[1], it->second[2]};
+
+  int brdR = 1, brdC = 1;
+  if (auto* a = tags.arr(50713); a && a->size() >= 2) { brdR = (int)(*a)[0]; brdC = (int)(*a)[1]; }
+  std::vector<double> blackVals{0}, whiteVals{65535};
+  if (auto* a = tags.arr(50714); a && !a->empty()) blackVals = *a;
+  if (auto* a = tags.arr(50717); a && !a->empty()) whiteVals = *a;
+  auto levelAt = [&](const std::vector<double>& v, int x, int y) -> double {
+    if (v.size() == 1) return v[0];
+    size_t idx = (size_t)(y % std::max(brdR, 1)) * std::max(brdC, 1) + (x % std::max(brdC, 1));
+    return idx < v.size() ? v[idx] : v[0];
+  };
+  // Shifted-to-16-bit heuristic: stored samples far exceed WhiteLevel => effectively 16-bit range.
+  bool shifted = bits == 16 && whiteVals[0] < 65535 && sampleMax > (uint32_t)whiteVals[0] * 2;
+
+  // --- ActiveArea crop (pattern phase preserved) ---
+  int aTop = 0, aLeft = 0, aBottom = H, aRight = W;
+  if (auto* a = tags.arr(50829); a && a->size() >= 4) {
+    aTop = (int)(*a)[0]; aLeft = (int)(*a)[1]; aBottom = (int)(*a)[2]; aRight = (int)(*a)[3];
+    aTop = std::clamp(aTop, 0, H); aLeft = std::clamp(aLeft, 0, W);
+    aBottom = std::clamp(aBottom, aTop + 1, H); aRight = std::clamp(aRight, aLeft + 1, W);
+  }
+  int cw = aRight - aLeft, ch = aBottom - aTop;
+  std::vector<float> plane((size_t)cw * ch);
+  for (int y = 0; y < ch; ++y)
+    for (int x = 0; x < cw; ++x) {
+      int gx = aLeft + x, gy = aTop + y;
+      double bl = levelAt(blackVals, gx, gy);
+      double wl = shifted ? 65535.0 : levelAt(whiteVals, gx, gy);
+      double v = ((double)samples[(size_t)gy * W + gx] - bl) / std::max(wl - bl, 1.0);
+      plane[(size_t)y * cw + x] = (float)std::max(v, 0.0);
+    }
+
+  // --- White balance from AsShotNeutral ---
+  // DNG spec: count==3 => one value per CFA plane (CFAPaneColor order);
+  // count==pattern size => one per CFA position. Values are already in linear
+  // (black-corrected) space, scale ~1.0 (real Vivo DNG: [0.361, 1.0, 0.656]).
+  // v0.2.0 misread count-3 as per-position (blue cast); v0.2.1 black-subtraction
+  // clamped gains to 1.0 (green cast). Both fixed — verified on real DNG.
+  const bool haveNeutral = tags.arr(50728) != nullptr;
+  double neutral[3] = {1, 1, 1};
+  {
+    double sum[3] = {0, 0, 0}; int cnt[3] = {0, 0, 0};
+    if (auto* a = tags.arr(50728)) {
+      if (a->size() == 3) {
+        for (int p = 0; p < 3; ++p) {
+          int c = planeColor[p]; if (c < 0 || c > 2) c = p;
+          neutral[c] = (*a)[p];
+        }
+      } else {
+        size_t np = std::min(a->size(), pattern.size());
+        for (size_t i = 0; i < np; ++i) {
+          int c = pattern[i]; if (c < 0 || c > 2) c = 1;
+          sum[c] += (*a)[i]; cnt[c]++;
+        }
+        for (int c = 0; c < 3; ++c) if (cnt[c]) neutral[c] = sum[c] / cnt[c];
+      }
+    }
+  }
+
+  // --- CFA phase correction (v0.5.6) ---
+  // Some OEM DNG writers tag the Bayer tile one pixel off: the vivo V2405A ultra-wide
+  // writes CFAPattern "BGGR" for a GRBG readout (verified on a real exported DNG: every
+  // pixel's white balance and matrix are consistent, and only a phase rotation of the
+  // pattern turns the magenta veil into the correct wooden desk / black keyboard).
+  // With the wrong phase the bright sites land in the red/blue channels while the
+  // dimmer pair is read as green, so green is the DARKEST channel and every film stock
+  // renders magenta. Detect it from the pixels instead of trusting the tag: the declared
+  // green pair must be the brightest CFA planes, and its R/B ratio must match
+  // AsShotNeutral. Only rotate when the tag fails decisively, so correct DNGs are
+  // untouched.
+  char cfaDeclared[8] = "----", cfaUsed[8] = "----";
+  float cfaCostDeclared = -1.f, cfaCostUsed = -1.f, cfaGreenRatio = 0.f;
+  if (haveNeutral && patRows == 2 && patCols == 2 && pattern.size() == 4) {
+    double m[4] = {0, 0, 0, 0};
+    size_t mc[4] = {0, 0, 0, 0};
+    for (int y = 0; y < ch; ++y)
+      for (int x = 0; x < cw; ++x) {
+        int k = (((aTop + y) & 1) << 1) | ((aLeft + x) & 1);
+        m[k] += plane[(size_t)y * cw + x];
+        mc[k]++;
+      }
+    for (int k = 0; k < 4; ++k) m[k] = mc[k] ? m[k] / (double)mc[k] : 0.0;
+    auto phase = [&](int ox, int oy, double means[3]) -> double {
+      double sum[3] = {0, 0, 0};
+      int cnt[3] = {0, 0, 0};
+      for (int sy = 0; sy < 2; ++sy)
+        for (int sx = 0; sx < 2; ++sx) {
+          int c = pattern[((sy + oy) & 1) * 2 + ((sx + ox) & 1)];
+          if (c < 0 || c > 2) c = 1;
+          sum[c] += m[sy * 2 + sx];
+          cnt[c]++;
+        }
+      for (int c = 0; c < 3; ++c) means[c] = cnt[c] ? sum[c] / cnt[c] : 1e-6;
+      double g = std::max(means[1], 1e-9);
+      double r = means[0] / g, b = means[2] / g;
+      double tr = std::max(neutral[0], 1e-6) / std::max(neutral[1], 1e-6);
+      double tb = std::max(neutral[2], 1e-6) / std::max(neutral[1], 1e-6);
+      double cost = std::pow(std::log(r / tr), 2.0) + std::pow(std::log(b / tb), 2.0);
+      double brighter = std::max(means[0], means[2]) / g;
+      if (brighter > 1.0) cost += (brighter - 1.0) * 6.0;  // green must dominate
+      return cost;
+    };
+    auto digits = [&](const std::vector<uint8_t>& p4, char* out) {
+      for (int k = 0; k < 4; ++k) out[k] = (char)('0' + (p4[k] > 2 ? 1 : p4[k]));
+      out[4] = 0;
+    };
+    digits(pattern, cfaDeclared);
+    double meansDecl[3] = {0, 0, 0}, meansBest[3] = {0, 0, 0};
+    double costDecl = phase(0, 0, meansDecl);
+    cfaCostDeclared = (float)costDecl;
+    double bestCost = costDecl;
+    int bestOx = 0, bestOy = 0;
+    for (int oy = 0; oy < 2; ++oy)
+      for (int ox = 0; ox < 2; ++ox) {
+        if (ox == 0 && oy == 0) continue;
+        double means[3] = {0, 0, 0};
+        double c = phase(ox, oy, means);
+        if (c < bestCost) { bestCost = c; bestOx = ox; bestOy = oy; }
+      }
+    if (bestOx || bestOy) phase(bestOx, bestOy, meansBest);
+    cfaGreenRatio = meansDecl[1] > 0.f
+        ? (float)(meansDecl[1] / std::max(std::max(meansDecl[0], meansDecl[2]), 1e-9)) : 0.f;
+    bool declaredDimGreen = meansDecl[1] < 0.92 * std::max(meansDecl[0], meansDecl[2]);
+    bool bestBrightGreen = meansBest[1] > 1.02 * std::max(meansBest[0], meansBest[2]);
+    if ((bestOx || bestOy) && declaredDimGreen && bestBrightGreen && bestCost < costDecl * 0.5) {
+      std::vector<uint8_t> fixed(4);
+      for (int sy = 0; sy < 2; ++sy)
+        for (int sx = 0; sx < 2; ++sx)
+          fixed[sy * 2 + sx] = pattern[((sy + bestOy) & 1) * 2 + ((sx + bestOx) & 1)];
+      pattern = fixed;
+      cfaCostUsed = (float)bestCost;
+      digits(pattern, cfaUsed);
+      // Surfaced in the exported debug sidecar (engine.cpp writes it next to the DNG).
+    }
+  }
+
+  // --- Bilinear demosaic (on cropped plane, pattern offset by active origin) ---
+  auto P2 = [&](int x, int y) -> float {
+    x = std::clamp(x, 0, cw - 1); y = std::clamp(y, 0, ch - 1);
+    return plane[(size_t)y * cw + x];
+  };
+  Image3 rgb(cw, ch);
+  for (int y = 0; y < ch; ++y)
+    for (int x = 0; x < cw; ++x) {
+      int cHere = colorAt(x, y, aLeft, aTop);
+      float here = plane[(size_t)y * cw + x];
+      for (int c = 0; c < 3; ++c) {
+        if (c == cHere) { rgb.at(x, y, c) = here; continue; }
+        // neighbors holding color c: orthogonal vs diagonal by geometry
+        float sum = 0.f; int cnt = 0;
+        const int dx4[4] = {1, -1, 0, 0}, dy4[4] = {0, 0, 1, -1};
+        const int dxD[4] = {1, 1, -1, -1}, dyD[4] = {1, -1, 1, -1};
+        // Determine neighbor positions of color c around (x,y)
+        for (int k = 0; k < 4; ++k) {
+          int nx = x + dx4[k], ny = y + dy4[k];
+          if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue;
+          if (colorAt(nx, ny, aLeft, aTop) == c) { sum += P2(nx, ny); ++cnt; }
+        }
+        if (cnt == 0) {
+          for (int k = 0; k < 4; ++k) {
+            int nx = x + dxD[k], ny = y + dyD[k];
+            if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue;
+            if (colorAt(nx, ny, aLeft, aTop) == c) { sum += P2(nx, ny); ++cnt; }
+          }
+        }
+        rgb.at(x, y, c) = cnt ? sum / cnt : here;
+      }
+    }
+
+  double gains[3];
+  for (int c = 0; c < 3; ++c) gains[c] = neutral[1] / std::max(neutral[c], 1e-9);
+  for (size_t i = 0; i < rgb.px.size(); ++i) rgb.px[i] *= (float)gains[i % 3];
+
+  // --- Light chroma denoise (documented v1 deviation from noise-profile denoise §7.7) ---
+  {
+    Image3 blurred(cw, ch);
+    float sig[3] = {0.7f, 0.7f, 0.7f};
+    gaussianFilter(rgb, blurred, sig);
+    // Y from ProPhoto->XYZ row (luma); keep luma sharp, smooth chroma.
+    const float wy[3] = {0.28807107f, 0.71184331f, 0.00008565f};  // verified vs colour-science (color.cpp test)
+    for (size_t i = 0; i + 2 < rgb.px.size(); i += 3) {
+      float Y = wy[0] * rgb.px[i] + wy[1] * rgb.px[i + 1] + wy[2] * rgb.px[i + 2];
+      float Yb = wy[0] * blurred.px[i] + wy[1] * blurred.px[i + 1] + wy[2] * blurred.px[i + 2];
+      float d = Y - Yb;
+      rgb.px[i] += d; rgb.px[i + 1] += d; rgb.px[i + 2] += d;
+    }
+  }
+
+  // --- Color: ForwardMatrix (interp by synthetic-neutral matching) or inv(ColorMatrix) ---
+  auto permuteRows = [&](const std::vector<double>& m9) -> Mat3 {
+    Mat3 M{};
+    for (int rgbC = 0; rgbC < 3; ++rgbC) {
+      int plane = rgbC;
+      for (int p = 0; p < 3; ++p) if (planeColor[p] == rgbC) plane = p;
+      for (int col = 0; col < 3; ++col) M[rgbC][col] = (float)m9[plane * 3 + col];
+    }
+    return M;
+  };
+  auto illumXyz = [&](double tagVal) -> std::array<float, 3> {
+    Xy xy = kD65;
+    switch ((int)tagVal) {
+      case 17: xy = {0.4476f, 0.4074f}; break;   // A
+      case 18: xy = {0.3511f, 0.3476f}; break;   // B (approx)
+      case 19: xy = {0.3101f, 0.3162f}; break;   // C
+      case 20: xy = {0.3341f, 0.3488f}; break;   // D55
+      case 21: xy = kD65; break;
+      case 22: xy = {0.2990f, 0.3149f}; break;   // D75
+      case 23: xy = kD50; break;
+      default: break;
+    }
+    return {xy.x / xy.y, 1.f, (1.f - xy.x - xy.y) / xy.y};
+  };
+  Mat3 FM1{}, FM2{};
+  bool haveFM1 = false, haveFM2 = false, haveCM1 = false, haveCM2 = false;
+  Mat3 CM1{}, CM2{};
+  if (auto* a = tags.arr(50964); a && a->size() >= 9) { FM1 = permuteRows(*a); haveFM1 = true; }
+  if (auto* a = tags.arr(50965); a && a->size() >= 9) { FM2 = permuteRows(*a); haveFM2 = true; }
+  if (auto* a = tags.arr(50721); a && a->size() >= 9) { CM1 = permuteRows(*a); haveCM1 = true; }
+  if (auto* a = tags.arr(50722); a && a->size() >= 9) { CM2 = permuteRows(*a); haveCM2 = true; }
+  // FM candidates: ForwardMatrix if present, else inv(ColorMatrix) (DNG fallback).
+  // Illuminant interpolation below applies to EITHER source (v0.2.0 only interpolated
+  // when ForwardMatrix2 existed — Vivo-class DNGs with only ColorMatrices got FM1
+  // unconditionally, a strong colour cast under non-D65 light).
+  Mat3 FM1c{}, FM2c{};
+  bool haveFM1c = false, haveFM2c = false;
+  if (haveFM1) { FM1c = FM1; haveFM1c = true; } else if (haveCM1) { FM1c = inverse(CM1); haveFM1c = true; }
+  if (haveFM2) { FM2c = FM2; haveFM2c = true; } else if (haveCM2) { FM2c = inverse(CM2); haveFM2c = true; }
+  if (!haveFM1c) { result.error = "no Forward/ColorMatrix in DNG"; return result; }
+  FM1 = FM1c; FM2 = FM2c; haveFM1 = haveFM1c; haveFM2 = haveFM2c;
+
+  Mat3 FM = FM1;
+  float interpW = 0.f;
+  if (haveFM2 && haveCM1 && haveCM2) {
+    auto n1 = matVec(CM1, illumXyz(tags.get(50778, 21)));
+    auto n2 = matVec(CM2, illumXyz(tags.get(50779, 21)));
+    auto chrom = [](std::array<float, 3> v) {
+      float s = std::max(v[0] + v[1] + v[2], 1e-9f);
+      return std::array<float, 3>{std::max(v[0], 0.f) / s, std::max(v[1], 0.f) / s, std::max(v[2], 0.f) / s};
+    };
+    auto target = chrom({(float)neutral[0], (float)neutral[1], (float)neutral[2]});
+    auto c1 = chrom(n1), c2 = chrom(n2);
+    float bestW = 0.f, bestE = 1e30f;
+    for (float w = 0.f; w <= 1.0001f; w += 0.01f) {
+      float e = 0.f;
+      for (int c = 0; c < 3; ++c) { float d = target[c] - ((1 - w) * c1[c] + w * c2[c]); e += d * d; }
+      if (e < bestE) { bestE = e; bestW = w; }
+    }
+    Mat3 blended{};
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) blended[i][j] = (1 - bestW) * FM1[i][j] + bestW * FM2[i][j];
+    FM = blended;
+    interpW = bestW;
+  } else if (haveFM2) {
+    // No ColorMatrix to anchor neutrals: plain average is wrong in general; use FM1 only.
+    FM = FM1;
+  }
+  // Debug sidecar (exported with RAW for calibration/diagnosis — see engine.cpp).
+  {
+    char buf[1280];
+    std::snprintf(buf, sizeof(buf),
+        "{\"orientation\":%d,\"haveFM1\":%d,\"haveFM2\":%d,\"haveCM1\":%d,\"haveCM2\":%d,"
+        "\"illum1\":%d,\"illum2\":%d,\"interpW\":%.4f,"
+        "\"neutral\":[%.4f,%.4f,%.4f],\"gains\":[%.4f,%.4f,%.4f],"
+        "\"black\":[%.3f,%.3f,%.3f,%.3f],\"white\":[%.1f,%.1f,%.1f,%.1f],\"shifted\":%d,\"sampleMax\":%u,\"bits\":%d,"
+        "\"cfaDeclared\":\"%s\",\"cfaUsed\":\"%s\",\"cfaCostDeclared\":%.4f,\"cfaCostUsed\":%.4f,\"cfaGreenRatio\":%.4f}",
+        (int)tags.get(274,1), haveFM1?1:0, haveFM2?1:0, haveCM1?1:0, haveCM2?1:0,
+        (int)tags.get(50778,0), (int)tags.get(50779,0), interpW,
+        neutral[0], neutral[1], neutral[2], gains[0], gains[1], gains[2],
+        levelAt(blackVals,0,0), levelAt(blackVals,1,0), levelAt(blackVals,0,1), levelAt(blackVals,1,1),
+        levelAt(whiteVals,0,0), levelAt(whiteVals,1,0), levelAt(whiteVals,0,1), levelAt(whiteVals,1,1),
+        shifted?1:0, sampleMax, bits,
+        cfaDeclared, cfaUsed, cfaCostDeclared, cfaCostUsed, cfaGreenRatio);
+    result.debugJson = buf;
+  }
+
+  Mat3 toPro = mul(xyzToProPhoto(), FM);
+  struct ColorCtx { Image3* img; Mat3 m; };
+  ColorCtx cctx{&rgb, toPro};
+  parallelRows(rgb.h, [](int y0, int y1, void* v) {
+    auto* ctx = (ColorCtx*)v;
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < ctx->img->w; ++x) {
+        size_t i = ((size_t)y * ctx->img->w + x) * 3;
+        std::array<float, 3> in{ctx->img->px[i], ctx->img->px[i + 1], ctx->img->px[i + 2]};
+        auto o = matVec(ctx->m, in);
+        ctx->img->px[i] = o[0]; ctx->img->px[i + 1] = o[1]; ctx->img->px[i + 2] = o[2];
+      }
+  }, &cctx);
+
+  // DefaultCrop intentionally NOT applied: owner decision — full sensor readout,
+  // do not crop anything (2026-12-13). ActiveArea (readout bounds) above still applies.
+
+  // --- Orientation (TIFF tag 274): sensor-native pixels -> display orientation ---
+  // CameraX DNGs store sensor orientation with EXIF orientation tag; output JPEG
+  // is written upright (EXIF=1), so rotate/flip pixels here. (On-device v0.2.0
+  // photos were sideways because this was missing.)
+  int orient = (int)tags.get(274, 1);
+  if (forcedCwDegrees >= 0) {
+    orient = forcedCwDegrees == 0 ? 1 : forcedCwDegrees == 90 ? 6 : forcedCwDegrees == 180 ? 3 : 8;
+  }
+  if (orient >= 2 && orient <= 8) {
+    int sw = rgb.w, sh = rgb.h;
+    bool swap = (orient >= 5);
+    Image3 out(swap ? sh : sw, swap ? sw : sh);
+    struct OrientCtx { const Image3* in; Image3* out; int orient; };
+    OrientCtx octx{&rgb, &out, orient};
+    parallelRows(out.h, [](int y0, int y1, void* v) {
+      auto* ctx = (OrientCtx*)v;
+      const Image3& in = *ctx->in;
+      int W = in.w, H = in.h;
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < ctx->out->w; ++x) {
+          int sx = 0, sy = 0;
+          switch (ctx->orient) {
+            case 2: sx = W - 1 - x; sy = y; break;              // flip horizontal
+            case 3: sx = W - 1 - x; sy = H - 1 - y; break;      // rotate 180
+            case 4: sx = x; sy = H - 1 - y; break;              // flip vertical
+            case 5: sx = y; sy = x; break;                      // transpose
+            case 6: sx = y; sy = H - 1 - x; break;              // rotate 90 CW
+            case 7: sx = W - 1 - y; sy = H - 1 - x; break;      // transverse
+            case 8: sx = W - 1 - y; sy = x; break;              // rotate 270 CW
+            default: sx = x; sy = y; break;
+          }
+          size_t si = ((size_t)sy * W + sx) * 3, di = ((size_t)y * ctx->out->w + x) * 3;
+          ctx->out->px[di] = in.px[si]; ctx->out->px[di + 1] = in.px[si + 1]; ctx->out->px[di + 2] = in.px[si + 2];
+        }
+    }, &octx);
+    rgb = std::move(out);
+  }
+
+  result.w = rgb.w; result.h = rgb.h; result.rgb = std::move(rgb.px); result.ok = true;
+  return result;
+}
+
+}  // namespace fc
