@@ -47,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -591,9 +592,11 @@ private fun ViewerPage(
                                 val ratio = if (s0 > 0f) s1 / s0 else 1f
                                 val pan = centroid - pc
                                 val (cox, coy) = clampedOffsets(s1, offXA.value * ratio + pan.x, offYA.value * ratio + pan.y)
-                                scaleA.snapTo(s1)
-                                offXA.snapTo(cox)
-                                offYA.snapTo(coy)
+                                scope.launch {
+                                    scaleA.snapTo(s1)
+                                    offXA.snapTo(cox)
+                                    offYA.snapTo(coy)
+                                }
                                 event.changes.forEach { it.consume() }
                             }
                             prevCentroid = centroid
@@ -606,8 +609,10 @@ private fun ViewerPage(
                             if (pp != null) {
                                 val d = pos - pp
                                 val (cox, coy) = clampedOffsets(scaleA.value, offXA.value + d.x, offYA.value + d.y)
-                                offXA.snapTo(cox)
-                                offYA.snapTo(coy)
+                                scope.launch {
+                                    offXA.snapTo(cox)
+                                    offYA.snapTo(coy)
+                                }
                                 event.changes.forEach { it.consume() }
                             }
                             prevSingle = pos
