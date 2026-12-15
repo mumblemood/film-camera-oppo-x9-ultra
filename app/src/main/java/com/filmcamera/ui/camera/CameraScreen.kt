@@ -9,6 +9,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -36,7 +37,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -63,6 +63,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -164,12 +165,9 @@ fun CameraScreen(
                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                                     val sz = viewModel.previewSizeForLens(state.lens)
                                     if (sz != null) st.setDefaultBufferSize(sz.width, sz.height)
-                                    viewModel.setPreviewSurface(Surface(st))
+                                    viewModel.setPreviewSurface(Surface(st), st)
                                 }
-                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                    val sz = viewModel.previewSizeForLens(state.lens)
-                                    if (sz != null) runCatching { st.setDefaultBufferSize(sz.width, sz.height) }
-                                }
+                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
                                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                                     viewModel.onPreviewSurfaceDestroyed()
                                     return true
@@ -226,8 +224,35 @@ fun CameraScreen(
             )
             }
         }
+        if (showInfo) {
+            Box(
+                modifier = Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable { showInfo = false },
+            ) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                        .background(Color(0xFF1C1C1E))
+                        .clickable(
+                            indication = null,
+                            interactionSource = remember { MutableInteractionSource() },
+                        ) {}
+                        .padding(bottom = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }),
+                ) {
+                    Box(
+                        Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp, bottom = 2.dp)
+                            .size(width = 36.dp, height = 4.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White.copy(alpha = 0.3f)),
+                    )
+                    FilmInfoContent(state.film)
+                }
+            }
+        }
     }
-    if (showInfo) ModalBottomSheet(onDismissRequest = { showInfo = false }) { FilmInfoContent(state.film) }
 }
 
 @Composable
@@ -338,17 +363,13 @@ private fun BottomDock(
                 val f = films[page]
                 val offset = pagerState.currentPage - page + pagerState.currentPageOffsetFraction
                 val dist = abs(offset)
-                val isCentered = dist < 0.5f
+                val t = (1f - dist).coerceIn(0f, 1f)
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            alpha = when {
-                                dist < 0.5f -> 1f
-                                dist < 1.5f -> 0.55f
-                                else -> 0.25f
-                            }
-                            val sc = if (dist < 0.5f) 1.1f else 0.9f
+                            alpha = 0.25f + 0.75f * t
+                            val sc = 0.9f + 0.2f * t
                             scaleX = sc
                             scaleY = sc
                         }
@@ -363,20 +384,18 @@ private fun BottomDock(
                     Text(
                         text = f.label,
                         fontFamily = FilmTokens.displayFont(),
-                        color = if (isCentered) accent else inactive,
-                        fontSize = if (isCentered) 23.sp else 17.sp,
+                        color = lerp(inactive, Color(f.accentArgb), t),
+                        fontSize = (17.0 + 6.0 * t).sp,
                         maxLines = 1,
                         softWrap = false,
                     )
-                    if (isCentered) {
-                        Text(
-                            text = "ISO ${f.iso}",
-                            style = FilmTokens.DataTextStyle,
-                            color = inactive,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
+                    Text(
+                        text = "ISO ${f.iso}",
+                        style = FilmTokens.DataTextStyle,
+                        color = inactive.copy(alpha = t),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
             // Edges fade to black.
@@ -529,17 +548,17 @@ private fun LensCapsule(
     fun mmOf(l: CameraLens): Int = lensMm[l] ?: when (l) {
         CameraLens.MAIN -> 23; CameraLens.ULTRA_WIDE -> 15; CameraLens.TELE -> 85
     }
-    val segW = 50.dp
+    val segW = 52.dp
     // Critically damped spring (1f) so the pill settles without overshoot oscillation.
     val pillX by animateDpAsState(
-        targetValue = 7.dp + segW * selectedIdx,
+        targetValue = 4.dp + segW * selectedIdx,
         animationSpec = spring(dampingRatio = 1f, stiffness = 380f),
         label = "lensPillX",
     )
     Box(
         modifier = Modifier
             .width(segW * ordered.size + 8.dp)
-            .height(56.dp)
+            .height(48.dp)
             .clip(RoundedCornerShape(50))
             .background(Color(0xFF1C1C1E).copy(alpha = 0.85f))
             .semantics { contentDescription = description },
@@ -547,14 +566,14 @@ private fun LensCapsule(
         // Sliding selected pill — inset 3dp within its segment, radius = capsule radius - 3dp.
         Box(
             modifier = Modifier
-                .offset(x = pillX, y = 3.dp)
-                .width(segW - 6.dp)
-                .height(50.dp)
+                .offset(x = pillX, y = 4.dp)
+                .width(segW - 8.dp)
+                .height(40.dp)
                 .clip(RoundedCornerShape(50))
                 .background(Color.White.copy(alpha = 0.14f)),
         )
         Row(
-            modifier = Modifier.padding(4.dp).height(48.dp),
+            modifier = Modifier.height(48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ordered.forEach { l ->

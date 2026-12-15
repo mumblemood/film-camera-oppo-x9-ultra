@@ -51,6 +51,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -649,6 +650,7 @@ private fun RedevelopSheet(
     onDevelop: (Film, Float) -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     val developDesc = stringResource(R.string.develop)
     val evResetDesc = stringResource(R.string.redevelop_ev_reset)
     val accent = lastFilmAccent()
@@ -694,19 +696,19 @@ private fun RedevelopSheet(
                     ) { page ->
                         val f = films[page]
                         val dist = abs(pagerState.currentPage - page + pagerState.currentPageOffsetFraction)
-                        val centered = dist < 0.5f
+                        val t = (1f - dist).coerceIn(0f, 1f)
                         Column(
-                            modifier = Modifier.fillMaxSize().clickable { selected = f }
+                            modifier = Modifier.fillMaxSize().clickable { selected = f; scope.launch { pagerState.animateScrollToPage(page) } }
                                 .semantics { contentDescription = "Film ${f.label}" },
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
                         ) {
                             Text(
                                 f.label, fontFamily = FilmTokens.displayFont(),
-                                color = if (centered) Color(f.accentArgb) else Muted55,
-                                fontSize = if (centered) 23.sp else 17.sp, maxLines = 1, softWrap = false,
+                                color = lerp(Muted55, Color(f.accentArgb), t),
+                                fontSize = (17.0 + 6.0 * t).sp, maxLines = 1, softWrap = false,
                             )
-                            if (centered) Text("ISO ${f.iso}", style = FilmTokens.DataTextStyle, color = Muted55,
+                            Text("ISO ${f.iso}", style = FilmTokens.DataTextStyle, color = Muted55.copy(alpha = t),
                                 maxLines = 1, softWrap = false)
                         }
                     }

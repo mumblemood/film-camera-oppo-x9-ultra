@@ -200,7 +200,7 @@ fun IosToggle(
         Box(
             modifier = Modifier
                 .align(Alignment.CenterStart)
-                .offset(x = thumbOffset.coerceIn(2.dp, 22.dp), y = 2.dp)
+                .offset(x = thumbOffset.coerceIn(2.dp, 22.dp))
                 .size(27.dp)
                 .background(Color.White, CircleShape),
         )

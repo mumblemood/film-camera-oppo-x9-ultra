@@ -386,7 +386,14 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
 
   double gains[3];
   for (int c = 0; c < 3; ++c) gains[c] = neutral[1] / std::max(neutral[c], 1e-9);
-  for (size_t i = 0; i < rgb.px.size(); ++i) rgb.px[i] *= (float)gains[i % 3];
+  parallelBlocks(rgb.h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < rgb.w; ++x)
+        for (int c = 0; c < 3; ++c) {
+          size_t i = ((size_t)y * rgb.w + x) * 3 + c;
+          rgb.px[i] *= (float)gains[c];
+        }
+  });
 
   // --- Light chroma denoise (documented v1 deviation from noise-profile denoise §7.7) ---
   {

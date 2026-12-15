@@ -56,6 +56,8 @@ class CameraViewModel : ViewModel() {
     /** Latest preview surface, stashed so a surface that arrives before the controller
      *  exists (cold-start race) can be replayed instead of being silently dropped. */
     private var pendingSurface: Surface? = null
+    /** Texture behind [pendingSurface], kept so its buffer size can be set before a session. */
+    private var pendingSurfaceTexture: android.graphics.SurfaceTexture? = null
     /** Set when the initial openLens timed out/failed with no fallback left; the next
      *  surface delivery retries the open (the usual cause is the race above). */
     private var initialOpenFailed = false
@@ -73,6 +75,7 @@ class CameraViewModel : ViewModel() {
         }
         pendingSurface?.let { surf ->
             if (runCatching { surf.isValid }.getOrDefault(false)) {
+                applyBufferSize()
                 ctl.setPreviewSurface(surf)
             } else {
                 pendingSurface = null
@@ -109,8 +112,18 @@ class CameraViewModel : ViewModel() {
 
     fun previewSizeForLens(lens: CameraLens): android.util.Size? = specs[lens]?.previewSize
 
-    fun setPreviewSurface(surface: Surface) {
+    /** Set the surface buffer to the lens preview size BEFORE any session is created on it.
+     *  Resizing buffers after frames are queued (e.g. on size-change callbacks) leaves the
+     *  TextureView stretching a mismatched buffer — the intermittent distorted view. */
+    private fun applyBufferSize(lens: CameraLens = _uiState.value.lens) {
+        val sz = specs[lens]?.previewSize ?: return
+        runCatching { pendingSurfaceTexture?.setDefaultBufferSize(sz.width, sz.height) }
+    }
+
+    fun setPreviewSurface(surface: Surface, texture: android.graphics.SurfaceTexture? = null) {
         pendingSurface = surface
+        pendingSurfaceTexture = texture
+        applyBufferSize()
         val ctl = controller
         if (ctl == null) {
             return
@@ -127,12 +140,14 @@ class CameraViewModel : ViewModel() {
 
     fun onPreviewSurfaceDestroyed() {
         pendingSurface = null
+        pendingSurfaceTexture = null
         controller?.clearPreviewSurface()
     }
 
     private suspend fun openLens(lens: CameraLens, seq: Int) {
         val ctl = controller ?: return
         val info = specs[lens] ?: return
+        applyBufferSize(lens)
         val t0 = SystemClock.elapsedRealtime()
         switchStartMs = t0
         boundLens = lens

@@ -43,7 +43,7 @@
     <string name="share">Share</string>
     <string name="delete">Delete</string>
     <string name="compare_hold">Hold to compare</string>
-    <string name="redevelop_as">Re-develop as…</string>
+    <string name="redevelop_as">Re-develop</string>
     <string name="redevelop_unavailable">Original RAW not kept for this photo.</string>
     <string name="redevelop_exposure">Exposure</string>
     <string name="redevelop_ev_reset">Reset exposure</string>

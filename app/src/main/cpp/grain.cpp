@@ -197,7 +197,10 @@ void applyGrain(Image3& cmy, float pixelSizeUm, const Pack& pack,
       // layer density plane = interp(density_cmy + dminLayer mapped through curves)
       // Reference: interp_density_cmy_layers FIRST (on density without dmin),
       // then density_cmy_layers += density_min_layers. Order matters; replicate:
-      for (size_t i = 0; i < npix; ++i) {
+      parallelBlocks(h, [&](int y0, int y1) {
+      for (int yy = y0; yy < y1; ++yy)
+      for (int xx = 0; xx < w; ++xx) {
+        const size_t i = (size_t)yy * w + xx;
         float d = cmy.px[i * 3 + c];
         float mapped;
         if (!positive) {
@@ -228,13 +231,20 @@ void applyGrain(Image3& cmy, float pixelSizeUm, const Pack& pack,
         }
         dens[i] = mapped + dminLayer;
       }
+      });
       layerParticleModel(dens.data(), grainPlane.data(), npix, dmaxLayer, nPpp, uniformity[c],
                          (uint64_t)(c + sl * 10), 0.f);
       // blur_particle (dye clouds): sigma = blurDyeCloudsUm * sqrt(odParticle), applied in reference inside model.
       float odP = dmaxLayer / std::max(nPpp, 1e-6f);
       float sigBlur = F[69] * std::sqrt(std::max(odP, 0.f));
       if (sigBlur > 0.f) blurPlaneInPlace(grainPlane, w, h, sigBlur);
-      for (size_t i = 0; i < npix; ++i) out.px[i * 3 + c] += grainPlane[i];
+      parallelBlocks(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y)
+          for (int x = 0; x < w; ++x) {
+            const size_t pp = (size_t)y * w + x;
+            out.px[pp * 3 + c] += grainPlane[pp];
+          }
+      });
     }
   }
 
@@ -254,11 +264,19 @@ void applyGrain(Image3& cmy, float pixelSizeUm, const Pack& pack,
       gaussianFilter(img, bl, sig);
       clump.swap(bl.px);
     }
-    for (size_t i = 0; i < out.px.size(); ++i) out.px[i] *= clump[i];
+    parallelBlocks(out.h, [&](int y0, int y1) {
+      const size_t rowElems = (size_t)out.w * 3;
+      for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) out.px[i] *= clump[i];
+    });
   }
 
-  for (size_t i = 0; i < npix; ++i)
-    for (int c = 0; c < 3; ++c) out.px[i * 3 + c] -= densityMin[c];
+  parallelBlocks(h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < w; ++x) {
+        const size_t pp = (size_t)y * w + x;
+        for (int c = 0; c < 3; ++c) out.px[pp * 3 + c] -= densityMin[c];
+      }
+  });
   if (F[68] > 0.f) {  // reference layers path: grain_blur applied if > 0 (no 0.4 gate here)
     float sig[3] = {F[68], F[68], F[68]};
     Image3 blurred(w, h);
