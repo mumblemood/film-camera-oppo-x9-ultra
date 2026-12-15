@@ -68,9 +68,26 @@ class CameraViewModel : ViewModel() {
     /** Buffer-size override used by the texture-size retry after a configure failure. */
     private var forcedBufferSize: android.util.Size? = null
     private var bufferFallbackTried = false
+    /** Pinch zoom restored from saved session (applied after the initial lens opens). */
+    private var restoredZoom: Float? = null
 
     fun start(appContext: Context) {
         this.appContext = appContext.applicationContext
+        // Restore the saved session (film / EV / lens / zoom) synchronously, before the
+        // UI composes its pager from uiState — otherwise the pager initializes at the
+        // default film and its selection effect overwrites the saved choice.
+        if (runCatching { Prefs.saveState }.getOrDefault(false)) {
+            val savedFilm = Film.entries.firstOrNull { it.profileId == Prefs.lastFilmId }
+            val savedLens = runCatching { CameraLens.valueOf(Prefs.sessionLens) }.getOrNull()
+            restoredZoom = Prefs.sessionZoom.takeIf { it in 0.5f..4f }
+            _uiState.update { st ->
+                st.copy(
+                    film = savedFilm ?: st.film,
+                    evComp = Exposure.clampEvComp(Prefs.sessionEv),
+                    lens = savedLens ?: st.lens,
+                )
+            }
+        }
         val ctl = Camera2Controller(appContext.applicationContext)
         controller = ctl
         ctl.onFocusResult = { ok ->
@@ -107,6 +124,10 @@ class CameraViewModel : ViewModel() {
             }
             val initial = if (_uiState.value.lens in found) _uiState.value.lens else CameraLens.MAIN
             openLens(initial, seq = ++switchSeq)
+            restoredZoom?.let { z ->
+                _uiState.update { it.copy(zoom = z) }
+                applyBiasAndZoom()
+            }
         }
     }
 
@@ -222,6 +243,7 @@ class CameraViewModel : ViewModel() {
             return
         }
         initialOpenFailed = false
+        runCatching { if (Prefs.saveState) Prefs.sessionLens = lens.name }
         applyBiasAndZoom()
         // First-frame callback clears isSwitching; backstop clears it anyway.
         viewModelScope.launch {
@@ -276,6 +298,7 @@ class CameraViewModel : ViewModel() {
 
     fun onEvCompChanged(ev: Float) {
         _uiState.update { it.copy(evComp = Exposure.clampEvComp(ev)) }
+        runCatching { if (Prefs.saveState) Prefs.sessionEv = _uiState.value.evComp }
         applyBiasAndZoom() // live preview brightens/darkens immediately
     }
 
@@ -299,6 +322,7 @@ class CameraViewModel : ViewModel() {
     fun onPinchZoom(factor: Float) {
         val pinch = (_uiState.value.zoom * factor).coerceIn(0.5f, 4f)
         _uiState.update { it.copy(zoom = pinch) }
+        runCatching { if (Prefs.saveState) Prefs.sessionZoom = pinch }
         applyBiasAndZoom()
     }
 

@@ -320,6 +320,14 @@ private fun BottomDock(
     val films = Film.entries
     val pagerState = rememberPagerState(initialPage = films.indexOf(film).coerceAtLeast(0)) { films.size }
 
+    // Sync the pager to the (possibly restored) film BEFORE the selection effect
+    // below runs, so startup never clobbers the saved film with the default page.
+    LaunchedEffect(film) {
+        val idx = films.indexOf(film)
+        if (idx >= 0 && pagerState.currentPage != idx) {
+            pagerState.scrollToPage(idx)
+        }
+    }
     LaunchedEffect(pagerState.currentPage) {
         val selected = films[pagerState.currentPage]
         if (selected != film) onFilmSelected(selected)
