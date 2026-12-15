@@ -291,8 +291,12 @@ private fun BottomDock(
     val inactive = Color.White.copy(alpha = 0.55f)
     // Lens segments shrink gracefully on narrow/high-density screens so the
     // capsule + EV chip + settings always fit the row (never clipped).
-    val lensSegW = ((LocalConfiguration.current.screenWidthDp.dp - 40.dp - 56.dp - 24.dp - 8.dp) / 3)
-        .coerceIn(48.dp, 52.dp)
+    val screenWdp = LocalConfiguration.current.screenWidthDp.dp
+    val lensCount = lenses.size.coerceAtLeast(1)
+    val lensSegW = ((screenWdp - 40.dp - 56.dp - 24.dp - 8.dp - 64.dp) / lensCount)
+        .coerceIn(44.dp, 52.dp)
+    val evChipW = (screenWdp - 40.dp - (lensSegW * lensCount + 8.dp) - 56.dp - 24.dp)
+        .coerceAtLeast(56.dp)
 
     // Hoisted descriptions — stringResource must not be called inside a semantics lambda.
     val shutterDesc = stringResource(R.string.shutter_take_photo)
@@ -337,7 +341,7 @@ private fun BottomDock(
                 inactive = inactive,
                 hapticsOn = hapticsOn,
                 description = evDesc,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.width(evChipW),
             )
             LensCapsule(
                 segWidth = lensSegW,
@@ -567,7 +571,7 @@ private fun LensCapsule(
     Box(
         modifier = Modifier
             .width(segW * ordered.size + 8.dp)
-            .height(48.dp)
+            .height(56.dp)
             .clip(RoundedCornerShape(50))
             .background(Color(0xFF1C1C1E).copy(alpha = 0.85f))
             .semantics { contentDescription = description },
@@ -577,12 +581,12 @@ private fun LensCapsule(
             modifier = Modifier
                 .offset(x = pillX, y = 4.dp)
                 .width(segW - 8.dp)
-                .height(40.dp)
+                .height(48.dp)
                 .clip(RoundedCornerShape(50))
                 .background(Color.White.copy(alpha = 0.14f)),
         )
         Row(
-            modifier = Modifier.height(48.dp),
+            modifier = Modifier.height(56.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ordered.forEach { l ->
@@ -591,7 +595,7 @@ private fun LensCapsule(
                 Box(
                     modifier = Modifier
                         .width(segW)
-                        .height(48.dp)
+                        .height(56.dp)
                         .clip(RoundedCornerShape(50))
                         .clickable(enabled = enabled) {
                             if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -667,7 +671,6 @@ private fun EvChip(
 
     Box(
         modifier = modifier
-            .defaultMinSize(minWidth = 96.dp)
             .height(56.dp)
             .clip(RoundedCornerShape(50))
             .background(Color(0xFF1C1C1E).copy(alpha = 0.85f))
