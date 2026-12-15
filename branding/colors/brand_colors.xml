@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="film_teal">#123C3A</color>
+    <color name="film_ivory">#F5F3EE</color>
+    <color name="exposure_gold">#F5B93A</color>
+    <color name="film_ink">#0A2523</color>
+    <color name="teal_soft">#2B5F5B</color>
+    <color name="mist">#DDE6E2</color>
+</resources>
