@@ -44,6 +44,8 @@ class Camera2Controller(
         val focalMm: Float,
         val sensorRotation: Int,
         val previewSize: Size,
+        /** Aspect-matching preview candidates, largest first. */
+        val previewSizes: List<Size> = emptyList(),
         val captureSize: Size,
         val pixelArray: Rect,
         val aeRange: IntRange,
@@ -51,7 +53,15 @@ class Camera2Controller(
         val zoomMin: Float,
         val zoomMax: Float,
         val characteristics: CameraCharacteristics,
-    )
+    ) {
+        /** Smallest candidate preview size covering [viewW]x[viewH] px, else the largest available. */
+        fun bestPreview(viewW: Int, viewH: Int): Size {
+            if (previewSizes.isEmpty()) return previewSize
+            val target = viewW.toLong() * viewH.toLong()
+            val sorted = previewSizes.sortedBy { it.width.toLong() * it.height.toLong() }
+            return sorted.firstOrNull { it.width.toLong() * it.height.toLong() >= target } ?: sorted.last()
+        }
+    }
 
     private val manager = context.getSystemService(CameraManager::class.java)
     private val thread = HandlerThread("cam2").apply { start() }
@@ -78,55 +88,75 @@ class Camera2Controller(
 
     fun discover(): List<LensInfo> {
         val out = mutableListOf<LensInfo>()
-        val logicalId = manager.cameraIdList.firstOrNull { id ->
-            runCatching {
-                manager.getCameraCharacteristics(id)
-                    .get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
-                    ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true
-            }.getOrDefault(false)
+        // Enumerate physical sensors per logical parent, back-facing parents first.
+        // Taking only the FIRST logical camera can pick a front logical multi-camera
+        // on some devices and miss every rear physical lens (only main is found).
+        val parentOf = LinkedHashMap<String, String?>()
+        val logicals = mutableListOf<Pair<String, Boolean>>() // id to (facing != FRONT)
+        for (lid in manager.cameraIdList) {
+            val ch = runCatching { manager.getCameraCharacteristics(lid) }.getOrNull() ?: continue
+            val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: continue
+            if (!caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)) continue
+            val facing = ch.get(CameraCharacteristics.LENS_FACING)
+            logicals += lid to (facing != CameraCharacteristics.LENS_FACING_FRONT)
         }
-        val physicalIds: List<String> = if (logicalId != null &&
-            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P
-        ) {
-            runCatching {
-                manager.getCameraCharacteristics(logicalId).physicalCameraIds.toList()
-            }.getOrDefault(emptyList())
-        } else emptyList()
-        // Physical cameras first (pure sensors), then logical.
-        val orderedIds = (physicalIds + manager.cameraIdList.toList()).distinct()
-        for (id in orderedIds) {
+        val orderedParents = logicals.filter { it.second } + logicals.filter { !it.second }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            for ((lid, _) in orderedParents) {
+                runCatching { manager.getCameraCharacteristics(lid).physicalCameraIds }
+                    .getOrDefault(emptySet())
+                    .forEach { pid -> if (pid !in parentOf) parentOf[pid] = lid }
+            }
+        }
+        for (lid in manager.cameraIdList) if (lid !in parentOf) parentOf[lid] = null
+        for (id in parentOf.keys) {
+            val parent = parentOf[id]
             val ch = runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: continue
-            if (ch.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+            val facing = ch.get(CameraCharacteristics.LENS_FACING)
+            // Some HALs omit LENS_FACING for physical sensors: only skip explicit FRONT,
+            // and fall back to the parent logical's facing for physical children.
+            if (facing == CameraCharacteristics.LENS_FACING_FRONT) continue
+            if (facing == null && parent != null) {
+                val pf = runCatching {
+                    manager.getCameraCharacteristics(parent).get(CameraCharacteristics.LENS_FACING)
+                }.getOrNull()
+                if (pf == CameraCharacteristics.LENS_FACING_FRONT) continue
+            }
             val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
             val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: continue
-            val phys = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: continue
-            val diag = sqrt(phys.width * phys.width + phys.height * phys.height)
-            if (diag <= 0f) continue
-            val effFocal = focal * (43.267f / diag)
-            val pixelArray = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-                ?.let { Rect(0, 0, it.width, it.height) } ?: continue
-            val sensorAspect = pixelArray.width().toFloat() / pixelArray.height().coerceAtLeast(1)
-            val previewSizes = runCatching { map.getOutputSizes(SurfaceTexture::class.java) }.getOrNull()?.toList()
-                ?: runCatching { map.getOutputSizes(ImageFormat.YUV_420_888) }.getOrNull()?.toList()
-            if (previewSizes.isNullOrEmpty()) continue
-            val previewSize = previewSizes
-                .filter { val a = it.width.toFloat() / it.height.coerceAtLeast(1); abs(a - sensorAspect) / sensorAspect < 0.06f }
-                .minByOrNull { abs(it.width * it.height - 1_920_000) }
-                ?: previewSizes.minByOrNull { abs(it.width * it.height - 1_920_000) } ?: continue
             val captureSizes = runCatching { map.getOutputSizes(ImageFormat.RAW_SENSOR) }.getOrNull()?.toList()
             if (captureSizes.isNullOrEmpty()) continue
             val captureSize = captureSizes.maxByOrNull { it.width * it.height } ?: continue
+            val pixelArray = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+                ?.let { Rect(0, 0, it.width, it.height) }
+                ?: Rect(0, 0, captureSize.width, captureSize.height)
+            val phys = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val diag = phys?.let { sqrt(it.width * it.width + it.height * it.height) } ?: 0f
+            // Fallback crop ~3.5x when a HAL omits the physical sensor size (label/classify only).
+            val effFocal = if (diag > 0f) focal * (43.267f / diag) else focal * 3.5f
+            val sensorAspect = pixelArray.width().toFloat() / pixelArray.height().coerceAtLeast(1)
+            val allPreview = (runCatching { map.getOutputSizes(SurfaceTexture::class.java) }.getOrNull()?.toList()
+                ?: runCatching { map.getOutputSizes(ImageFormat.YUV_420_888) }.getOrNull()?.toList()
+                ?: runCatching { map.getOutputSizes(ImageFormat.JPEG) }.getOrNull()?.toList())
+                ?.distinctBy { it.width to it.height }
+            if (allPreview.isNullOrEmpty()) continue
+            val candidates = allPreview
+                .filter { val a = it.width.toFloat() / it.height.coerceAtLeast(1); abs(a - sensorAspect) / sensorAspect < 0.06f }
+                .sortedByDescending { it.width * it.height }
+                .ifEmpty { allPreview.sortedByDescending { it.width * it.height } }
+            val previewSize = candidates.minByOrNull { abs(it.width * it.height - 1_920_000) } ?: continue
             val aeRangeArr = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
             val aeRange = if (aeRangeArr != null) aeRangeArr.lower..aeRangeArr.upper else -12..12
             val aeStep = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble()?.toFloat() ?: 0.5f
             val zr = ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             out += LensInfo(
                 cameraId = id,
-                logicalId = if (id in physicalIds) logicalId else null,
+                logicalId = parent,
                 mm = effFocal.roundToInt(),
                 focalMm = effFocal,
                 sensorRotation = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
                 previewSize = previewSize,
+                previewSizes = candidates,
                 captureSize = captureSize,
                 pixelArray = pixelArray,
                 aeRange = aeRange,

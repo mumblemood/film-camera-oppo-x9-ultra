@@ -58,6 +58,9 @@ class CameraViewModel : ViewModel() {
     private var pendingSurface: Surface? = null
     /** Texture behind [pendingSurface], kept so its buffer size can be set before a session. */
     private var pendingSurfaceTexture: android.graphics.SurfaceTexture? = null
+    /** Latest TextureView size in px (stored only; buffers are resized pre-session). */
+    private var viewWpx: Int = 0
+    private var viewHpx: Int = 0
     /** Set when the initial openLens timed out/failed with no fallback left; the next
      *  surface delivery retries the open (the usual cause is the race above). */
     private var initialOpenFailed = false
@@ -110,13 +113,22 @@ class CameraViewModel : ViewModel() {
         else -> null
     }
 
-    fun previewSizeForLens(lens: CameraLens): android.util.Size? = specs[lens]?.previewSize
+    fun previewSizeForLens(lens: CameraLens): android.util.Size? {
+        val info = specs[lens] ?: return null
+        return if (viewWpx > 0 && viewHpx > 0) info.bestPreview(viewWpx, viewHpx) else info.previewSize
+    }
+
+    /** Latest TextureView size in px (stored only; buffer resizing happens pre-session). */
+    fun setPreviewViewSize(w: Int, h: Int) {
+        viewWpx = w
+        viewHpx = h
+    }
 
     /** Set the surface buffer to the lens preview size BEFORE any session is created on it.
      *  Resizing buffers after frames are queued (e.g. on size-change callbacks) leaves the
      *  TextureView stretching a mismatched buffer — the intermittent distorted view. */
     private fun applyBufferSize(lens: CameraLens = _uiState.value.lens) {
-        val sz = specs[lens]?.previewSize ?: return
+        val sz = previewSizeForLens(lens) ?: return
         runCatching { pendingSurfaceTexture?.setDefaultBufferSize(sz.width, sz.height) }
     }
 

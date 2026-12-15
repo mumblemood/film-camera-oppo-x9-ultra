@@ -75,6 +75,7 @@ import android.view.Surface
 import android.graphics.SurfaceTexture
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
@@ -83,6 +84,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import android.net.Uri
 import android.provider.Settings
@@ -163,11 +165,12 @@ fun CameraScreen(
                         TextureView(ctx).apply {
                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                    val sz = viewModel.previewSizeForLens(state.lens)
-                                    if (sz != null) st.setDefaultBufferSize(sz.width, sz.height)
+                                    viewModel.setPreviewViewSize(w, h)
                                     viewModel.setPreviewSurface(Surface(st), st)
                                 }
-                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                    viewModel.setPreviewViewSize(w, h)
+                                }
                                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                                     viewModel.onPreviewSurfaceDestroyed()
                                     return true
@@ -286,6 +289,10 @@ private fun BottomDock(
     }
     val accent = Color(film.accentArgb)
     val inactive = Color.White.copy(alpha = 0.55f)
+    // Lens segments shrink gracefully on narrow/high-density screens so the
+    // capsule + EV chip + settings always fit the row (never clipped).
+    val lensSegW = ((LocalConfiguration.current.screenWidthDp.dp - 40.dp - 56.dp - 24.dp - 8.dp) / 3)
+        .coerceIn(48.dp, 52.dp)
 
     // Hoisted descriptions — stringResource must not be called inside a semantics lambda.
     val shutterDesc = stringResource(R.string.shutter_take_photo)
@@ -314,7 +321,7 @@ private fun BottomDock(
             .background(FilmTokens.Bg)        // pure black
             .padding(start = 20.dp, end = 20.dp) // 20dp side margins
             .padding(bottom = navBottom + 16.dp),
-        verticalArrangement = Arrangement.SpaceEvenly, // three rows spread evenly
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically), // rows grouped, centered on tall screens
     ) {
         // ── Row 1: utility — EV chip | lens capsule | settings (12dp gaps, same height) ──
         Row(
@@ -333,6 +340,7 @@ private fun BottomDock(
                 modifier = Modifier.weight(1f),
             )
             LensCapsule(
+                segWidth = lensSegW,
                 lenses = lenses,
                 lens = lens,
                 enabled = !switching,
@@ -532,6 +540,7 @@ private fun GlassIconButton(
  *  The pill only slides between fixed segment slots — no layout chasing mid-animation. */
 @Composable
 private fun LensCapsule(
+    segWidth: Dp = 52.dp,
     lenses: Set<CameraLens>,
     lens: CameraLens,
     enabled: Boolean = true,
@@ -548,7 +557,7 @@ private fun LensCapsule(
     fun mmOf(l: CameraLens): Int = lensMm[l] ?: when (l) {
         CameraLens.MAIN -> 23; CameraLens.ULTRA_WIDE -> 15; CameraLens.TELE -> 85
     }
-    val segW = 52.dp
+    val segW = segWidth
     // Critically damped spring (1f) so the pill settles without overshoot oscillation.
     val pillX by animateDpAsState(
         targetValue = 4.dp + segW * selectedIdx,
