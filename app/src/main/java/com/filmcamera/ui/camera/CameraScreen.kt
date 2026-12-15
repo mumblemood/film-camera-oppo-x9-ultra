@@ -565,7 +565,7 @@ private fun LensCapsule(
     // Critically damped spring (1f) so the pill settles without overshoot oscillation.
     val pillX by animateDpAsState(
         targetValue = 4.dp + segW * selectedIdx,
-        animationSpec = spring(dampingRatio = 1f, stiffness = 380f),
+        animationSpec = spring(dampingRatio = 1f, stiffness = 650f),
         label = "lensPillX",
     )
     Box(
@@ -576,17 +576,18 @@ private fun LensCapsule(
             .background(Color(0xFF1C1C1E).copy(alpha = 0.85f))
             .semantics { contentDescription = description },
     ) {
-        // Sliding selected pill — inset 3dp within its segment, radius = capsule radius - 3dp.
+        // Sliding selected pill — fills its segment slot exactly; the only inset is the
+        // uniform 4dp from the capsule border on every side (concentric).
         Box(
             modifier = Modifier
                 .offset(x = pillX, y = 4.dp)
-                .width(segW - 8.dp)
+                .width(segW)
                 .height(48.dp)
                 .clip(RoundedCornerShape(50))
                 .background(Color.White.copy(alpha = 0.14f)),
         )
         Row(
-            modifier = Modifier.height(56.dp),
+            modifier = Modifier.padding(horizontal = 4.dp).height(56.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ordered.forEach { l ->
