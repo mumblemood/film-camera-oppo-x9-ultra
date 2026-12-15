@@ -1,4 +1,3 @@
-<!-- Film Camera README header. Paste at the very top of the repository README.md -->
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="branding/github/banner-dark.png">
@@ -14,48 +13,59 @@
   <img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL%203.0-F5B93A?style=flat-square&labelColor=123C3A">
 </p>
 
+<p align="center">
+  <em>Point. Shoot. Develop.</em>
+</p>
+
+<p align="center">
+  <a href="#why-film-camera-exists">Why</a> ·
+  <a href="#before-you-shoot">Before you shoot</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#film-stocks">Film stocks</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#building-from-source">Build</a> ·
+  <a href="#license">License</a>
+</p>
+
 **Film Camera** is a point-and-shoot film-simulation camera app for Android, built for vivo X series phones with triple-camera systems.
+
+Pick a film stock, tap the shutter, and your frame is developed from the RAW capture by a physical, spectral film simulation. There are no look-up filters and no "vintage" overlays. Three real lenses. One roll.
 
 > Film Camera is an independent app and is not affiliated with or endorsed by vivo.
 
-*Point. Shoot. Develop.*
+## Why Film Camera exists
 
-Pick a film stock, tap the shutter, and the frame is developed from your RAW
-capture by a physical spectral film simulation — no look-up filters, no
-"vintage" overlay. Three real lenses. One roll.
+I'm tired of phone makers adding "film filters" that make photos look flat, with no depth and no shadows. The result is a compressed JPEG with a pile of AI slop and computational photography added on top. I can't stand that, and that is why this app was born.
 
-## Device support — please read
+Film Camera takes the opposite approach: it starts from the RAW sensor data and develops it with a physical film simulation.
 
-> **Film Camera is built and tested on the vivo X200 Pro. It is not
-> guaranteed to work on other phones.**
+## Device support
+
+> [!WARNING]
+> **Film Camera is built and tested on the vivo X200 Pro. It is not guaranteed to work on other phones.**
 >
-> The app opens each physical lens directly through Camera2 and captures
-> `RAW_SENSOR` frames from that sensor. Whether a phone allows this depends
-> on its camera HAL, so behaviour on other devices varies.
+> The app opens each physical lens directly through Camera2 and captures `RAW_SENSOR` frames from that sensor. Whether a phone allows this depends on its camera HAL, so behavior on other devices varies.
 >
-> Other vivo X series phones with the same triple-camera setup *may* work —
-> they are untested. If you try one, test results and logs are welcome, but
-> please treat it as experimental.
+> Other vivo X series phones with the same triple-camera setup *may* work, but they are untested. If you try one, test results and logs are welcome, but please treat it as experimental.
 
-Requirements: Android 8.0+ (API 26), arm64 device, camera permission.
+**Requirements:** Android 8.0+ (API 26), an arm64 device, and camera permission.
+
+## Before you shoot
+
+> [!IMPORTANT]
+> **This app shoots RAW only.** Make sure that at least one of your phone's cameras is capable of RAW capture.
+
+> [!TIP]
+> **Shoot in good light.** Film Camera physically simulates how real film behaves, so it works best with proper lighting. Sunny, bright conditions give the best results.
 
 ## Features
 
-- **Three real lenses** — 15&nbsp;mm ultra-wide, 23&nbsp;mm main and 85&nbsp;mm
-  tele (35&nbsp;mm-equivalent), each opened as its own physical Camera2
-  session. Labels come from each sensor's real focal length and size.
-- **Nine film stocks** — negatives developed onto print paper and positive
-  (slide) scans, simulated from measured film curves (see table below).
-- **RAW-first pipeline** — every shot starts as a full-sensor DNG. Keep it
-  (Settings → Keep RAW) to re-develop the same frame on another stock later.
-- **Real exposure compensation** — the EV chip (±2.0 EV, ⅓-stop steps) drives
-  the camera's own AE compensation, with haptic ticks and double-tap reset.
-- **Tap to focus** — a corner-bracket reticle with focus/metering at the tap
-  point, plus pinch zoom.
-- **Phone-native chrome** — immersive full-bleed viewfinder, iOS-style glass
-  controls, grid overlays (thirds, golden, 4×4, crosshair), and a film roll
-  with paged viewer, pinch/double-tap zoom, hold-to-compare against the
-  neutral RAW render, and re-develop.
+- **Three real lenses:** 15&nbsp;mm ultra-wide, 23&nbsp;mm main, and 85&nbsp;mm tele (35&nbsp;mm equivalent). Each lens is opened as its own physical Camera2 session, and the labels come from each sensor's real focal length and size.
+- **Nine film stocks:** negatives developed onto print paper and positive (slide) scans, simulated from measured film curves (see the table below).
+- **RAW-first pipeline:** every shot starts as a full-sensor DNG. Keep it (Settings → Keep RAW) to re-develop the same frame on another stock later.
+- **Real exposure compensation:** the EV chip (±2.0 EV, ⅓-stop steps) drives the camera's own AE compensation, with haptic ticks and double-tap reset.
+- **Tap to focus:** a corner-bracket reticle sets focus and metering at the tap point. Pinch to zoom.
+- **Phone-native interface:** an immersive full-bleed viewfinder, iOS-style glass controls, and grid overlays (thirds, golden ratio, 4×4, crosshair). The film roll has a paged viewer, pinch and double-tap zoom, hold-to-compare against the neutral RAW render, and re-develop.
 
 <p align="center">
   <picture>
@@ -78,61 +88,58 @@ Requirements: Android 8.0+ (API 26), arm64 device, camera permission.
 | Velvia 100 | Fujifilm Velvia 100 | Positive scan |
 | Kodachrome 64 | Kodak Kodachrome 64 | Positive scan |
 
-Film and paper names are plain descriptive labels; their trademarks belong
-to their respective owners. No logos or box art are used.
+Film and paper names are plain descriptive labels. Their trademarks belong to their respective owners. No logos or box art are used.
 
 ## How it works
 
-1. **Capture** — Camera2 opens the selected physical lens and records a
-   `RAW_SENSOR` frame as DNG (full sensor, never cropped; orientation from
-   the motion sensor).
-2. **Develop** — a native C++ engine reads the DNG (white balance, demosaic,
-   colour matrix), then runs the film chain: layer curves/LUTs, halation,
-   DIR effects and grain, followed by print-paper or positive-scan rendering.
-3. **Save** — the result is written as a JPEG (quality 95) with built-in EXIF
-   (capture time, film, lens, focal length, exposure compensation) to
-   `DCIM/FilmCamera`. Developing runs in the background, in shot order, so
-   the shutter is never blocked.
+1. **Capture:** Camera2 opens the selected physical lens and records a `RAW_SENSOR` frame as a DNG (full sensor, never cropped, with orientation taken from the motion sensor).
+2. **Develop:** a native C++ engine reads the DNG (white balance, demosaic, color matrix). It then runs the film chain: layer curves and LUTs, halation, DIR effects, and grain, followed by print-paper or positive-scan rendering.
+3. **Save:** the result is written as a JPEG (quality 95) with built-in EXIF data (capture time, film, lens, focal length, exposure compensation) to `DCIM/FilmCamera`. Developing runs in the background, in shot order, so the shutter is never blocked.
 
-The film tables are baked offline from the
-[spektrafilm](https://github.com/andreavolpato/spektrafilm) reference,
-pinned at `3bb2c2d2801ff68b92019cf1dbcbb133d60832bc`, and validated in CI
-against the reference with a ΔE gate before they are allowed into a build.
-Nothing about the look is hand-tuned per photo — it is film physics,
-factorised for a phone.
+The film tables are baked offline from the [spektrafilm](https://github.com/andreavolpato/spektrafilm) reference, pinned at `3bb2c2d2801ff68b92019cf1dbcbb133d60832bc`. CI validates them against the reference with a ΔE gate before they are allowed into a build.
+
+Nothing about the look is hand-tuned per photo. It is film physics, factorized for a phone.
 
 ## Install
 
-1. Download the arm64 APK from the [latest release](https://github.com/ngocthanhgl/film-camera/releases/latest)
-   (`FilmCamera-<version>-arm64-v8a.apk`).
-2. Sideload it on your phone (allow installs from your browser/files app).
-3. Open Film Camera, read the one-time introduction, and allow camera
-   access when asked.
+1. Download the arm64 APK from the [latest release](https://github.com/ngocthanhgl/film-camera/releases/latest) (`FilmCamera-<version>-arm64-v8a.apk`).
+2. Sideload it on your phone (allow installs from your browser or file manager).
+3. Open Film Camera, read the one-time introduction, and allow camera access when asked.
 
-Photos land in `DCIM/FilmCamera`. If you enable *Keep RAW* in Settings, the
-DNG is kept on-device so any photo can be re-developed on another stock from
-the viewer.
+Photos are saved to `DCIM/FilmCamera`. If you enable *Keep RAW* in Settings, the DNG stays on your device, so you can re-develop any photo on another stock from the viewer.
 
 ## Building from source
 
-Requirements: JDK 17+, Android SDK with `platforms;android-37.1`,
-`build-tools;37.0.0` and `cmake;3.22.1` (see `.github/workflows/ci.yml`).
+**Requirements:** JDK 17+, and the Android SDK with `platforms;android-37.1`, `build-tools;37.0.0`, and `cmake;3.22.1` (see `.github/workflows/ci.yml`).
 
-The film packs are generated artifacts: CI bakes them from the pinned
-spektrafilm reference (`bake/bake_tables.py`, then `bake/validate.py`)
-before compiling. To build locally, replicate the bake step from
-`.github/workflows/ci.yml` (Python with `numpy`, `scipy`, `colour-science`,
-`scikit-image`, `matplotlib`, `opt-einsum`, `numba`, `OpenImageIO`, `exiv2`,
-`Pillow`, `rawpy`, `lensfunpy`, plus a checkout of spektrafilm at the pinned
-commit), then:
+The film packs are generated artifacts. CI bakes them from the pinned spektrafilm reference (`bake/bake_tables.py`, then `bake/validate.py`) before compiling. To build locally, replicate the bake step from `.github/workflows/ci.yml`, then run:
 
 ```bash
 ./gradlew assembleDebug
 ```
 
-Release builds are signed with a keystore described by `keystore.properties`
-at the repo root (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`);
-CI injects it from GitHub Actions secrets. Never commit signing material.
+<details>
+<summary><strong>Python packages needed for the bake step</strong></summary>
+
+<br>
+
+- `numpy`
+- `scipy`
+- `colour-science`
+- `scikit-image`
+- `matplotlib`
+- `opt-einsum`
+- `numba`
+- `OpenImageIO`
+- `exiv2`
+- `Pillow`
+- `rawpy`
+- `lensfunpy`
+- a checkout of spektrafilm at the pinned commit
+
+</details>
+
+Release builds are signed with a keystore described by `keystore.properties` at the repository root (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). CI injects it from GitHub Actions secrets. **Never commit signing material.**
 
 Pure-Kotlin domain tests (no Android SDK needed):
 
@@ -142,31 +149,32 @@ bash tools/run_core_tests.sh
 
 ## Project layout
 
-```text
-app/src/main/java/com/filmcamera/
-  capture/   Camera2 per-lens controller, DNG capture
-  domain/    film stocks, exposure/orientation math (pure Kotlin)
-  ui/        camera, roll, viewer, settings, onboarding
-  work/      background develop queue, JPEG/MediaStore saving
-app/src/main/cpp/   native film engine + DNG develop
-bake/               offline film-table bake + ΔE validation (CI)
-docs/               spec, verification notes, ADRs
-branding/           logos, banners, colours, store graphics
-```
+Kotlin sources live in `app/src/main/java/com/filmcamera/`:
 
-Background and design history lives in `PLAN.md`, `docs/VERIFY.md` and
-`docs/adr/`.
+| Path | Purpose |
+|---|---|
+| `capture/` | Camera2 per-lens controller, DNG capture |
+| `domain/` | Film stocks, exposure and orientation math (pure Kotlin) |
+| `ui/` | Camera, roll, viewer, settings, onboarding |
+| `work/` | Background develop queue, JPEG and MediaStore saving |
+
+Other top-level folders:
+
+| Path | Purpose |
+|---|---|
+| `app/src/main/cpp/` | Native film engine and DNG develop |
+| `bake/` | Offline film-table bake and ΔE validation (CI) |
+| `docs/` | Spec, verification notes, ADRs |
+| `branding/` | Logos, banners, colors, store graphics |
+
+Background and design history live in `PLAN.md`, `docs/VERIFY.md`, and `docs/adr/`.
 
 ## License
 
 The app is licensed under the **GNU GPL v3** (see `LICENSE`).
 
-Film simulation is powered by
-[spektrafilm](https://github.com/andreavolpato/spektrafilm), pinned at
-`3bb2c2d2801ff68b92019cf1dbcbb133d60832bc` (see upstream `CITATION.cff`):
-its code is GPLv3 and its film profiles/data are CC BY-SA 4.0. Icons in the
-app are from [Lucide](https://lucide.dev) (ISC License), vendored as vector
-drawables. Brand artwork in `branding/` is provided for this project.
+Film simulation is powered by [spektrafilm](https://github.com/andreavolpato/spektrafilm), pinned at `3bb2c2d2801ff68b92019cf1dbcbb133d60832bc` (see the upstream `CITATION.cff`). Its code is GPLv3 and its film profiles and data are CC BY-SA 4.0.
 
-> Film Camera is an independent app and is not affiliated with or endorsed
-> by vivo or ZEISS. vivo and ZEISS are trademarks of their respective owners.
+Icons in the app are from [Lucide](https://lucide.dev) (ISC License), vendored as vector drawables. Brand artwork in `branding/` is provided for this project.
+
+> Film Camera is an independent app and is not affiliated with or endorsed by vivo or ZEISS. vivo and ZEISS are trademarks of their respective owners.
