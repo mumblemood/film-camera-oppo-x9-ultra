@@ -44,8 +44,10 @@ class Camera2Controller(
         val focalMm: Float,
         val sensorRotation: Int,
         val previewSize: Size,
-        /** Aspect-matching preview candidates, largest first. */
+        /** Aspect-matching preview candidates (all formats merged), largest first. */
         val previewSizes: List<Size> = emptyList(),
+        /** Sizes the HAL lists for SurfaceTexture streams (the safe set for a TextureView). */
+        val textureSizes: List<Size> = emptyList(),
         val captureSize: Size,
         val pixelArray: Rect,
         val aeRange: IntRange,
@@ -56,10 +58,19 @@ class Camera2Controller(
     ) {
         /** Smallest candidate preview size covering [viewW]x[viewH] px, else the largest available. */
         fun bestPreview(viewW: Int, viewH: Int): Size {
-            if (previewSizes.isEmpty()) return previewSize
+            fun px(s: Size) = s.width.toLong() * s.height.toLong()
             val target = viewW.toLong() * viewH.toLong()
-            val sorted = previewSizes.sortedBy { it.width.toLong() * it.height.toLong() }
-            return sorted.firstOrNull { it.width.toLong() * it.height.toLong() >= target } ?: sorted.last()
+            val tex = textureSizes.sortedBy { px(it) }
+            val texBest = tex.firstOrNull { px(it) >= target } ?: tex.lastOrNull()
+            if (texBest != null && px(texBest) >= target) return texBest
+            val merged = previewSizes.sortedBy { px(it) }
+            val mergedBest = merged.firstOrNull { px(it) >= target } ?: merged.lastOrNull()
+                ?: return previewSize
+            if (texBest == null) return mergedBest
+            // Prefer the safe SurfaceTexture size unless a merged-format size is at
+            // least 2x its pixels (then the softness of the safe size is the worse evil;
+            // the ViewModel retries with the texture size if the HAL rejects it).
+            return if (px(mergedBest) >= px(texBest) * 2) mergedBest else texBest
         }
     }
 
@@ -85,6 +96,8 @@ class Camera2Controller(
     /** Active tap-focus/metering region (sensor coords); applied to every preview request. */
     private var focusRect: MeteringRectangle? = null
     private var focusGen = 0
+    /** Flashlight (torch) state: light stays on for preview+capture when true. */
+    private var torchOn = false
 
     fun discover(): List<LensInfo> {
         val out = mutableListOf<LensInfo>()
@@ -135,15 +148,23 @@ class Camera2Controller(
             // Fallback crop ~3.5x when a HAL omits the physical sensor size (label/classify only).
             val effFocal = if (diag > 0f) focal * (43.267f / diag) else focal * 3.5f
             val sensorAspect = pixelArray.width().toFloat() / pixelArray.height().coerceAtLeast(1)
-            val allPreview = (runCatching { map.getOutputSizes(SurfaceTexture::class.java) }.getOrNull()?.toList()
-                ?: runCatching { map.getOutputSizes(ImageFormat.YUV_420_888) }.getOrNull()?.toList()
-                ?: runCatching { map.getOutputSizes(ImageFormat.JPEG) }.getOrNull()?.toList())
-                ?.distinctBy { it.width to it.height }
-            if (allPreview.isNullOrEmpty()) continue
-            val candidates = allPreview
-                .filter { val a = it.width.toFloat() / it.height.coerceAtLeast(1); abs(a - sensorAspect) / sensorAspect < 0.06f }
+            // Merge every format's size list: some HALs cap SurfaceTexture-class sizes
+            // far below the sensor's real YUV/JPEG sizes, which starves the preview.
+            val texAll = runCatching { map.getOutputSizes(SurfaceTexture::class.java) }.getOrNull()?.toList().orEmpty()
+            val yuvAll = runCatching { map.getOutputSizes(ImageFormat.YUV_420_888) }.getOrNull()?.toList().orEmpty()
+            val jpegAll = runCatching { map.getOutputSizes(ImageFormat.JPEG) }.getOrNull()?.toList().orEmpty()
+            val allPreview = (texAll + yuvAll + jpegAll).distinctBy { it.width to it.height }
+            if (allPreview.isEmpty()) continue
+            fun aspectOk(s: Size): Boolean {
+                val a = s.width.toFloat() / s.height.coerceAtLeast(1)
+                return abs(a - sensorAspect) / sensorAspect < 0.06f
+            }
+            val candidates = allPreview.filter { aspectOk(it) }
                 .sortedByDescending { it.width * it.height }
                 .ifEmpty { allPreview.sortedByDescending { it.width * it.height } }
+            val textureCandidates = texAll.filter { aspectOk(it) }
+                .sortedByDescending { it.width * it.height }
+                .ifEmpty { texAll }
             val previewSize = candidates.minByOrNull { abs(it.width * it.height - 1_920_000) } ?: continue
             val aeRangeArr = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
             val aeRange = if (aeRangeArr != null) aeRangeArr.lower..aeRangeArr.upper else -12..12
@@ -157,6 +178,7 @@ class Camera2Controller(
                 sensorRotation = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
                 previewSize = previewSize,
                 previewSizes = candidates,
+                textureSizes = textureCandidates,
                 captureSize = captureSize,
                 pixelArray = pixelArray,
                 aeRange = aeRange,
@@ -229,6 +251,8 @@ class Camera2Controller(
             b.set(CaptureRequest.CONTROL_AE_REGIONS, arr)
             b.set(CaptureRequest.CONTROL_AWB_REGIONS, arr)
         }
+        b.set(CaptureRequest.FLASH_MODE,
+            if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
         return b
     }
 
@@ -251,6 +275,16 @@ class Camera2Controller(
         val info = current ?: return
         focusRect = null // crop changed: stored region coordinates no longer apply
         zoomRatio = ratio.coerceIn(info.zoomMin.coerceAtLeast(0.1f), info.zoomMax.coerceAtLeast(1f))
+        val dev = device ?: return
+        val ses = session ?: return
+        runCatching { ses.setRepeatingRequest(previewBuilder(dev).build(), null, handler) }
+    }
+
+    /** Flashlight on/off. Torch mode (always-on during preview+capture): a RAW still
+     *  capture cannot fire the flash at the right instant on most HALs, so the torch
+     *  simply stays lit while enabled. */
+    fun setTorch(on: Boolean) {
+        torchOn = on
         val dev = device ?: return
         val ses = session ?: return
         runCatching { ses.setRepeatingRequest(previewBuilder(dev).build(), null, handler) }
@@ -395,6 +429,8 @@ class Camera2Controller(
         b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
         b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
         b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps)
+        b.set(CaptureRequest.FLASH_MODE,
+            if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
         b.set(CaptureRequest.SCALER_CROP_REGION, cropRectFor(info, zoomRatio))
         b.set(CaptureRequest.JPEG_ORIENTATION, info.sensorRotation)
         val cb = object : CameraCaptureSession.CaptureCallback() {

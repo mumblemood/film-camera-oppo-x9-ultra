@@ -10,6 +10,7 @@ import com.filmcamera.domain.CameraLens
 import com.filmcamera.domain.CameraUiState
 import com.filmcamera.domain.Exposure
 import com.filmcamera.domain.Film
+import com.filmcamera.domain.FlashMode
 import com.filmcamera.domain.GridType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,6 +65,9 @@ class CameraViewModel : ViewModel() {
     /** Set when the initial openLens timed out/failed with no fallback left; the next
      *  surface delivery retries the open (the usual cause is the race above). */
     private var initialOpenFailed = false
+    /** Buffer-size override used by the texture-size retry after a configure failure. */
+    private var forcedBufferSize: android.util.Size? = null
+    private var bufferFallbackTried = false
 
     fun start(appContext: Context) {
         this.appContext = appContext.applicationContext
@@ -128,8 +132,18 @@ class CameraViewModel : ViewModel() {
      *  Resizing buffers after frames are queued (e.g. on size-change callbacks) leaves the
      *  TextureView stretching a mismatched buffer — the intermittent distorted view. */
     private fun applyBufferSize(lens: CameraLens = _uiState.value.lens) {
-        val sz = previewSizeForLens(lens) ?: return
+        val sz = forcedBufferSize ?: previewSizeForLens(lens) ?: return
         runCatching { pendingSurfaceTexture?.setDefaultBufferSize(sz.width, sz.height) }
+    }
+
+    /** Best true SurfaceTexture-class preview size for [lens] (configure-failure fallback). */
+    private fun textureBestSize(lens: CameraLens): android.util.Size? {
+        val info = specs[lens] ?: return null
+        if (info.textureSizes.isEmpty()) return null
+        val sorted = info.textureSizes.sortedBy { it.width.toLong() * it.height.toLong() }
+        if (viewWpx <= 0 || viewHpx <= 0) return sorted.lastOrNull()
+        val target = viewWpx.toLong() * viewHpx.toLong()
+        return sorted.firstOrNull { it.width.toLong() * it.height.toLong() >= target } ?: sorted.lastOrNull()
     }
 
     fun setPreviewSurface(surface: Surface, texture: android.graphics.SurfaceTexture? = null) {
@@ -179,6 +193,17 @@ class CameraViewModel : ViewModel() {
         val ok = withContext(Dispatchers.IO) { runCatching { ctl.openLens(info) }.getOrDefault(false) }
         val dt = SystemClock.elapsedRealtime() - t0
         if (seq != switchSeq) { ; return }
+        if (!ok && !bufferFallbackTried) {
+            // The chosen buffer size may not be a TextureView-supported stream size on
+            // this HAL: retry once with the best true SurfaceTexture size.
+            bufferFallbackTried = true
+            val fb = textureBestSize(lens)
+            if (fb != null && fb != forcedBufferSize) {
+                forcedBufferSize = fb
+                openLens(lens, seq)
+                return
+            }
+        }
         if (!ok) {
             // Fall back to main physical camera.
             val main = specs[CameraLens.MAIN]
@@ -207,6 +232,8 @@ class CameraViewModel : ViewModel() {
 
     /** Switch lens: serialized; last tap wins. Physical session per lens (Camera2 direct). */
     fun switchLens(lens: CameraLens) {
+        bufferFallbackTried = false
+        forcedBufferSize = null
         val seq = ++switchSeq
         if (lens == boundLens && lens == _uiState.value.lens) {
             // Same pill tapped: drop pinch offset, re-centre.
@@ -239,6 +266,12 @@ class CameraViewModel : ViewModel() {
     fun onFilmSelected(film: Film) {
         _uiState.update { it.copy(film = film) }
         appContext?.let { ctx -> runCatching { Prefs.init(ctx); Prefs.lastFilmId = film.profileId } }
+    }
+
+    /** Flashlight torch on/off (always-on while enabled; no shutter trigger). */
+    fun setFlashOn(on: Boolean) {
+        _uiState.update { it.copy(flash = if (on) FlashMode.On else FlashMode.Off) }
+        controller?.setTorch(on)
     }
 
     fun onEvCompChanged(ev: Float) {

@@ -29,11 +29,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -366,31 +365,52 @@ fun ViewerScreen(
     }
 
     if (showDeleteConfirm) {
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirm = false },
-            containerColor = Color(0xFF1C1C1E),
-            title = { Text(stringResource(R.string.delete), color = Color.White, maxLines = 1) },
-            text = { Text(stringResource(R.string.delete_confirm), color = Muted55, maxLines = 3) },
-            confirmButton = {
+        Box(
+            modifier = Modifier.fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .clickable { showDeleteConfirm = false },
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = 40.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color(0xFF1C1C1E))
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() },
+                    ) {}
+                    .padding(20.dp),
+            ) {
+                Text(stringResource(R.string.delete), color = Color.White, style = FilmTokens.BodyStyle, maxLines = 1)
                 Text(
-                    stringResource(R.string.delete), color = Color(0xFFFF6B5E),
-                    modifier = Modifier.clickable {
-                        showDeleteConfirm = false
-                        val deleted = currentUri
-                        context.contentResolver.delete(deleted, null)
-                        onDeleted(deleted)
-                    }.padding(12.dp),
-                    maxLines = 1, softWrap = false,
+                    stringResource(R.string.delete_confirm), color = Muted55, style = FilmTokens.CaptionStyle,
+                    modifier = Modifier.padding(top = 8.dp), maxLines = 3,
                 )
-            },
-            dismissButton = {
-                Text(
-                    stringResource(R.string.cancel), color = accent,
-                    modifier = Modifier.clickable { showDeleteConfirm = false }.padding(12.dp),
-                    maxLines = 1, softWrap = false,
-                )
-            },
-        )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        stringResource(R.string.cancel), color = accent,
+                        modifier = Modifier.clickable { showDeleteConfirm = false }.padding(12.dp),
+                        maxLines = 1, softWrap = false,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        stringResource(R.string.delete), color = Color(0xFFFF6B5E),
+                        modifier = Modifier.clickable {
+                            showDeleteConfirm = false
+                            val deleted = currentUri
+                            context.contentResolver.delete(deleted, null)
+                            onDeleted(deleted)
+                        }.padding(12.dp),
+                        maxLines = 1, softWrap = false,
+                    )
+                }
+            }
+        }
     }
     @Suppress("UNUSED_EXPRESSION") scope
 }
@@ -578,11 +598,13 @@ private fun ViewerPage(
                     var prevCentroid: Offset? = null
                     var prevDist = 0f
                     var prevSingle: Offset? = null
+                    var singleStart: Offset? = null
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Main)
                         val active = event.changes.filter { it.pressed }
                         if (active.size >= 2) {
                             prevSingle = null
+                            singleStart = null
                             val centroid = active.fold(Offset.Zero) { acc, c -> acc + c.position } / active.size.toFloat()
                             val dist = (active[0].position - active[1].position).getDistance()
                             val pc = prevCentroid
@@ -606,8 +628,11 @@ private fun ViewerPage(
                             prevCentroid = null
                             prevDist = 0f
                             val pos = active[0].position
+                            val start = singleStart ?: pos.also { singleStart = it }
                             val pp = prevSingle
-                            if (pp != null) {
+                            // Only consume once past touch slop: sub-slop jitter left
+                            // unconsumed keeps double-tap working while zoomed.
+                            if (pp != null && (pos - start).getDistance() > viewConfiguration.touchSlop) {
                                 val d = pos - pp
                                 val (cox, coy) = clampedOffsets(scaleA.value, offXA.value + d.x, offYA.value + d.y)
                                 scope.launch {
@@ -621,6 +646,7 @@ private fun ViewerPage(
                             prevCentroid = null
                             prevDist = 0f
                             prevSingle = null
+                            singleStart = null
                         }
                     }
                 }
@@ -675,8 +701,29 @@ private fun RedevelopSheet(
         selected = films[pagerState.currentPage]
         if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Color(0xFF1C1C1E)) {
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+    Box(
+        modifier = Modifier.fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.45f))
+            .clickable { onDismiss() },
+    ) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                .background(Color(0xFF1C1C1E))
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() },
+                ) {}
+                .padding(horizontal = 20.dp),
+        ) {
+            Box(
+                Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp, bottom = 2.dp)
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.White.copy(alpha = 0.3f)),
+            )
             Text(
                 stringResource(R.string.redevelop_as),
                 fontFamily = FilmTokens.displayFont(), color = Color.White,
@@ -693,6 +740,10 @@ private fun RedevelopSheet(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = sidePad),
                         pageSpacing = 8.dp,
+                        flingBehavior = PagerDefaults.flingBehavior(
+                            state = pagerState,
+                            snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 400f),
+                        ),
                     ) { page ->
                         val f = films[page]
                         val dist = abs(pagerState.currentPage - page + pagerState.currentPageOffsetFraction)

@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -97,6 +98,7 @@ import com.filmcamera.capture.CameraViewModel
 import com.filmcamera.data.Prefs
 import com.filmcamera.domain.CameraLens
 import com.filmcamera.domain.Film
+import com.filmcamera.domain.FlashMode
 import com.filmcamera.domain.FrameFit
 import com.filmcamera.domain.GridType
 import com.filmcamera.ui.theme.FilmTokens
@@ -203,6 +205,15 @@ fun CameraScreen(
                     FocusReticle(xFraction = fx, yFraction = fy,
                         focused = state.focusState == 1, failed = state.focusState == 3)
                 }
+                // Flashlight toggle (top corner of the viewfinder). Torch stays lit while
+                // on — no shutter trigger (RAW stills can't fire flash at the right time).
+                GlassIconButton(
+                    onClick = { viewModel.setFlashOn(state.flash != FlashMode.On) },
+                    icon = DockIcon.FLASH,
+                    description = if (state.flash == FlashMode.On) "Flashlight on" else "Flashlight off",
+                    tint = if (state.flash == FlashMode.On) Color(state.film.accentArgb) else Color.White,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
+                )
             }
             Box(modifier = Modifier.weight(1f)) {
             BottomDock(
@@ -371,6 +382,10 @@ private fun BottomDock(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = sidePad),
                 pageSpacing = 8.dp,
+                flingBehavior = PagerDefaults.flingBehavior(
+                    state = pagerState,
+                    snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 400f),
+                ),
             ) { page ->
                 val f = films[page]
                 val offset = pagerState.currentPage - page + pagerState.currentPageOffsetFraction
@@ -506,7 +521,7 @@ private fun BottomDock(
 }
 
 /** Glass circular button — #1C1C1E @85%, 1dp white @12% border, thin rounded outline icon. */
-enum class DockIcon { INFO, SETTINGS }
+enum class DockIcon { INFO, SETTINGS, FLASH }
 
 /** Glass circular button — Lucide pack icon (see AppIcons in IosChrome). */
 @Composable
@@ -514,6 +529,7 @@ private fun GlassIconButton(
     onClick: () -> Unit,
     icon: DockIcon,
     description: String,
+    tint: Color = Color.White,
     modifier: Modifier = Modifier,
     buttonSize: androidx.compose.ui.unit.Dp = 48.dp,
 ) {
@@ -531,8 +547,9 @@ private fun GlassIconButton(
             resId = when (icon) {
                 DockIcon.INFO -> com.filmcamera.ui.AppIcons.Info
                 DockIcon.SETTINGS -> com.filmcamera.ui.AppIcons.Settings
+                DockIcon.FLASH -> com.filmcamera.ui.AppIcons.Zap
             },
-            tint = Color.White,
+            tint = tint,
             modifier = Modifier.size(22.dp),
         )
     }
