@@ -145,7 +145,7 @@ private fun WelcomePage(accent: Color, onContinue: () -> Unit) {
             FeatureRow(
                 iconRes = AppIcons.Aperture,
                 accent = accent,
-                title = "Three lenses · 15 23 85",
+                title = "Three lenses · Ultra-wide · Main · Tele",
                 subtitle = "Ultra-wide, main and tele — real sensors, no zoom tricks.",
             )
         }
