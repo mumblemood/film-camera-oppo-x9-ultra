@@ -190,11 +190,7 @@ fun CameraScreen(
                                 viewModel.focusAtDisplay(fx, fy)
                             }
                         }
-                        .pointerInput(Unit) {
-                            detectTransformGestures { _, _, zoomChange, _ ->
-                                if (zoomChange != 1f) viewModel.onPinchZoom(zoomChange)
-                            }
-                        },
+
                 )
                 GridOverlay(state.grid)
                 if (blinkAlpha.value > 0f) {
