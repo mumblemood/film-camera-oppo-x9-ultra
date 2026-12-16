@@ -300,7 +300,7 @@ fun RollScreen(
                         val header = (if (group.film.isEmpty()) headerFmt.format(Date(group.headerDateMs))
                         else "${group.film} · ${headerFmt.format(Date(group.headerDateMs))}").uppercase(Locale.US) +
                             " · ${group.items.size}"
-                        item(span = { StaggeredGridItemSpan.FullLine }, key = "hdr-${group.headerDateMs}-${group.film}") {
+                        item(span = StaggeredGridItemSpan.FullLine, key = "hdr-${group.headerDateMs}-${group.film}") {
                             Text(
                                 text = header,
                                 style = FilmTokens.DataTextStyle,
