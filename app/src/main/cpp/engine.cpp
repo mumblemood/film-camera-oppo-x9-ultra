@@ -124,11 +124,11 @@ void boostHighlights(Image3& img, float boostEv, float boostRange, float protect
   });
 }
 
-void applyHalation(Image3& img, float pixelSizeUm, const Pack& p) {
+void applyHalation(Image3& img, float pixelSizeUm, const Pack& p, float halationScale) {
   const float* F = p.f;
   if (F[27] < 0.5f) return;  // hal_active
   boostHighlights(img, F[28], F[29], F[30]);
-  float sAmount = F[31], sScale = F[32];
+  float sAmount = F[31] * halationScale, sScale = F[32];
   float wS[3] = {F[39], F[40], F[41]};
   float sigmaCore[3], lambdaTail[3];
   for (int c = 0; c < 3; ++c) {
@@ -150,7 +150,7 @@ void applyHalation(Image3& img, float pixelSizeUm, const Pack& p) {
     });
   }
   float hAmount = F[42], hScale = F[43];
-  float aTot[3] = {F[44] * hAmount, F[45] * hAmount, F[46] * hAmount};
+  float aTot[3] = {F[44] * hAmount * halationScale, F[45] * hAmount * halationScale, F[46] * hAmount * halationScale};
   float sigmaH[3] = {F[47] * hScale / pixelSizeUm, F[48] * hScale / pixelSizeUm, F[49] * hScale / pixelSizeUm};
   int nB = (int)std::round(F[50]);
   float rho = F[51];
@@ -278,7 +278,7 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
   progress(0.25f);
 
   // Halation (linear layer raw; includes boost when configured)
-  applyHalation(img, pixelSizeUm, pack);
+  applyHalation(img, pixelSizeUm, pack, prm.halationScale);
   // B/W filming exposure correction (Path P scalar from bake; 1.0 for negatives).
   // Reference order in filming.expose: halation -> x correction -> log10.
   if (pack.filmingFactor != 1.0f)
@@ -360,7 +360,7 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
   progress(0.55f);
 
   // Grain (density domain, in place)
-  applyGrain(img, pixelSizeUm, pack, pack.filmCurves, pack.filmLayers, pack.positive);
+  applyGrain(img, pixelSizeUm, pack, pack.filmCurves, pack.filmLayers, pack.positive, prm.grainScale);
   stageMean("grain", img);
   progress(0.65f);
 

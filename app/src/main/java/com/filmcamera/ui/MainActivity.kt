@@ -270,7 +270,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f) {
+                fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, halationScale: Float = 1f, grainScale: Float = 1f) {
                     if (!java.io.File(dngPath).exists()) {
                         // JPEG-only photo (Keep RAW was off): no DNG to re-develop from.
                         Toast.makeText(applicationContext, getString(R.string.redevelop_unavailable), Toast.LENGTH_SHORT).show()
@@ -288,7 +288,7 @@ class MainActivity : ComponentActivity() {
                         val sidecar = java.io.File(dngPath.replace(".dng", ".json"))
                         org.json.JSONObject(sidecar.readText()).optDouble("evCompensationEv", 0.0).toFloat()
                     }.getOrDefault(0f)
-                    val rotationCw = runCatching {
+                    val rotationCw = if (rotationOverride >= 0) rotationOverride else runCatching {
                         val sidecar = java.io.File(dngPath.replace(".dng", ".json"))
                         val j = org.json.JSONObject(sidecar.readText())
                         com.filmcamera.domain.Exposure.displayRotationCw(
@@ -297,7 +297,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }.getOrDefault(-1)
                     DevelopWorker.enqueue(
-                        applicationContext, java.io.File(dngPath), film, frame, Prefs.gamut, Prefs.keepDng,
+                        applicationContext, java.io.File(dngPath), film, frame, gamutInt, Prefs.keepDng,
                         queueCount = developing.size + 1,
                         appliedBiasEv = bias,
                         exportDng = Prefs.exportDng,
@@ -307,6 +307,8 @@ class MainActivity : ComponentActivity() {
                             extraEv.coerceIn(Exposure.EV_COMP_MIN, Exposure.EV_COMP_MAX),
                         isRedevelop = true,
                         sceneEv = capturedSceneEv,
+                        halationScale = halationScale,
+                        grainScale = grainScale,
                     )
                     // Land on Roll so the pending tile (ring + frame + re-develop glyph)
                     // is the visible indicator that background developing is running.
@@ -341,7 +343,9 @@ class MainActivity : ComponentActivity() {
                                 initialIndex = d.index,
                                 onBack = { dest = Dest.Roll },
                                 onDeleted = { dest = Dest.Roll },
-                                onRedevelop = { film, dng, ev -> redevelop(film, dng, ev) },
+                                onRedevelop = { film, dng, ev, gamutInt, rotationOverride, halationScale, grainScale ->
+                                    redevelop(film, dng, ev, gamutInt, rotationOverride, halationScale, grainScale)
+                                },
                             )
                         }
                     }

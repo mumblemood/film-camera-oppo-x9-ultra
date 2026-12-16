@@ -14,6 +14,8 @@ struct EngineParams {
   int rotationDegrees = -1;  // CW display rotation 0/90/180/270, -1 = use DNG tag
   float sceneEv = 0.f;  // capture wheel EV (reference camera.exposure_compensation_ev);
                         // keys auto print-exposure compensation. Baseline/rescue EV excluded.
+  float halationScale = 1.f;  // runtime multiplier on baked halation amounts (1 = pack values)
+  float grainScale = 1.f;     // runtime grain amount (0 = off, 1 = pack values, >1 = stronger/coarser)
 };
 
 // Returns 0 ok; -1 pack missing/corrupt; -2 bad args; -4 DNG develop failed; -5 IO failed.

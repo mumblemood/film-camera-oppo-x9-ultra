@@ -30,6 +30,10 @@ data class EngineParams(
     val gamut: OutputGamut = OutputGamut.SRGB,
     /** Clockwise display rotation to apply (0/90/180/270), or -1 to use the DNG tag. Auto from orientation sensors. */
     val rotationDegrees: Int = -1,
+    /** Runtime multiplier on baked halation amounts (1 = pack values). */
+    val halationScale: Float = 1f,
+    /** Runtime grain amount: 0 = off, 1 = pack values, >1 = stronger/coarser grain. */
+    val grainScale: Float = 1f,
 )
 
 data class DevelopRequest(

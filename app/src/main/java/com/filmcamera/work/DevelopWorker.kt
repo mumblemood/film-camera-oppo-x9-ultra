@@ -52,6 +52,8 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         val rotationCw = inputData.getInt(KEY_ROTATION_CW, -1)
         val exportDng = inputData.getBoolean(KEY_EXPORT_DNG, false)
         val isRedevelop = inputData.getBoolean(KEY_REDEVELOP, false)
+        val halationScale = inputData.getFloat(KEY_HALATION, 1f)
+        val grainScale = inputData.getFloat(KEY_GRAIN, 1f)
         val dng = File(dngPath).takeIf { it.exists() }
             ?: return Result.failure(err("dng missing (never delete on failure)"))
         val tmpRgb = File(applicationContext.cacheDir, "dev_${film.profileId}_$frame.rgb")
@@ -69,6 +71,8 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                                 filmEv = filmEv,
                                 gamut = if (gamutInt == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB,
                                 rotationDegrees = rotationCw,
+                                halationScale = halationScale,
+                                grainScale = grainScale,
                             ),
                             appliedAeBiasEv = appliedBias,
                             sceneEvCompensationEv = sceneEv,
@@ -156,6 +160,8 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         const val KEY_ROTATION_CW = "rotation_cw"
         const val KEY_EXPORT_DNG = "export_dng"
         const val KEY_REDEVELOP = "is_redevelop"
+        const val KEY_HALATION = "halation_scale"
+        const val KEY_GRAIN = "grain_scale"
         const val NOTIFICATION_ID = 1001
         const val UNIQUE_NAME = "develop-serial"
         const val TAG = "develop"
@@ -169,7 +175,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 ?.removePrefix("frame:")
                 ?.toIntOrNull()
 
-        fun enqueue(context: Context, dng: File, film: Film, frame: Int, gamut: Int, keepDng: Boolean, queueCount: Int = 1, appliedBiasEv: Float = Exposure.AE_BIAS_EV, exportDng: Boolean = false, filmEv: Float = 0f, rotationCw: Int = -1, isRedevelop: Boolean = false, sceneEv: Float = 0f) {
+        fun enqueue(context: Context, dng: File, film: Film, frame: Int, gamut: Int, keepDng: Boolean, queueCount: Int = 1, appliedBiasEv: Float = Exposure.AE_BIAS_EV, exportDng: Boolean = false, filmEv: Float = 0f, rotationCw: Int = -1, isRedevelop: Boolean = false, sceneEv: Float = 0f, halationScale: Float = 1f, grainScale: Float = 1f) {
             val data = workDataOf(
                 KEY_DNG_PATH to dng.absolutePath,
                 KEY_FILM_PROFILE to film.profileId,
@@ -183,6 +189,8 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 KEY_SCENE_EV to sceneEv,
                 KEY_ROTATION_CW to rotationCw,
                 KEY_REDEVELOP to isRedevelop,
+                KEY_HALATION to halationScale,
+                KEY_GRAIN to grainScale,
             )
             val req = OneTimeWorkRequestBuilder<DevelopWorker>()
                 .setInputData(data)

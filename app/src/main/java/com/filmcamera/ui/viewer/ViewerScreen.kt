@@ -74,6 +74,7 @@ import com.filmcamera.engine.NativeFilmEngine
 import com.filmcamera.engine.OutputGamut
 import com.filmcamera.ui.GlassColor
 import com.filmcamera.ui.IosTopBar
+import com.filmcamera.ui.IosSegmented
 import com.filmcamera.ui.Muted55
 import com.filmcamera.ui.ToolbarGlyph
 import com.filmcamera.ui.ToolbarGlyphIcon
@@ -174,7 +175,7 @@ fun ViewerScreen(
     initialIndex: Int,
     onBack: () -> Unit,
     onDeleted: (Uri) -> Unit,
-    onRedevelop: (Film, String, Float) -> Unit,
+    onRedevelop: (Film, String, Float, Int, Int, Float, Float) -> Unit,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -357,10 +358,11 @@ fun ViewerScreen(
     if (showRedevelop) {
         RedevelopSheet(
             dngPath = keptDngPath,
+            initialFilm = Film.entries.firstOrNull { it.label == currentMeta?.film },
             onDismiss = { showRedevelop = false },
-            onDevelop = { film, ev ->
+            onDevelop = { film, ev, gamutInt, rotationCw, halationScale, grainScale ->
                 showRedevelop = false
-                if (keptDngPath != null) onRedevelop(film, keptDngPath, ev)
+                if (keptDngPath != null) onRedevelop(film, keptDngPath, ev, gamutInt, rotationCw, halationScale, grainScale)
             },
         )
     }
@@ -673,18 +675,23 @@ private fun ViewerPage(
 @Composable
 private fun RedevelopSheet(
     dngPath: String?,
+    initialFilm: Film? = null,
     onDismiss: () -> Unit,
-    onDevelop: (Film, Float) -> Unit,
+    onDevelop: (Film, Float, Int, Int, Float, Float) -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val developDesc = stringResource(R.string.develop)
     val evResetDesc = stringResource(R.string.redevelop_ev_reset)
     val accent = lastFilmAccent()
-    var selected by remember { mutableStateOf(Film.PORTRA_400) }
+    var selected by remember(initialFilm) { mutableStateOf(initialFilm ?: Film.PORTRA_400) }
     // Extra develop EV on top of the automatic baseline (0 = unchanged). Lets a dark
     // shot be rescued at re-develop time instead of being thrown away.
     var ev by remember { mutableStateOf(0f) }
+    var gamutIndex by remember { mutableStateOf(Prefs.gamut.coerceIn(0, 1)) }
+    var rotationIndex by remember { mutableStateOf(0) } // 0 = Auto (from capture), else 0/90/180/270
+    var halationScale by remember { mutableStateOf(1f) }
+    var grainScale by remember { mutableStateOf(1f) }
     val evAnnounced = when {
         ev > 0.01f -> "Exposure compensation, plus ${"%.1f".format(ev)}"
         ev < -0.01f -> "Exposure compensation, minus ${"%.1f".format(-ev)}"
@@ -809,12 +816,76 @@ private fun RedevelopSheet(
                         )
                     }
                 }
+                Spacer(Modifier.height(18.dp))
+                Text(
+                    "Colour space", style = FilmTokens.BodyStyle, color = Color.White,
+                    maxLines = 1, softWrap = false,
+                )
+                Spacer(Modifier.height(8.dp))
+                IosSegmented(
+                    options = listOf("sRGB", "Display P3"),
+                    selected = gamutIndex,
+                    accent = Color(selected.accentArgb),
+                    reduceMotion = rememberReduceMotionFromSettings(),
+                    description = "Colour space",
+                ) { gamutIndex = it.coerceIn(0, 1) }
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    "Rotation", style = FilmTokens.BodyStyle, color = Color.White,
+                    maxLines = 1, softWrap = false,
+                )
+                Spacer(Modifier.height(8.dp))
+                IosSegmented(
+                    options = listOf("Auto", "0°", "90°", "180°", "270°"),
+                    selected = rotationIndex,
+                    accent = Color(selected.accentArgb),
+                    reduceMotion = rememberReduceMotionFromSettings(),
+                    description = "Rotation",
+                ) { rotationIndex = it.coerceIn(0, 4) }
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Halation", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
+                    Text("%.1f×".format(halationScale), style = FilmTokens.DataTextStyle, color = Muted55)
+                }
+                RedevelopScaleSlider(
+                    value = halationScale,
+                    onValue = { halationScale = it },
+                    accent = Color(selected.accentArgb),
+                    hapticsOn = Prefs.haptics,
+                    description = "Halation ${"%.1f".format(halationScale)} times",
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Grain", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
+                    Text("%.1f×".format(grainScale), style = FilmTokens.DataTextStyle, color = Muted55)
+                }
+                RedevelopScaleSlider(
+                    value = grainScale,
+                    onValue = { grainScale = it },
+                    accent = Color(selected.accentArgb),
+                    hapticsOn = Prefs.haptics,
+                    description = "Grain ${"%.1f".format(grainScale)} times",
+                )
                 Box(modifier = Modifier.height(16.dp))
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(52.dp)
-                        .clickable { onDevelop(selected, ev) }
+                        .clickable {
+                            onDevelop(
+                                selected, ev, gamutIndex,
+                                if (rotationIndex == 0) -1 else (rotationIndex - 1) * 90,
+                                halationScale, grainScale,
+                            )
+                        }
                         .background(Color(selected.accentArgb), RoundedCornerShape(50))
                         .semantics { contentDescription = developDesc },
                     contentAlignment = Alignment.Center,
@@ -825,6 +896,86 @@ private fun RedevelopSheet(
             }
             Box(modifier = Modifier.padding(bottom = bottomSystemInset() + 12.dp))
         }
+    }
+}
+
+/** Unipolar 0..2x scale slider (0.1 steps) for halation/grain amounts in the re-develop sheet. */
+@Composable
+private fun RedevelopScaleSlider(
+    value: Float,
+    onValue: (Float) -> Unit,
+    accent: Color,
+    hapticsOn: Boolean,
+    description: String,
+) {
+    val haptic = LocalHapticFeedback.current
+
+    fun applySteps(steps: Int) {
+        val clamped = steps.coerceIn(0, 20)
+        val newValue = clamped / 10f
+        if (newValue != value) {
+            onValue(newValue)
+            if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .semantics {
+                contentDescription = description
+                customActions = listOf(
+                    androidx.compose.ui.semantics.CustomAccessibilityAction("Increase") {
+                        applySteps(kotlin.math.round(value * 10).toInt() + 1); true
+                    },
+                    androidx.compose.ui.semantics.CustomAccessibilityAction("Decrease") {
+                        applySteps(kotlin.math.round(value * 10).toInt() - 1); true
+                    },
+                )
+            },
+    ) {
+        val fraction = (value / 2f).coerceIn(0f, 1f)
+        Box(
+            Modifier.align(Alignment.CenterStart)
+                .fillMaxWidth().height(4.dp)
+                .background(Color(0xFF39393D), RoundedCornerShape(50)),
+        )
+        Box(
+            Modifier.align(Alignment.CenterStart)
+                .width(maxWidth * fraction)
+                .height(4.dp)
+                .background(accent, RoundedCornerShape(50)),
+        )
+        Box(
+            Modifier.align(Alignment.CenterStart)
+                .offset(x = maxWidth * fraction - 13.dp)
+                .size(26.dp)
+                .shadow(4.dp, androidx.compose.foundation.shape.CircleShape)
+                .background(Color.White, androidx.compose.foundation.shape.CircleShape),
+        )
+        Box(
+            Modifier.matchParentSize()
+                .pointerInput(Unit) {
+                    fun setFromX(xPx: Float) {
+                        val f = (xPx / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        applySteps(kotlin.math.round(f * 20f).toInt())
+                    }
+                    detectHorizontalDragGestures(
+                        onDragStart = { setFromX(it.x) },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            setFromX(change.position.x)
+                        },
+                    )
+                }
+                .pointerInput(Unit) {
+                    detectTapGestures { offset ->
+                        val f = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        applySteps(kotlin.math.round(f * 20f).toInt())
+                    }
+                },
+        )
     }
 }
 
