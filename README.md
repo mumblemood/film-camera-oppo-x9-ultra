@@ -74,6 +74,45 @@ Film Camera takes the opposite approach: it starts from the RAW sensor data and 
   </picture>
 </p>
 
+## Screenshots
+
+The camera — three physical lenses (15&nbsp;mm ultra-wide, 23&nbsp;mm main,
+85&nbsp;mm tele on the X200 Pro), EV chip, flashlight toggle (top-left) and
+grid quick-switch (top-right); tap anywhere in the frame to focus there:
+
+<p align="center">
+  <img src="docs/screenshots/camera.jpg" alt="Camera viewfinder" width="300">
+</p>
+
+The roll — every frame at its true aspect ratio, VSCO-style, with a slim
+film-colour bar naming the stock and the focal length it was shot at:
+
+<p align="center">
+  <img src="docs/screenshots/roll.jpg" alt="Film roll gallery" width="300">
+</p>
+
+Re-develop a kept RAW on any stock — exposure rescue, colour space, rotation
+override, halation and grain amounts (the current build adds bloom and
+chromatic aberration sliders below grain):
+
+<p align="center">
+  <img src="docs/screenshots/redevelop.jpg" alt="Re-develop panel" width="300">
+</p>
+
+One frame, two ways to see it — developed on Kodak Gold 200, and the plain
+neutral RAW render that hold-to-compare flips to in the viewer:
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/developed-gold200.jpg" alt="Photo developed on Kodak Gold 200" width="100%"></td>
+    <td><img src="docs/screenshots/neutral-raw.jpg" alt="Neutral RAW render of the same frame" width="100%"></td>
+  </tr>
+  <tr>
+    <td align="center"><em>Kodak Gold 200 — developed from RAW</em></td>
+    <td align="center"><em>Neutral RAW render</em></td>
+  </tr>
+</table>
+
 ## Film stocks
 
 | Stock | Film profile | Type |
