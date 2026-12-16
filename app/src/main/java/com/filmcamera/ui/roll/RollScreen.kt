@@ -21,11 +21,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
+import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -51,6 +53,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.filmcamera.R
+import com.filmcamera.domain.Film
 import com.filmcamera.ui.IosTopBar
 import com.filmcamera.ui.Muted55
 import com.filmcamera.ui.glass
@@ -64,7 +67,16 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class PhotoItem(val uri: Uri, val dateAddedMs: Long, val filmLabel: String?)
+data class PhotoItem(
+    val uri: Uri,
+    val dateAddedMs: Long,
+    val filmLabel: String?,
+    /** Stored image width/height in px (0 = unknown -> 4:3 placeholder aspect). */
+    val widthPx: Int = 0,
+    val heightPx: Int = 0,
+    /** Effective focal length in mm from EXIF (0 = unknown). */
+    val focalMm: Int = 0,
+)
 
 /** One in-flight develop job (running or queued). One Roll loading tile is shown per job. */
 data class PendingJobUi(
@@ -82,6 +94,20 @@ data class PendingJobUi(
 fun parseFilmLabel(description: String?): String? =
     description?.split(Regex("[·?|]"))?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
 
+/** Effective focal length (mm) from EXIF FocalLength rational, falling back to LensModel digits. */
+private fun parseFocalMm(exif: androidx.exifinterface.media.ExifInterface): Int {
+    val rat = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_FOCAL_LENGTH)
+    if (!rat.isNullOrBlank()) {
+        val parts = rat.split('/')
+        val num = parts.getOrNull(0)?.toDoubleOrNull()
+        val den = parts.getOrNull(1)?.toDoubleOrNull() ?: 1.0
+        if (num != null && den > 0) return kotlin.math.round(num / den).toInt()
+        if (num != null) return kotlin.math.round(num).toInt()
+    }
+    val lm = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_LENS_MODEL) ?: return 0
+    return Regex("[0-9]+").find(lm)?.value?.toIntOrNull() ?: 0
+}
+
 fun queryPhotos(context: android.content.Context): List<PhotoItem> {
     return runCatching { queryPhotosInner(context) }.getOrDefault(emptyList())
 }
@@ -90,6 +116,8 @@ private fun queryPhotosInner(context: android.content.Context): List<PhotoItem> 
     val projection = arrayOf(
         MediaStore.Images.Media._ID,
         MediaStore.Images.Media.DATE_ADDED,
+        MediaStore.Images.Media.WIDTH,
+        MediaStore.Images.Media.HEIGHT,
     )
     val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
     val out = mutableListOf<PhotoItem>()
@@ -101,16 +129,34 @@ private fun queryPhotosInner(context: android.content.Context): List<PhotoItem> 
     )?.use { cur ->
         val idCol = cur.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
         val dateCol = cur.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+        val wCol = cur.getColumnIndex(MediaStore.Images.Media.WIDTH)
+        val hCol = cur.getColumnIndex(MediaStore.Images.Media.HEIGHT)
         while (cur.moveToNext()) {
             val id = cur.getLong(idCol)
             val itemUri = Uri.withAppendedPath(uri, id.toString())
-            val film = runCatching {
+            var film: String? = null
+            var focalMm = 0
+            var exifW = 0
+            var exifH = 0
+            runCatching {
                 context.contentResolver.openInputStream(itemUri)?.use { input ->
                     val exif = androidx.exifinterface.media.ExifInterface(input)
-                    parseFilmLabel(exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_DESCRIPTION))
+                    film = parseFilmLabel(exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_DESCRIPTION))
+                    focalMm = parseFocalMm(exif)
+                    exifW = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_WIDTH, 0)
+                    exifH = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_LENGTH, 0)
+                    if (exifW <= 0) exifW = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_PIXEL_X_DIMENSION, 0)
+                    if (exifH <= 0) exifH = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_PIXEL_Y_DIMENSION, 0)
                 }
-            }.getOrNull()
-            out += PhotoItem(itemUri, cur.getLong(dateCol) * 1000L, film)
+            }
+            val mediaW = if (wCol >= 0) cur.getInt(wCol) else 0
+            val mediaH = if (hCol >= 0) cur.getInt(hCol) else 0
+            out += PhotoItem(
+                itemUri, cur.getLong(dateCol) * 1000L, film,
+                widthPx = if (mediaW > 0) mediaW else exifW,
+                heightPx = if (mediaH > 0) mediaH else exifH,
+                focalMm = focalMm,
+            )
         }
     }
     return out
@@ -146,7 +192,8 @@ private fun groupRolls(photos: List<PhotoItem>): List<RollGroup> {
     return groups.map { RollGroup(it.first().filmLabel ?: "", it.first().dateAddedMs, it) }
 }
 
-/** S3 Roll — iOS style: centred title, roll headers, square full-bleed grid, selection bar. */
+/** S3 Roll — iOS style: centred title, roll headers, VSCO-style masonry in true aspect
+ *  ratios with a slim film-colour bar (film + focal length) under each photo, selection bar. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun RollScreen(
@@ -210,18 +257,21 @@ fun RollScreen(
             } else {
                 val allUris = photos.map { it.uri }
                 val groups = remember(photos) { runCatching { groupRolls(photos) }.getOrDefault(emptyList()) }
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
+                LazyVerticalStaggeredGrid(
+                    columns = StaggeredGridCells.Fixed(2),
                     modifier = Modifier.fillMaxSize(),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalItemSpacing = 14.dp,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                 ) {
                     if (pendingJobs.isNotEmpty()) {
                         // One tile per queued/running job (oldest first), each with its own
                         // progress: the running job shows real progress, queued jobs sit at 0.
                         itemsIndexed(pendingJobs, key = { _, job -> job.id }) { _, job ->
                             Box(
-                                modifier = Modifier.aspectRatio(1f).background(FilmTokens.SurfaceHigh)
+                                modifier = Modifier.aspectRatio(0.75f)
+                                    .clip(androidx.compose.foundation.shape.RoundedCornerShape(6.dp))
+                                    .background(FilmTokens.SurfaceHigh)
                                     .semantics { contentDescription = "Developing photo ${job.frame}" },
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -250,22 +300,29 @@ fun RollScreen(
                         val header = (if (group.film.isEmpty()) headerFmt.format(Date(group.headerDateMs))
                         else "${group.film} · ${headerFmt.format(Date(group.headerDateMs))}").uppercase(Locale.US) +
                             " · ${group.items.size}"
-                        item(span = { GridItemSpan(3) }, key = "hdr-${group.headerDateMs}-${group.film}") {
+                        item(span = { StaggeredGridItemSpan.FullLine }, key = "hdr-${group.headerDateMs}-${group.film}") {
                             Text(
                                 text = header,
                                 style = FilmTokens.DataTextStyle,
                                 color = Muted55,
                                 maxLines = 1,
                                 softWrap = false,
-                                modifier = Modifier.padding(start = 20.dp, top = 14.dp, bottom = 6.dp),
+                                modifier = Modifier.padding(start = 6.dp, top = 14.dp, bottom = 6.dp),
                             )
                         }
                         itemsIndexed(group.items, key = { _, p -> p.uri.toString() }) { descIndex, photo ->
                             val frameNumber = group.items.size - descIndex // chronological within roll
-                            val bmp = loadThumbnail(photo.uri)
+                            val bmp = loadThumbnail(photo.uri, 800, 800)
                             val isSel = photo.uri in selected
+                            val filmEntry = remember(photo.filmLabel) {
+                                Film.entries.firstOrNull { it.label == photo.filmLabel }
+                            }
+                            val barColor = filmEntry?.let { Color(it.accentArgb) } ?: Color(0xFF123C3A)
+                            val itemAspect = if (photo.widthPx > 0 && photo.heightPx > 0)
+                                photo.widthPx.toFloat() / photo.heightPx.toFloat() else 0.75f
                             Box(
-                                modifier = Modifier.aspectRatio(1f)
+                                modifier = Modifier.aspectRatio(itemAspect)
+                                    .clip(androidx.compose.foundation.shape.RoundedCornerShape(6.dp))
                                     .combinedClickable(
                                         onClick = {
                                             if (selected.isNotEmpty()) {
@@ -280,7 +337,10 @@ fun RollScreen(
                                             selected = selected + photo.uri
                                         },
                                     )
-                                    .semantics { contentDescription = "Photo $frameNumber" },
+                                    .semantics {
+                                        contentDescription = "Photo $frameNumber, ${photo.filmLabel ?: "Film Camera"}" +
+                                            if (photo.focalMm > 0) ", ${photo.focalMm}mm" else ""
+                                    },
                             ) {
                                 if (bmp != null) {
                                     Image(
@@ -290,13 +350,35 @@ fun RollScreen(
                                 } else {
                                     Box(Modifier.fillMaxSize().background(FilmTokens.SurfaceHigh))
                                 }
-                                Text(
-                                    text = "$frameNumber",
-                                    style = FilmTokens.DataTextStyle,
-                                    color = Color.White.copy(alpha = 0.85f),
-                                    modifier = Modifier.align(Alignment.BottomStart).padding(6.dp),
-                                    maxLines = 1, softWrap = false,
-                                )
+                                // Slim film bar: solid film colour strip with the stock name
+                                // and shooting focal length in white handwriting (Caveat).
+                                Row(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .height(30.dp)
+                                        .background(barColor)
+                                        .padding(horizontal = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = photo.filmLabel ?: "Film Camera",
+                                        fontFamily = FilmTokens.displayFont(),
+                                        fontSize = 15.sp,
+                                        color = Color.White,
+                                        maxLines = 1, softWrap = false,
+                                    )
+                                    if (photo.focalMm > 0) {
+                                        Text(
+                                            text = "${photo.focalMm}mm",
+                                            fontFamily = FilmTokens.displayFont(),
+                                            fontSize = 15.sp,
+                                            color = Color.White,
+                                            maxLines = 1, softWrap = false,
+                                        )
+                                    }
+                                }
                                 if (isSel) {
                                     Box(
                                         modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
