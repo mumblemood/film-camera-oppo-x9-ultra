@@ -239,6 +239,35 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
   Image3 img(lin.w, lin.h);
   img.px = std::move(lin.rgb);
 
+  // Lateral chromatic aberration (lens-space, applied to scene-linear before film):
+  // R/B sampled radially displaced vs G, displacement grows with r^2 from centre.
+  if (prm.caScale > 0.f && img.w > 2 && img.h > 2) {
+    Image3 src = img;
+    const float ccx = (img.w - 1) * 0.5f, ccy = (img.h - 1) * 0.5f;
+    const float kk = prm.caScale * 1.5f;  // px displacement factor at r^2 = 1
+    auto sampleC = [&](float sx, float sy, int c) -> float {
+      sx = std::clamp(sx, 0.f, (float)src.w - 1.f);
+      sy = std::clamp(sy, 0.f, (float)src.h - 1.f);
+      int x0 = (int)std::floor(sx), y0 = (int)std::floor(sy);
+      int x1 = std::min(x0 + 1, src.w - 1), y1 = std::min(y0 + 1, src.h - 1);
+      float fx = sx - (float)x0, fy = sy - (float)y0;
+      float v00 = src.at(x0, y0, c), v10 = src.at(x1, y0, c);
+      float v01 = src.at(x0, y1, c), v11 = src.at(x1, y1, c);
+      return (v00 * (1.f - fx) + v10 * fx) * (1.f - fy) + (v01 * (1.f - fx) + v11 * fx) * fy;
+    };
+    parallelBlocks(img.h, [&](int y0, int y1) {
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < img.w; ++x) {
+          float dx = ccx > 0.f ? ((float)x - ccx) / ccx : 0.f;
+          float dy = ccy > 0.f ? ((float)y - ccy) / ccy : 0.f;
+          float r2 = dx * dx + dy * dy;
+          size_t i = ((size_t)y * img.w + x) * 3;
+          img.px[i] = sampleC((float)x + dx * r2 * kk, (float)y + dy * r2 * kk, 0);
+          img.px[i + 2] = sampleC((float)x - dx * r2 * kk, (float)y - dy * r2 * kk, 2);
+        }
+    });
+  }
+
   // FULL SENSOR — no crop (owner decision 2026-12-13, overrides spec §7.11 3:2 crop):
   // developed frame = the entire sensor readout (already orientation-corrected by dng.cpp).
   const float pixelSizeUm = 36000.0f / (float)std::max(img.w, img.h);  // 36mm = sensor long edge reference
@@ -279,6 +308,30 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
 
   // Halation (linear layer raw; includes boost when configured)
   applyHalation(img, pixelSizeUm, pack, prm.halationScale);
+  // Highlight bloom (re-develop option, off by default): soft-knee bright pass,
+  // strongly blurred, added back scaled — glow around highlights on top of halation.
+  if (prm.bloomScale > 0.f) {
+    Image3 bright(img.w, img.h);
+    parallelBlocks(img.h, [&](int y0, int y1) {
+      const size_t rowElems = (size_t)img.w * 3;
+      for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; i += 3) {
+        float lum = std::max({img.px[i], img.px[i + 1], img.px[i + 2]});
+        float wgt = std::clamp((lum - 0.75f) / 0.5f, 0.f, 1.f);
+        wgt = wgt * wgt * (3.f - 2.f * wgt);
+        bright.px[i] = img.px[i] * wgt;
+        bright.px[i + 1] = img.px[i + 1] * wgt;
+        bright.px[i + 2] = img.px[i + 2] * wgt;
+      }
+    });
+    Image3 blurred(img.w, img.h);
+    float sigBloom[3] = {24.f / pixelSizeUm, 24.f / pixelSizeUm, 24.f / pixelSizeUm};
+    gaussianFilter(bright, blurred, sigBloom);
+    parallelBlocks(img.h, [&](int y0, int y1) {
+      const size_t rowElems = (size_t)img.w * 3;
+      const float add = prm.bloomScale * 0.35f;
+      for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) img.px[i] += add * blurred.px[i];
+    });
+  }
   // B/W filming exposure correction (Path P scalar from bake; 1.0 for negatives).
   // Reference order in filming.expose: halation -> x correction -> log10.
   if (pack.filmingFactor != 1.0f)

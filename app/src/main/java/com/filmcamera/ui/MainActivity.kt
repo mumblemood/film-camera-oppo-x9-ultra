@@ -103,32 +103,48 @@ class MainActivity : ComponentActivity() {
      * shoots only when Settings -> Shutter button selects it. Everything else falls
      * through to normal system behavior (volume unchanged when not selected).
      */
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && isOnCameraDest) {
-            when (event.keyCode) {
-                KeyEvent.KEYCODE_CAMERA -> {
-                    volumeShutterAction?.invoke()
-                    return true
-                }
-                KeyEvent.KEYCODE_FOCUS -> {
-                    cameraKeyFocusAction?.invoke()
-                    return true
-                }
-                KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                    val pref = runCatching { Prefs.shutterVolumeKey }.getOrDefault("OFF")
-                    val want = when (pref) {
-                        "VOLUME_UP" -> KeyEvent.KEYCODE_VOLUME_UP
-                        "VOLUME_DOWN" -> KeyEvent.KEYCODE_VOLUME_DOWN
-                        else -> 0
-                    }
-                    if (want != 0 && event.keyCode == want) {
-                        volumeShutterAction?.invoke()
-                        return true
-                    }
-                }
+    private fun handleShutterKey(keyCode: Int, repeatCount: Int): Boolean {
+        if (repeatCount != 0 || !isOnCameraDest) return false
+        return when (keyCode) {
+            KeyEvent.KEYCODE_CAMERA -> {
+                volumeShutterAction?.invoke()
+                true
             }
+            KeyEvent.KEYCODE_FOCUS -> {
+                cameraKeyFocusAction?.invoke()
+                true
+            }
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                Prefs.init(applicationContext)
+                val pref = runCatching { Prefs.shutterVolumeKey }.getOrDefault("OFF")
+                val want = when (pref) {
+                    "VOLUME_UP" -> KeyEvent.KEYCODE_VOLUME_UP
+                    "VOLUME_DOWN" -> KeyEvent.KEYCODE_VOLUME_DOWN
+                    else -> 0
+                }
+                if (want != 0 && keyCode == want) {
+                    volumeShutterAction?.invoke()
+                    true
+                } else false
+            }
+            else -> false
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && handleShutterKey(event.keyCode, event.repeatCount)) {
+            return true
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (event != null && event.action == KeyEvent.ACTION_DOWN &&
+            handleShutterKey(keyCode, event.repeatCount)
+        ) {
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -315,7 +331,7 @@ class MainActivity : ComponentActivity() {
                     cameraKeyFocusAction = { viewModel.focusAtDisplay(0.5f, 0.5f) }
                 }
 
-                fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, halationScale: Float = 1f, grainScale: Float = 1f) {
+                fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, halationScale: Float = 1f, grainScale: Float = 1f, bloomScale: Float = 0f, caScale: Float = 0f) {
                     if (!java.io.File(dngPath).exists()) {
                         // JPEG-only photo (Keep RAW was off): no DNG to re-develop from.
                         Toast.makeText(applicationContext, getString(R.string.redevelop_unavailable), Toast.LENGTH_SHORT).show()
@@ -354,6 +370,8 @@ class MainActivity : ComponentActivity() {
                         sceneEv = capturedSceneEv,
                         halationScale = halationScale,
                         grainScale = grainScale,
+                        bloomScale = bloomScale,
+                        caScale = caScale,
                     )
                     // Land on Roll so the pending tile (ring + frame + re-develop glyph)
                     // is the visible indicator that background developing is running.
@@ -387,9 +405,8 @@ class MainActivity : ComponentActivity() {
                                 uris = d.uris,
                                 initialIndex = d.index,
                                 onBack = { dest = Dest.Roll },
-                                onDeleted = { dest = Dest.Roll },
-                                onRedevelop = { film, dng, ev, gamutInt, rotationOverride, halationScale, grainScale ->
-                                    redevelop(film, dng, ev, gamutInt, rotationOverride, halationScale, grainScale)
+                                onRedevelop = { film, dng, ev, gamutInt, rotationOverride, halationScale, grainScale, bloomScale, caScale ->
+                                    redevelop(film, dng, ev, gamutInt, rotationOverride, halationScale, grainScale, bloomScale, caScale)
                                 },
                             )
                         }

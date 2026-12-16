@@ -28,7 +28,7 @@ Java_com_filmcamera_engine_NativeFilmEngine_nativeDevelop(
     jstring profileId, jstring paperProfileId,
     jfloat filmEv, jfloat appliedAeBiasEv, jfloat kDevice,
     jint gamut, jboolean png16, jstring assetsDir, jint rotationDegrees, jfloat sceneEv,
-    jfloat halationScale, jfloat grainScale) {
+    jfloat halationScale, jfloat grainScale, jfloat bloomScale, jfloat caScale) {
   (void)paperProfileId;  // pack selection is by film profile dir; paper encoded in pack choice
   if (!dngPath || !outputPath || !profileId || !assetsDir) return -2;
   if (png16) {
@@ -52,6 +52,8 @@ Java_com_filmcamera_engine_NativeFilmEngine_nativeDevelop(
   params.sceneEv = sceneEv;
   params.halationScale = halationScale;
   params.grainScale = grainScale;
+  params.bloomScale = bloomScale;
+  params.caScale = caScale;
   auto cb = [&](float f) {
     if (progressMid) {
       env->CallVoidMethod(thiz, progressMid, (jfloat)f);

@@ -34,6 +34,10 @@ data class EngineParams(
     val halationScale: Float = 1f,
     /** Runtime grain amount: 0 = off, 1 = pack values, >1 = stronger/coarser grain. */
     val grainScale: Float = 1f,
+    /** Highlight bloom amount (0 = off, default; re-develop option). */
+    val bloomScale: Float = 0f,
+    /** Lateral chromatic aberration strength (0 = off, default; re-develop option). */
+    val caScale: Float = 0f,
 )
 
 data class DevelopRequest(

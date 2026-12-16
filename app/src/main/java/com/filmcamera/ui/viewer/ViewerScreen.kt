@@ -174,8 +174,7 @@ fun ViewerScreen(
     uris: List<Uri>,
     initialIndex: Int,
     onBack: () -> Unit,
-    onDeleted: (Uri) -> Unit,
-    onRedevelop: (Film, String, Float, Int, Int, Float, Float) -> Unit,
+    onRedevelop: (Film, String, Float, Int, Int, Float, Float, Float, Float) -> Unit,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -184,8 +183,12 @@ fun ViewerScreen(
     val scope = rememberCoroutineScope()
     Prefs.init(context)
     val hapticsOn = Prefs.haptics
-    val pagerState = rememberPagerState(initialPage = initialIndex.coerceIn(0, (uris.size - 1).coerceAtLeast(0))) { uris.size }
-    val currentUri = uris.getOrNull(pagerState.currentPage) ?: return
+    // Local mutable page list: deleting a photo stays in the viewer on the
+    // next photo instead of bouncing back to the gallery.
+    var pages by remember(uris) { mutableStateOf(uris) }
+    LaunchedEffect(pages.isEmpty()) { if (pages.isEmpty()) onBack() }
+    val pagerState = rememberPagerState(initialPage = initialIndex.coerceIn(0, (uris.size - 1).coerceAtLeast(0))) { pages.size }
+    val currentUri = pages.getOrNull(pagerState.currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))) ?: return
     // Re-develop/compare need the kept DNG to actually exist (Keep RAW off at shoot
     // time deletes it) — grey those actions out for JPEG-only photos.
     val keptDngPath = remember(currentUri) {
@@ -221,9 +224,10 @@ fun ViewerScreen(
                 modifier = Modifier.fillMaxSize(),
                 userScrollEnabled = !photoZoomed,
             ) { page ->
+                val pageUri = pages.getOrNull(page) ?: return@HorizontalPager
                 ViewerPage(
-                    uri = uris[page],
-                    neutralBitmap = if (showingNeutral && neutralUriState == uris[page]) neutralBitmapState else null,
+                    uri = pageUri,
+                    neutralBitmap = if (showingNeutral && neutralUriState == pageUri) neutralBitmapState else null,
                     onZoomedChange = { photoZoomed = it },
                     onDismissDown = onBack,
                     reduceMotion = reduceMotion,
@@ -369,9 +373,9 @@ fun ViewerScreen(
             dngPath = keptDngPath,
             initialFilm = Film.entries.firstOrNull { it.label == currentMeta?.film },
             onDismiss = { showRedevelop = false },
-            onDevelop = { film, ev, gamutInt, rotationCw, halationScale, grainScale ->
+            onDevelop = { film, ev, gamutInt, rotationCw, halationScale, grainScale, bloomScale, caScale ->
                 showRedevelop = false
-                if (keptDngPath != null) onRedevelop(film, keptDngPath, ev, gamutInt, rotationCw, halationScale, grainScale)
+                if (keptDngPath != null) onRedevelop(film, keptDngPath, ev, gamutInt, rotationCw, halationScale, grainScale, bloomScale, caScale)
             },
         )
     }
@@ -416,7 +420,15 @@ fun ViewerScreen(
                             showDeleteConfirm = false
                             val deleted = currentUri
                             context.contentResolver.delete(deleted, null)
-                            onDeleted(deleted)
+                            val newPages = pages - deleted
+                            pages = newPages
+                            if (newPages.isNotEmpty()) {
+                                scope.launch {
+                                    pagerState.scrollToPage(
+                                        pagerState.currentPage.coerceAtMost(newPages.size - 1)
+                                    )
+                                }
+                            }
                         }.padding(12.dp),
                         maxLines = 1, softWrap = false,
                     )
@@ -686,7 +698,7 @@ private fun RedevelopSheet(
     dngPath: String?,
     initialFilm: Film? = null,
     onDismiss: () -> Unit,
-    onDevelop: (Film, Float, Int, Int, Float, Float) -> Unit,
+    onDevelop: (Film, Float, Int, Int, Float, Float, Float, Float) -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -701,6 +713,8 @@ private fun RedevelopSheet(
     var rotationIndex by remember { mutableStateOf(0) } // 0 = Auto (from capture), else 0/90/180/270
     var halationScale by remember { mutableStateOf(1f) }
     var grainScale by remember { mutableStateOf(1f) }
+    var bloomScale by remember { mutableStateOf(0f) }
+    var caScale by remember { mutableStateOf(0f) }
     val evAnnounced = when {
         ev > 0.01f -> "Exposure compensation, plus ${"%.1f".format(ev)}"
         ev < -0.01f -> "Exposure compensation, minus ${"%.1f".format(-ev)}"
@@ -883,6 +897,38 @@ private fun RedevelopSheet(
                     hapticsOn = Prefs.haptics,
                     description = "Grain ${"%.1f".format(grainScale)} times",
                 )
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Bloom", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
+                    Text("%.1f×".format(bloomScale), style = FilmTokens.DataTextStyle, color = Muted55)
+                }
+                RedevelopScaleSlider(
+                    value = bloomScale,
+                    onValue = { bloomScale = it },
+                    accent = Color(selected.accentArgb),
+                    hapticsOn = Prefs.haptics,
+                    description = "Bloom ${"%.1f".format(bloomScale)} times",
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Chromatic aberration", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
+                    Text("%.1f×".format(caScale), style = FilmTokens.DataTextStyle, color = Muted55)
+                }
+                RedevelopScaleSlider(
+                    value = caScale,
+                    onValue = { caScale = it },
+                    accent = Color(selected.accentArgb),
+                    hapticsOn = Prefs.haptics,
+                    description = "Chromatic aberration ${"%.1f".format(caScale)} times",
+                )
                 Box(modifier = Modifier.height(16.dp))
                 Box(
                     modifier = Modifier
@@ -892,7 +938,7 @@ private fun RedevelopSheet(
                             onDevelop(
                                 selected, ev, gamutIndex,
                                 if (rotationIndex == 0) -1 else (rotationIndex - 1) * 90,
-                                halationScale, grainScale,
+                                halationScale, grainScale, bloomScale, caScale,
                             )
                         }
                         .background(Color(selected.accentArgb), RoundedCornerShape(50))

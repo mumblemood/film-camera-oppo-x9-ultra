@@ -45,6 +45,8 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
         sceneEv: Float,
         halationScale: Float,
         grainScale: Float,
+        bloomScale: Float,
+        caScale: Float,
     ): Int
 
     private fun ensurePack(profileId: String): File? {
@@ -94,6 +96,8 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
                 request.sceneEvCompensationEv,
                 request.params.halationScale,
                 request.params.grainScale,
+                request.params.bloomScale,
+                request.params.caScale,
             )
         }
         if (rc != 0) throw EngineNotBakedException("native develop rc=$rc (${request.params.film.profileId})")
@@ -114,7 +118,7 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
                 dngFile.absolutePath, outFile.absolutePath, "__neutral__", null,
                 0f, appliedAeBiasEv, 1.0f,
                 if (gamut == OutputGamut.SRGB) 0 else 1, false,
-                appContext.filesDir.absolutePath, rotationDegrees, 0f, 1f, 1f,
+                appContext.filesDir.absolutePath, rotationDegrees, 0f, 1f, 1f, 0f, 0f,
             )
         }
         return rc == 0 && outFile.exists()

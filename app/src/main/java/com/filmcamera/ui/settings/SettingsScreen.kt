@@ -168,6 +168,8 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
             IosGroup(stringResource(R.string.about_section), displayFont) {
                 IosValueRow("Version", version)
                 IosSeparator()
+                IosValueRow("Developed by", "ngocthanhgl")
+                IosSeparator()
                 IosChevronRow("Check for updates", value = null) {
                     runCatching {
                         context.startActivity(
