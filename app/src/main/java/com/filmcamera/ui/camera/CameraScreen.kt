@@ -204,11 +204,22 @@ fun CameraScreen(
                 // Flashlight toggle (top corner of the viewfinder). Torch stays lit while
                 // on — no shutter trigger (RAW stills can't fire flash at the right time).
                 GlassIconButton(
+                    onClick = {
+                        val next = GridType.entries[(state.grid.ordinal + 1) % GridType.entries.size]
+                        viewModel.setGrid(next)
+                        runCatching { Prefs.grid = next.name }
+                    },
+                    icon = DockIcon.GRID,
+                    description = "Grid: ${state.grid.name.lowercase()}",
+                    tint = if (state.grid != GridType.OFF) Color(state.film.accentArgb) else Color.White,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
+                )
+                GlassIconButton(
                     onClick = { viewModel.setFlashOn(state.flash != FlashMode.On) },
                     icon = DockIcon.FLASH,
                     description = if (state.flash == FlashMode.On) "Flashlight on" else "Flashlight off",
                     tint = if (state.flash == FlashMode.On) Color(state.film.accentArgb) else Color.White,
-                    modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
+                    modifier = Modifier.align(Alignment.TopStart).padding(12.dp),
                 )
             }
             Box(modifier = Modifier.weight(1f)) {
@@ -525,7 +536,7 @@ private fun BottomDock(
 }
 
 /** Glass circular button — #1C1C1E @85%, 1dp white @12% border, thin rounded outline icon. */
-enum class DockIcon { INFO, SETTINGS, FLASH }
+enum class DockIcon { INFO, SETTINGS, FLASH, GRID }
 
 /** Glass circular button — Lucide pack icon (see AppIcons in IosChrome). */
 @Composable
@@ -552,6 +563,7 @@ private fun GlassIconButton(
                 DockIcon.INFO -> com.filmcamera.ui.AppIcons.Info
                 DockIcon.SETTINGS -> com.filmcamera.ui.AppIcons.Settings
                 DockIcon.FLASH -> com.filmcamera.ui.AppIcons.Zap
+                DockIcon.GRID -> com.filmcamera.ui.AppIcons.Grid
             },
             tint = tint,
             modifier = Modifier.size(22.dp),

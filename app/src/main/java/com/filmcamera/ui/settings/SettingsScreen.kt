@@ -1,5 +1,8 @@
 package com.filmcamera.ui.settings
 
+import android.content.Intent
+import android.net.Uri
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
@@ -147,6 +150,17 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
 
             IosGroup(stringResource(R.string.about_section), displayFont) {
                 IosValueRow("Version", version)
+                IosSeparator()
+                IosChevronRow("Check for updates", value = null) {
+                    runCatching {
+                        context.startActivity(
+                            Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse("https://github.com/ngocthanhgl/film-camera/releases/latest"),
+                            )
+                        )
+                    }
+                }
                 IosSeparator()
                 IosChevronRow(stringResource(R.string.open_source_licenses), value = null) { showLicenses = !showLicenses }
                 if (showLicenses) {
