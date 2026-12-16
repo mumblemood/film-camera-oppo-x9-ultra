@@ -199,6 +199,9 @@ fun ViewerScreen(
     var showInfo by remember { mutableStateOf(false) }
     var showRedevelop by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    androidx.activity.compose.BackHandler(enabled = showInfo) { showInfo = false }
+    androidx.activity.compose.BackHandler(enabled = showRedevelop) { showRedevelop = false }
+    androidx.activity.compose.BackHandler(enabled = showDeleteConfirm) { showDeleteConfirm = false }
     val filmInfoDesc = stringResource(R.string.film_info)
     val compareHoldDesc = stringResource(R.string.compare_hold)
     val developDesc = stringResource(R.string.develop)
@@ -327,9 +330,15 @@ fun ViewerScreen(
                                 val sidecar = File(dngPath.replace(".dng", ".json"))
                                 org.json.JSONObject(sidecar.readText()).optDouble("appliedAeBiasEv", Exposure.AE_BIAS_EV.toDouble()).toFloat()
                             }.getOrDefault(Exposure.AE_BIAS_EV)
+                            // Same display rotation as the film render, or the neutral
+                            // image lands rotated 90° away and can't be compared.
+                            val rotationCw = runCatching {
+                                val j = org.json.JSONObject(File(dngPath.replace(".dng", ".json")).readText())
+                                Exposure.displayRotationCw(j.optInt("sensorRotation", 90), j.optInt("rotation", 0))
+                            }.getOrDefault(-1)
                             val ok = NativeFilmEngine(context).developNeutral(
                                 File(dngPath), out,
-                                if (Prefs.gamut == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB, bias,
+                                if (Prefs.gamut == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB, bias, rotationCw,
                             )
                             if (ok) {
                                 neutralBitmapState = withContext(Dispatchers.IO) {

@@ -82,6 +82,8 @@ class Camera2Controller(
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
     private var previewSurface: Surface? = null
+    /** Surface the live session was created on (stale after background/Recents returns). */
+    private var sessionSurface: Surface? = null
     private var pendingOpen: Pair<LensInfo, CompletableDeferred<Boolean>>? = null
 
     var current: LensInfo? = null
@@ -218,6 +220,7 @@ class Camera2Controller(
     /** Surface destroyed (leaving the camera screen): drop the session, keep the device. */
     fun clearPreviewSurface() {
         previewSurface = null
+        sessionSurface = null
         runCatching { session?.close() }
         session = null
     }
@@ -271,6 +274,19 @@ class Camera2Controller(
         @Suppress("UNUSED_EXPRESSION") surf
     }
 
+    /** Recovery for returning from background/Recents: if the live session is missing
+     *  or bound to a stale surface, rebuild it on the current preview surface. */
+    fun restartPreviewIfNeeded() {
+        val info = current ?: return
+        if (device == null || pendingOpen != null) return
+        val surf = previewSurface ?: return
+        if (session != null && sessionSurface === surf) return
+        runCatching { session?.close() }
+        session = null
+        sessionSurface = null
+        createSession(info, CompletableDeferred<Boolean>().also { it.complete(true) })
+    }
+
     fun setZoom(ratio: Float) {
         val info = current ?: return
         focusRect = null // crop changed: stored region coordinates no longer apply
@@ -300,6 +316,7 @@ class Camera2Controller(
 
     private fun closeSessionAndDevice() {
         focusRect = null
+        sessionSurface = null
         runCatching { session?.close() }
         session = null
         runCatching { device?.close() }
@@ -340,6 +357,7 @@ class Camera2Controller(
     private fun createSession(info: LensInfo, done: CompletableDeferred<Boolean>) {
         val dev = device ?: run { if (!done.isCompleted) done.complete(false); return }
         val surf = previewSurface ?: run { pendingOpen = info to done; return }
+        sessionSurface = surf
         val surfaces = listOfNotNull(surf, reader?.surface)
         @Suppress("DEPRECATION")
         dev.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
@@ -349,6 +367,7 @@ class Camera2Controller(
                 if (!done.isCompleted) done.complete(true)
             }
             override fun onConfigureFailed(s: CameraCaptureSession) {
+                sessionSurface = null
                 if (!done.isCompleted) done.complete(false)
             }
         }, handler)

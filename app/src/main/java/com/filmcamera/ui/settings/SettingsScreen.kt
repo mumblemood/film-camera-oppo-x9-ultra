@@ -71,6 +71,9 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
     var haptics by remember { mutableStateOf(Prefs.haptics) }
     var exportDng by remember { mutableStateOf(Prefs.exportDng) }
     var saveState by remember { mutableStateOf(Prefs.saveState) }
+    var shutterKeyIndex by remember {
+        mutableStateOf(listOf("OFF", "VOLUME_UP", "VOLUME_DOWN").indexOf(Prefs.shutterVolumeKey).coerceAtLeast(0))
+    }
     var grid by remember { mutableStateOf(Prefs.grid) }
     var showLicenses by remember { mutableStateOf(false) }
     var showGridPicker by remember { mutableStateOf(false) }
@@ -137,6 +140,20 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
                     if (!on) Prefs.clearSessionState()
                 }
                 IosFooter(stringResource(R.string.save_state_subtitle))
+                IosSeparator()
+                IosRow(label = "Shutter button", last = false) {
+                    IosSegmented(
+                        options = listOf("Off", "Volume up", "Volume down"),
+                        selected = shutterKeyIndex,
+                        accent = accent,
+                        reduceMotion = reduceMotion,
+                        description = "Shutter button",
+                    ) { index ->
+                        shutterKeyIndex = index
+                        Prefs.shutterVolumeKey = listOf("OFF", "VOLUME_UP", "VOLUME_DOWN")[index.coerceIn(0, 2)]
+                        tick()
+                    }
+                }
             }
 
             IosGroup(stringResource(R.string.viewfinder_section), displayFont) {
@@ -176,6 +193,8 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
             Box(modifier = Modifier.padding(bottom = bottomSystemInset()))
         }
     }
+
+    androidx.activity.compose.BackHandler(enabled = showGridPicker) { showGridPicker = false }
 
     if (showGridPicker) {
         Box(

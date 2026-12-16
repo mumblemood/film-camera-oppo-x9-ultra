@@ -185,6 +185,13 @@ class CameraViewModel : ViewModel() {
         }
     }
 
+    /** Activity resumed (e.g. back from Recents): re-apply buffer size and rebuild
+     *  the preview session if it is missing or bound to a stale surface. */
+    fun onResumePreview() {
+        applyBufferSize()
+        controller?.restartPreviewIfNeeded()
+    }
+
     fun onPreviewSurfaceDestroyed() {
         pendingSurface = null
         pendingSurfaceTexture = null

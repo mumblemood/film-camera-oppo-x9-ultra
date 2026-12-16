@@ -176,22 +176,6 @@ fun loadThumbnail(uri: Uri, w: Int = 480, h: Int = 480): Bitmap? {
     return state
 }
 
-private data class RollGroup(val film: String, val headerDateMs: Long, val items: List<PhotoItem>)
-
-/** Rolls: same film in one session; a new roll starts on film change or >6h gap. Input is newest-first. */
-private fun groupRolls(photos: List<PhotoItem>): List<RollGroup> {
-    val groups = mutableListOf<MutableList<PhotoItem>>()
-    var prev: PhotoItem? = null
-    for (p in photos) {
-        val gapTooBig = prev != null && (prev.dateAddedMs - p.dateAddedMs) > 6L * 3600 * 1000
-        val filmChanged = prev != null && (prev.filmLabel ?: "") != (p.filmLabel ?: "")
-        if (groups.isEmpty() || gapTooBig || filmChanged) groups.add(mutableListOf())
-        groups.last().add(p)
-        prev = p
-    }
-    return groups.map { RollGroup(it.first().filmLabel ?: "", it.first().dateAddedMs, it) }
-}
-
 /** S3 Roll — iOS style: centred title, roll headers, VSCO-style masonry in true aspect
  *  ratios with a slim film-colour bar (film + focal length) under each photo, selection bar. */
 @OptIn(ExperimentalFoundationApi::class)
@@ -218,7 +202,6 @@ fun RollScreen(
         value = withContext(Dispatchers.IO) { queryPhotos(context) }
     }
     var selected by remember { mutableStateOf<Set<Uri>>(emptySet()) }
-    val headerFmt = remember { SimpleDateFormat("dd MMM yyyy", Locale.US) }
     val backDesc = stringResource(R.string.roll_title)
     val backToCameraDesc = stringResource(R.string.back_to_camera)
     val shareDesc = stringResource(R.string.share)
@@ -256,7 +239,6 @@ fun RollScreen(
                 }
             } else {
                 val allUris = photos.map { it.uri }
-                val groups = remember(photos) { runCatching { groupRolls(photos) }.getOrDefault(emptyList()) }
                 LazyVerticalStaggeredGrid(
                     columns = StaggeredGridCells.Fixed(2),
                     modifier = Modifier.fillMaxSize(),
@@ -296,22 +278,7 @@ fun RollScreen(
                             }
                         }
                     }
-                    groups.forEach { group ->
-                        val header = (if (group.film.isEmpty()) headerFmt.format(Date(group.headerDateMs))
-                        else "${group.film} · ${headerFmt.format(Date(group.headerDateMs))}").uppercase(Locale.US) +
-                            " · ${group.items.size}"
-                        item(span = StaggeredGridItemSpan.FullLine, key = "hdr-${group.headerDateMs}-${group.film}") {
-                            Text(
-                                text = header,
-                                style = FilmTokens.DataTextStyle,
-                                color = Muted55,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.padding(start = 6.dp, top = 14.dp, bottom = 6.dp),
-                            )
-                        }
-                        itemsIndexed(group.items, key = { _, p -> p.uri.toString() }) { descIndex, photo ->
-                            val frameNumber = group.items.size - descIndex // chronological within roll
+                        itemsIndexed(photos, key = { _, p -> p.uri.toString() }) { index, photo ->
                             val bmp = loadThumbnail(photo.uri, 800, 800)
                             val isSel = photo.uri in selected
                             val filmEntry = remember(photo.filmLabel) {
@@ -338,7 +305,7 @@ fun RollScreen(
                                         },
                                     )
                                     .semantics {
-                                        contentDescription = "Photo $frameNumber, ${photo.filmLabel ?: "Film Camera"}" +
+                                        contentDescription = "Photo ${index + 1}, ${photo.filmLabel ?: "Film Camera"}" +
                                             if (photo.focalMm > 0) ", ${photo.focalMm}mm" else ""
                                     },
                             ) {
@@ -356,7 +323,7 @@ fun RollScreen(
                                     modifier = Modifier
                                         .align(Alignment.BottomCenter)
                                         .fillMaxWidth()
-                                        .height(30.dp)
+                                        .height(26.dp)
                                         .background(barColor)
                                         .padding(horizontal = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -365,7 +332,7 @@ fun RollScreen(
                                     Text(
                                         text = photo.filmLabel ?: "Film Camera",
                                         fontFamily = FilmTokens.displayFont(),
-                                        fontSize = 15.sp,
+                                        fontSize = 14.sp,
                                         color = Color.White,
                                         maxLines = 1, softWrap = false,
                                     )
@@ -373,7 +340,7 @@ fun RollScreen(
                                         Text(
                                             text = "${photo.focalMm}mm",
                                             fontFamily = FilmTokens.displayFont(),
-                                            fontSize = 15.sp,
+                                            fontSize = 14.sp,
                                             color = Color.White,
                                             maxLines = 1, softWrap = false,
                                         )
@@ -393,7 +360,6 @@ fun RollScreen(
                                 }
                             }
                         }
-                    }
                 }
             }
 

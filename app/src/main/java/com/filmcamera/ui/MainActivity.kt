@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.OrientationEventListener
+import android.view.KeyEvent
 import android.hardware.SensorManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -91,6 +92,44 @@ class MainActivity : ComponentActivity() {
     private var lastSnapOrientation = 0
     private val deviceDegreesState = androidx.compose.runtime.mutableIntStateOf(0)
     private var orientationListener: OrientationEventListener? = null
+    /** Latest shutter action (volume/camera keys), refreshed every recomposition. */
+    private var volumeShutterAction: (() -> Unit)? = null
+    private var cameraKeyFocusAction: (() -> Unit)? = null
+    private var isOnCameraDest: Boolean = true
+
+    /**
+     * Hardware shutter keys: KEYCODE_CAMERA (e.g. Sony camera button) always shoots
+     * (half-press KEYCODE_FOCUS focuses center) on the camera screen; the volume key
+     * shoots only when Settings -> Shutter button selects it. Everything else falls
+     * through to normal system behavior (volume unchanged when not selected).
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && isOnCameraDest) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_CAMERA -> {
+                    volumeShutterAction?.invoke()
+                    return true
+                }
+                KeyEvent.KEYCODE_FOCUS -> {
+                    cameraKeyFocusAction?.invoke()
+                    return true
+                }
+                KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                    val pref = runCatching { Prefs.shutterVolumeKey }.getOrDefault("OFF")
+                    val want = when (pref) {
+                        "VOLUME_UP" -> KeyEvent.KEYCODE_VOLUME_UP
+                        "VOLUME_DOWN" -> KeyEvent.KEYCODE_VOLUME_DOWN
+                        else -> 0
+                    }
+                    if (want != 0 && event.keyCode == want) {
+                        volumeShutterAction?.invoke()
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -173,24 +212,24 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                // Single always-enabled back handler: splitting this by destination with
+                // enabled flags left a brief window during navigation transitions where
+                // NO handler was enabled and the press fell through to the launcher.
                 // Back on Camera: press twice within 2s to exit (toast on first press).
                 var lastBackAt by remember { mutableLongStateOf(0L) }
-                androidx.activity.compose.BackHandler(enabled = dest == Dest.Camera) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastBackAt < 2000L) {
-                        this@MainActivity.finish()
-                    } else {
-                        lastBackAt = now
-                        Toast.makeText(this@MainActivity, "Press back again to exit", Toast.LENGTH_SHORT).show()
-                    }
-                }
-
-                // System back walks the in-app stack instead of exiting the app:
-                // Viewer -> Roll -> Camera.
-                androidx.activity.compose.BackHandler(enabled = dest != Dest.Camera) {
-                    dest = when (dest) {
-                        is Dest.Viewer -> Dest.Roll
-                        else -> Dest.Camera
+                androidx.activity.compose.BackHandler {
+                    when (dest) {
+                        is Dest.Viewer -> dest = Dest.Roll
+                        Dest.Roll, Dest.Settings -> dest = Dest.Camera
+                        Dest.Camera -> {
+                            val now = System.currentTimeMillis()
+                            if (now - lastBackAt < 2000L) {
+                                this@MainActivity.finish()
+                            } else {
+                                lastBackAt = now
+                                Toast.makeText(this@MainActivity, "Press back again to exit", Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     }
                 }
 
@@ -268,6 +307,12 @@ class MainActivity : ComponentActivity() {
                             viewModel.markCaptureIdle()
                         }
                     }
+                }
+
+                androidx.compose.runtime.SideEffect {
+                    isOnCameraDest = dest == Dest.Camera
+                    volumeShutterAction = { shoot() }
+                    cameraKeyFocusAction = { viewModel.focusAtDisplay(0.5f, 0.5f) }
                 }
 
                 fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, halationScale: Float = 1f, grainScale: Float = 1f) {

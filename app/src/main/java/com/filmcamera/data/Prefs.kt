@@ -53,6 +53,9 @@ object Prefs {
         var saveState: Boolean
             get() = sp.getBoolean("save_state", true)
             set(v) = sp.edit().putBoolean("save_state", v).apply()
+        var shutterVolumeKey: String
+            get() = sp.getString("shutter_volume_key", "OFF") ?: "OFF"
+            set(v) = sp.edit().putString("shutter_volume_key", v).apply()
         var sessionEv: Float
             get() = sp.getFloat("session_ev", 0f)
             set(v) = sp.edit().putFloat("session_ev", v).apply()
@@ -94,6 +97,9 @@ object Prefs {
     var saveState: Boolean
         get() = prefsCached.saveState
         set(v) { prefsCached.saveState = v }
+    var shutterVolumeKey: String
+        get() = prefsCached.shutterVolumeKey
+        set(v) { prefsCached.shutterVolumeKey = v }
     var sessionEv: Float
         get() = prefsCached.sessionEv
         set(v) { prefsCached.sessionEv = v }

@@ -107,14 +107,14 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
     }
 
     /** Neutral (no-film) render for Viewer Compare (§11.4 S4): plain develop of the same DNG. */
-    suspend fun developNeutral(dngFile: File, outFile: File, gamut: OutputGamut, appliedAeBiasEv: Float): Boolean {
+    suspend fun developNeutral(dngFile: File, outFile: File, gamut: OutputGamut, appliedAeBiasEv: Float, rotationDegrees: Int = -1): Boolean {
         if (!loaded) return false
         val rc = withContext(Dispatchers.Default) {
             nativeDevelop(
                 dngFile.absolutePath, outFile.absolutePath, "__neutral__", null,
                 0f, appliedAeBiasEv, 1.0f,
                 if (gamut == OutputGamut.SRGB) 0 else 1, false,
-                appContext.filesDir.absolutePath, -1, 0f, 1f, 1f,
+                appContext.filesDir.absolutePath, rotationDegrees, 0f, 1f, 1f,
             )
         }
         return rc == 0 && outFile.exists()

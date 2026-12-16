@@ -7,6 +7,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
@@ -125,6 +127,7 @@ fun CameraScreen(
     thumbUri: Uri? = null,
 ) {
     var showInfo by remember { mutableStateOf(false) }
+    androidx.activity.compose.BackHandler(enabled = showInfo) { showInfo = false }
     val state by viewModel.uiState.collectAsState()
     val lenses by viewModel.availableLenses.collectAsState()
     val lensMm by viewModel.lensMm.collectAsState()
@@ -144,6 +147,12 @@ fun CameraScreen(
             delay(45)
             blinkAlpha.animateTo(0f, tween(170))
         }
+    }
+
+    // Returning from background/Recents can leave the session bound to a stale
+    // surface (frozen viewfinder): rebuild it on resume when needed.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.onResumePreview()
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(FilmTokens.Bg)) {
