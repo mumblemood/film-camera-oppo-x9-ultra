@@ -7,6 +7,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -269,7 +271,48 @@ fun CameraScreen(
                             .clip(RoundedCornerShape(50))
                             .background(Color.White.copy(alpha = 0.3f)),
                     )
-                    FilmInfoContent(state.film)
+                    // Swipe through stocks here: settling on a page selects that film,
+                    // so you can read the info and immediately shoot with it.
+                    val infoFilms = Film.entries
+                    val infoPager = rememberPagerState(initialPage = infoFilms.indexOf(state.film).coerceAtLeast(0)) { infoFilms.size }
+                    val infoHaptic = LocalHapticFeedback.current
+                    LaunchedEffect(infoPager.currentPage) {
+                        val f = infoFilms[infoPager.currentPage]
+                        if (f != state.film) {
+                            viewModel.onFilmSelected(f)
+                            if (runCatching { Prefs.haptics }.getOrDefault(true)) {
+                                infoHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
+                    }
+                    HorizontalPager(
+                        state = infoPager,
+                        modifier = Modifier.fillMaxWidth().height(340.dp),
+                        flingBehavior = PagerDefaults.flingBehavior(
+                            state = infoPager,
+                            snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 400f),
+                        ),
+                    ) { page ->
+                        Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                            FilmInfoContent(infoFilms[page])
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        infoFilms.indices.forEach { i ->
+                            Box(
+                                Modifier.size(if (i == infoPager.currentPage) 7.dp else 5.dp)
+                                    .clip(androidx.compose.foundation.shape.CircleShape)
+                                    .background(
+                                        if (i == infoPager.currentPage) Color(state.film.accentArgb)
+                                        else Color.White.copy(alpha = 0.35f)
+                                    ),
+                            )
+                        }
+                    }
                 }
             }
         }
