@@ -827,6 +827,15 @@ private fun FilmInfoContent(film: Film) {
         Film.PRO_400H -> R.string.film_pro400h_desc to R.string.film_pro400h_best
         Film.VELVIA_100 -> R.string.film_velvia_desc to R.string.film_velvia_best
         Film.KODACHROME_64 -> R.string.film_kodachrome_desc to R.string.film_kodachrome_best
+        Film.PORTRA_160 -> R.string.film_portra160_desc to R.string.film_portra160_best
+        Film.XTRA_400 -> R.string.film_xtra400_desc to R.string.film_xtra400_best
+        Film.ULTRAMAX_400 -> R.string.film_ultramax400_desc to R.string.film_ultramax400_best
+        Film.EKTACHROME_100 -> R.string.film_ektachrome_desc to R.string.film_ektachrome_best
+        Film.VISION3_50D -> R.string.film_vision50d_desc to R.string.film_vision50d_best
+        Film.VISION3_250D -> R.string.film_vision250d_desc to R.string.film_vision250d_best
+        Film.VISION3_200T -> R.string.film_vision200t_desc to R.string.film_vision200t_best
+        Film.VISION3_500T -> R.string.film_vision500t_desc to R.string.film_vision500t_best
+        Film.VERITA_200D -> R.string.film_verita200d_desc to R.string.film_verita200d_best
     }
     val glowLevel by produceState(initialValue = -1, film) {
         value = runCatching {
@@ -835,13 +844,17 @@ private fun FilmInfoContent(film: Film) {
             val s0 = arr.optDouble(0, 0.05)
             when { s0 < 0.03 -> 1; s0 < 0.065 -> 2; else -> 3 }
         }.getOrDefault(when (film) {
-            Film.PORTRA_400, Film.EKTAR_100, Film.PORTRA_800, Film.PRO_400H -> 1
-            Film.GOLD_200, Film.FUJI_C200 -> 3
-            Film.CLASSIC_CHROME, Film.VELVIA_100, Film.KODACHROME_64 -> 2
+            Film.PORTRA_400, Film.EKTAR_100, Film.PORTRA_800, Film.PRO_400H,
+            Film.PORTRA_160, Film.VISION3_50D, Film.VISION3_250D, Film.VISION3_200T -> 1
+            Film.GOLD_200, Film.FUJI_C200, Film.XTRA_400, Film.ULTRAMAX_400 -> 3
+            Film.CLASSIC_CHROME, Film.VELVIA_100, Film.KODACHROME_64,
+            Film.EKTACHROME_100, Film.VISION3_500T, Film.VERITA_200D -> 2
         })
     }
     val grainLevel = when (film) {
-        Film.PORTRA_400, Film.EKTAR_100, Film.VELVIA_100, Film.KODACHROME_64 -> 1
+        Film.PORTRA_400, Film.EKTAR_100, Film.VELVIA_100, Film.KODACHROME_64,
+        Film.PORTRA_160, Film.EKTACHROME_100, Film.VISION3_50D, Film.VISION3_250D,
+        Film.VISION3_200T, Film.VERITA_200D -> 1
         else -> 2
     }
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {

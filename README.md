@@ -61,7 +61,7 @@ Film Camera takes the opposite approach: it starts from the RAW sensor data and 
 ## Features
 
 - **Three real lenses:** 15&nbsp;mm ultra-wide, 23&nbsp;mm main, and 85&nbsp;mm tele (35&nbsp;mm equivalent). Each lens is opened as its own physical Camera2 session, and the labels come from each sensor's real focal length and size.
-- **Nine film stocks:** negatives developed onto print paper and positive (slide) scans, simulated from measured film curves (see the table below).
+- **Eighteen film stocks:** negatives developed onto print paper (colour negatives onto RA-4 paper; movie negatives onto Kodak Vision 2383 print film) and positive (slide) scans, simulated from measured film curves (see the table below).
 - **RAW-first pipeline:** every shot starts as a full-sensor DNG. Keep it (Settings → Keep RAW) to re-develop the same frame on another stock later.
 - **Real exposure compensation:** the EV chip (±2.0 EV, ⅓-stop steps) drives the camera's own AE compensation, with haptic ticks and double-tap reset.
 - **Tap to focus:** a corner-bracket reticle sets focus and metering at the tap point. Pinch to zoom.
@@ -87,6 +87,15 @@ Film Camera takes the opposite approach: it starts from the RAW sensor data and 
 | Classic Chrome | Fujifilm Provia 100F (profile) | Positive scan |
 | Velvia 100 | Fujifilm Velvia 100 | Positive scan |
 | Kodachrome 64 | Kodak Kodachrome 64 | Positive scan |
+| Portra 160 | Kodak Portra 160 | Negative → print |
+| X-Tra 400 | Fujifilm X-Tra 400 | Negative → print |
+| Ultramax 400 | Kodak Ultramax 400 | Negative → print |
+| Ektachrome 100 | Kodak Ektachrome 100 | Positive scan |
+| Vision3 50D | Kodak Vision3 50D | Cine negative → 2383 print film |
+| Vision3 250D | Kodak Vision3 250D | Cine negative → 2383 print film |
+| Vision3 200T | Kodak Vision3 200T | Cine negative → 2383 print film |
+| Vision3 500T | Kodak Vision3 500T | Cine negative → 2383 print film |
+| Verita 200D | Kodak Verita 200D | Cine negative → 2383 print film |
 
 Film and paper names are plain descriptive labels. Their trademarks belong to their respective owners. No logos or box art are used.
 

@@ -101,6 +101,83 @@ enum class Film(
         iso = 64,
         accentArgb = 0xFFE2574CL,
         path = FilmPath.POSITIVE_SCAN,
+    ),
+    // --- Added round: the remaining filming stocks in the same pinned spektrafilm tree.
+    // Paper = each profile's info.target_print (verified in data/profiles/*.json at the pin):
+    // still negatives print on RA-4 paper; the cine stocks (Vision3, Verita) print onto
+    // Kodak Vision 2383 print film; Ektachrome 100 is positive (Path P) like the slides above.
+    // The bake/validate CI lines must use the same pairing — wrong print profile, wrong look. ---
+    PORTRA_160(
+        profileId = "kodak_portra_160",
+        paperProfileId = "kodak_portra_endura",
+        label = "Portra 160",
+        iso = 160,
+        accentArgb = 0xFFD8BFA3L,
+        path = FilmPath.NEGATIVE_PRINT,
+    ),
+    XTRA_400(
+        profileId = "fujifilm_xtra_400",
+        paperProfileId = "fujifilm_crystal_archive_typeii",
+        label = "X-Tra 400",
+        iso = 400,
+        accentArgb = 0xFF4A90D9L,
+        path = FilmPath.NEGATIVE_PRINT,
+    ),
+    ULTRAMAX_400(
+        profileId = "kodak_ultramax_400",
+        paperProfileId = "kodak_portra_endura",
+        label = "Ultramax 400",
+        iso = 400,
+        accentArgb = 0xFFFF8A3DL,
+        path = FilmPath.NEGATIVE_PRINT,
+    ),
+    EKTACHROME_100(
+        profileId = "kodak_ektachrome_100",
+        paperProfileId = null,
+        label = "Ektachrome 100",
+        iso = 100,
+        accentArgb = 0xFF7DD3FCL,
+        path = FilmPath.POSITIVE_SCAN,
+    ),
+    VISION3_50D(
+        profileId = "kodak_vision3_50d",
+        paperProfileId = "kodak_2383",
+        label = "Vision3 50D",
+        iso = 50,
+        accentArgb = 0xFF9FB6C3L,
+        path = FilmPath.NEGATIVE_PRINT,
+    ),
+    VISION3_250D(
+        profileId = "kodak_vision3_250d",
+        paperProfileId = "kodak_2383",
+        label = "Vision3 250D",
+        iso = 250,
+        accentArgb = 0xFF7FA6B8L,
+        path = FilmPath.NEGATIVE_PRINT,
+    ),
+    VISION3_200T(
+        profileId = "kodak_vision3_200t",
+        paperProfileId = "kodak_2383",
+        label = "Vision3 200T",
+        iso = 200,
+        accentArgb = 0xFFD9A05AL,
+        path = FilmPath.NEGATIVE_PRINT,
+    ),
+    VISION3_500T(
+        profileId = "kodak_vision3_500t",
+        paperProfileId = "kodak_2383",
+        label = "Vision3 500T",
+        iso = 500,
+        accentArgb = 0xFFE08A3CL,
+        path = FilmPath.NEGATIVE_PRINT,
+    ),
+    VERITA_200D(
+        profileId = "kodak_verita_200d",
+        paperProfileId = "kodak_2383",
+        label = "Verita 200D",
+        iso = 200,
+        accentArgb = 0xFFE4572EL,
+        path = FilmPath.NEGATIVE_PRINT,
     );
 
     /** Edge-print label echoing film rebate markings (spec §11.3), e.g. "PORTRA 400 ▸ 14 ▸ 14A". */

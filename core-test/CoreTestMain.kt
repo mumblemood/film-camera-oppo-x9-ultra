@@ -39,14 +39,25 @@ fun main() {
     check("frame direct", approx(direct.height, 1350f) && approx(direct.width, 900f), "$direct")
     check("bottom area constant", FrameFit.BOTTOM_AREA_DP == FrameFit.CAROUSEL_DP + FrameFit.SHUTTER_ROW_DP + FrameFit.PADDING_DP)
 
-    // --- §9 stocks: 4, paths, papers, verified profile ids ---
-    check("nine films", Film.entries.size == 9, "${Film.entries}")
+    // --- §9 stocks: 18, paths, papers, verified profile ids ---
+    check("eighteen films", Film.entries.size == 18, "${Film.entries}")
     check("ektar profile id", Film.EKTAR_100.profileId == "kodak_ektar_100" && Film.EKTAR_100.paperProfileId == "kodak_portra_endura")
     check("portra800 profile id", Film.PORTRA_800.profileId == "kodak_portra_800" && Film.PORTRA_800.iso == 800)
     check("pro400h profile id", Film.PRO_400H.profileId == "fujifilm_pro_400h" && Film.PRO_400H.paperProfileId == "fujifilm_crystal_archive_typeii")
     check("velvia is positive, no paper", Film.VELVIA_100.path == FilmPath.POSITIVE_SCAN && Film.VELVIA_100.paperProfileId == null)
     check("kodachrome is positive, no paper", Film.KODACHROME_64.path == FilmPath.POSITIVE_SCAN && Film.KODACHROME_64.iso == 64)
     check("chrome is positive, no paper", Film.CLASSIC_CHROME.path == FilmPath.POSITIVE_SCAN && Film.CLASSIC_CHROME.paperProfileId == null)
+    // Added round: each stock's pipeline is its profile's target_print (pin-verified).
+    // Wrong paper/path here = wrong output, so the mapping is pinned by tests.
+    check("portra160 profile/paper", Film.PORTRA_160.profileId == "kodak_portra_160" && Film.PORTRA_160.iso == 160 && Film.PORTRA_160.paperProfileId == "kodak_portra_endura" && Film.PORTRA_160.path == FilmPath.NEGATIVE_PRINT)
+    check("xtra400 profile/paper", Film.XTRA_400.profileId == "fujifilm_xtra_400" && Film.XTRA_400.iso == 400 && Film.XTRA_400.paperProfileId == "fujifilm_crystal_archive_typeii" && Film.XTRA_400.path == FilmPath.NEGATIVE_PRINT)
+    check("ultramax400 profile/paper", Film.ULTRAMAX_400.profileId == "kodak_ultramax_400" && Film.ULTRAMAX_400.iso == 400 && Film.ULTRAMAX_400.paperProfileId == "kodak_portra_endura" && Film.ULTRAMAX_400.path == FilmPath.NEGATIVE_PRINT)
+    check("ektachrome is positive, no paper", Film.EKTACHROME_100.profileId == "kodak_ektachrome_100" && Film.EKTACHROME_100.iso == 100 && Film.EKTACHROME_100.path == FilmPath.POSITIVE_SCAN && Film.EKTACHROME_100.paperProfileId == null)
+    check("vision3 50d prints on 2383", Film.VISION3_50D.profileId == "kodak_vision3_50d" && Film.VISION3_50D.iso == 50 && Film.VISION3_50D.paperProfileId == "kodak_2383" && Film.VISION3_50D.path == FilmPath.NEGATIVE_PRINT)
+    check("vision3 250d prints on 2383", Film.VISION3_250D.profileId == "kodak_vision3_250d" && Film.VISION3_250D.iso == 250 && Film.VISION3_250D.paperProfileId == "kodak_2383")
+    check("vision3 200t prints on 2383", Film.VISION3_200T.profileId == "kodak_vision3_200t" && Film.VISION3_200T.iso == 200 && Film.VISION3_200T.paperProfileId == "kodak_2383")
+    check("vision3 500t prints on 2383", Film.VISION3_500T.profileId == "kodak_vision3_500t" && Film.VISION3_500T.iso == 500 && Film.VISION3_500T.paperProfileId == "kodak_2383")
+    check("verita200d prints on 2383", Film.VERITA_200D.profileId == "kodak_verita_200d" && Film.VERITA_200D.iso == 200 && Film.VERITA_200D.paperProfileId == "kodak_2383" && Film.VERITA_200D.path == FilmPath.NEGATIVE_PRINT)
     check("negatives have papers", listOf(Film.PORTRA_400, Film.GOLD_200, Film.FUJI_C200).all { it.paperProfileId != null })
     check("portra profile id", Film.PORTRA_400.profileId == "kodak_portra_400")
     check("gold profile id", Film.GOLD_200.profileId == "kodak_gold_200")
