@@ -383,7 +383,7 @@ fun RollScreen(
                         context.startActivity(Intent.createChooser(intent, null))
                     }
                     SelectionAction(stringResource(R.string.delete), FilmTokens.Error, Modifier.weight(1f)) {
-                        selected.forEach { context.contentResolver.delete(it, null) }
+                        selected.forEach { context.contentResolver.delete(it, null); com.filmcamera.work.ClearCopy.deleteFor(context, it) }
                         selected = emptySet(); reloadTick++
                     }
                 }

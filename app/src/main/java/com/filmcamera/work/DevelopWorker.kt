@@ -112,6 +112,21 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
             // (Previously the map was written even when !keepDng deleted the file below,
             // leaving a dangling path that enabled Re-develop on un-developable photos.)
             if (keepDng) Prefs.putDngForUri(applicationContext, uri.toString(), dngPath)
+            // Fork: also save a clear (no-film) version for hold-to-compare in the Viewer.
+            // Must run before the DNG is deleted below (Keep RAW off). Failure never
+            // affects the film photo.
+            ClearCopy.developAndSave(
+                applicationContext, dng, base,
+                gamut = if (gamutInt == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB,
+                appliedAeBiasEv = appliedBias,
+                rotationCw = rotationCw,
+                rescueEv = filmEv - Exposure.DEFAULT_DEVELOP_EV,
+                epochMs = dng.lastModified().let { if (it > 0) it else System.currentTimeMillis() },
+                lensMm = sidecar?.optInt("lensMm", 0) ?: 0,
+                zoomRatio = sidecar?.optDouble("zoomRatio", 1.0)?.toFloat() ?: 1f,
+                lensModel = sidecar?.optString("lensModel", "")?.takeIf { it.isNotEmpty() },
+                engineVersion = result.engineVersion,
+            )?.let { ClearCopy.link(applicationContext, uri, it) }
             if (exportDng) {
                 val jobs = listOf(
                     dng to "$base.dng",

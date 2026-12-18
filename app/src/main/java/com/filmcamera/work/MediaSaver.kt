@@ -127,6 +127,8 @@ object MediaSaver {
         jpegQuality: Int = 95,
         /** EXIF lens model; null = "<lensMm>mm" (teleconverter shots name the converter). */
         lensModel: String? = null,
+        /** MediaStore folder; clear (no-film) copies go elsewhere so the Roll skips them. */
+        relativePath: String = Environment.DIRECTORY_DCIM + "/FilmCamera",
     ): Uri {
         val img = readRgbFile(rgbFile)
         val bmp = toBitmap(img)
@@ -170,7 +172,7 @@ object MediaSaver {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/FilmCamera")
+                put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
                 put(MediaStore.Images.Media.DATE_TAKEN, epochMs)
                 if (Build.VERSION.SDK_INT >= 29) put(MediaStore.Images.Media.IS_PENDING, 1)
             }
