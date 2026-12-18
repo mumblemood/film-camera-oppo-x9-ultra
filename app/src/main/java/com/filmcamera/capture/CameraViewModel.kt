@@ -131,12 +131,15 @@ class CameraViewModel : ViewModel() {
         }
     }
 
+    /** Focal bands (35mm-equivalent). UW / MAIN / TELE keep the original boundaries
+     *  (<19, 19..34, >34) so 3-lens phones like the vivo X200 Pro (15/23/85) classify
+     *  exactly as before; only a lens longer than 150mm becomes TELE2 (e.g. the Oppo
+     *  Find X9 Ultra's 230mm periscope next to its 70mm tele). */
     private fun classify(mm: Int): CameraLens? = when {
         mm < 19 -> CameraLens.ULTRA_WIDE
-        mm in 19..40 -> CameraLens.MAIN
-        mm in 41..150 -> CameraLens.TELE
-        mm > 150 -> CameraLens.TELE2
-        else -> null
+        mm <= 34 -> CameraLens.MAIN
+        mm <= 150 -> CameraLens.TELE
+        else -> CameraLens.TELE2
     }
 
     fun previewSizeForLens(lens: CameraLens): android.util.Size? {
