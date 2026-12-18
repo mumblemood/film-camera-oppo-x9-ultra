@@ -583,7 +583,7 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
   if (!haveFM1c) { result.error = "no Forward/ColorMatrix in DNG"; return result; }
   {
     auto allFinite = [](const Mat3& m) {
-      for (auto& row : m) for (float v : row) if (!std::isfinite(v)) return false;
+      for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) if (!std::isfinite(m.m[r][c])) return false;
       return true;
     };
     if (!allFinite(FM1c) || (haveFM2c && !allFinite(FM2c))) {
