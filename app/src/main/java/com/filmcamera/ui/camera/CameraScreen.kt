@@ -128,6 +128,9 @@ fun CameraScreen(
 ) {
     var showInfo by remember { mutableStateOf(false) }
     androidx.activity.compose.BackHandler(enabled = showInfo) { showInfo = false }
+    var showPicker by remember { mutableStateOf(false) }
+    androidx.activity.compose.BackHandler(enabled = showPicker) { showPicker = false }
+    val textureRef = remember { arrayOfNulls<TextureView>(1) }
     val state by viewModel.uiState.collectAsState()
     val lenses by viewModel.availableLenses.collectAsState()
     val lensMm by viewModel.lensMm.collectAsState()
@@ -175,7 +178,7 @@ fun CameraScreen(
             ) {
                 AndroidView(
                     factory = { ctx ->
-                        TextureView(ctx).apply {
+                        TextureView(ctx).also { textureRef[0] = it }.apply {
                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                                     viewModel.setPreviewViewSize(w, h)
@@ -241,6 +244,7 @@ fun CameraScreen(
                 onOpenRoll = onOpenRoll,
                 onOpenSettings = onOpenSettings,
                 onShowInfo = { showInfo = true },
+                onOpenPicker = { showPicker = true },
                 developingCount = developingCount,
                 developProgress = developProgress,
                 thumbUri = thumbUri,
@@ -255,6 +259,22 @@ fun CameraScreen(
                 },
             )
             }
+        }
+        if (showPicker) {
+            FilmPickerSheet(
+                current = state.film,
+                hapticsOn = runCatching { Prefs.haptics }.getOrDefault(true),
+                captureViewfinder = { edge ->
+                    val tv = textureRef[0]
+                    if (tv == null || !tv.isAvailable || tv.width <= 0 || tv.height <= 0) null
+                    else {
+                        val k = edge.toFloat() / maxOf(tv.width, tv.height)
+                        tv.getBitmap((tv.width * k).toInt().coerceAtLeast(1), (tv.height * k).toInt().coerceAtLeast(1))
+                    }
+                },
+                onSelect = viewModel::onFilmSelected,
+                onDismiss = { showPicker = false },
+            )
         }
         if (showInfo) {
             Box(
@@ -336,6 +356,7 @@ private fun BottomDock(
     onOpenRoll: () -> Unit,
     onOpenSettings: () -> Unit,
     onShowInfo: () -> Unit,
+    onOpenPicker: () -> Unit = {},
     developingCount: Int,
     developProgress: Float?,
     thumbUri: Uri?,
@@ -375,6 +396,7 @@ private fun BottomDock(
     val rollDesc = stringResource(R.string.roll_title)
     val evDesc = stringResource(R.string.ev_control)
     val lensDesc = stringResource(R.string.lens_control)
+    val pickerDesc = stringResource(R.string.film_picker_open)
 
     val films = Film.entries
     val pagerState = rememberPagerState(initialPage = films.indexOf(film).coerceAtLeast(0)) { films.size }
@@ -468,10 +490,17 @@ private fun BottomDock(
                             scaleY = sc
                         }
                         .clickable {
-                            onFilmSelected(f)
-                            scope.launch { pagerState.animateScrollToPage(page) }
+                            // Tap the centred film: open the picker with previews of all films.
+                            if (page == pagerState.currentPage) {
+                                onOpenPicker()
+                            } else {
+                                onFilmSelected(f)
+                                scope.launch { pagerState.animateScrollToPage(page) }
+                            }
                         }
-                        .semantics { contentDescription = "Film ${f.label}" },
+                        .semantics {
+                            contentDescription = if (page == pagerState.currentPage) "Film ${f.label}. $pickerDesc" else "Film ${f.label}"
+                        },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
@@ -484,7 +513,7 @@ private fun BottomDock(
                         softWrap = false,
                     )
                     Text(
-                        text = "ISO ${f.iso}",
+                        text = "ISO ${f.iso}  ▾",
                         style = FilmTokens.DataTextStyle,
                         color = inactive.copy(alpha = t),
                         maxLines = 1,
