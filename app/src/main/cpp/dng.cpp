@@ -48,9 +48,10 @@ int typeSize(uint16_t t) {
 }
 
 bool parseIfd(const std::vector<uint8_t>& buf, uint32_t off, bool le, Tags& tags) {
-  if (off + 2 > buf.size()) return false;
+  // 64-bit bounds math: uint32 off+2 wraps near 4GB and would pass the check.
+  if ((uint64_t)off + 2 > buf.size()) return false;
   uint32_t n = rd16(buf, off, le);
-  if (off + 2 + (size_t)n * 12 > buf.size()) return false;
+  if ((uint64_t)off + 2 + (uint64_t)n * 12 > buf.size()) return false;
   for (uint32_t i = 0; i < n; ++i) {
     size_t e = off + 2 + (size_t)i * 12;
     uint32_t tag = rd16(buf, e, le);
@@ -86,7 +87,7 @@ bool parseIfd(const std::vector<uint8_t>& buf, uint32_t off, bool le, Tags& tags
   return true;
 }
 
-bool inflateData(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out) {
+bool inflateData(const uint8_t* src, size_t srcLen, size_t maxOut, std::vector<uint8_t>& out) {
   z_stream zs{};
   if (inflateInit(&zs) != Z_OK) return false;
   zs.next_in = const_cast<Bytef*>(src);
@@ -96,21 +97,33 @@ bool inflateData(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out) {
   do {
     zs.next_out = chunk;
     zs.avail_out = sizeof(chunk);
+    uInt inBefore = zs.avail_in;
     ret = inflate(&zs, Z_NO_FLUSH);
     if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) { inflateEnd(&zs); return false; }
     size_t have = sizeof(chunk) - zs.avail_out;
+    // No-progress guard: a corrupt/truncated stream inside its declared byte count
+    // returns Z_BUF_ERROR forever; bail out instead of spinning (job hang).
+    if (have == 0 && zs.avail_in == inBefore && ret != Z_STREAM_END) { inflateEnd(&zs); return false; }
+    if (have > maxOut - std::min(out.size(), maxOut)) { inflateEnd(&zs); return false; }
     out.insert(out.end(), chunk, chunk + have);
+    if (ret == Z_BUF_ERROR && zs.avail_in == 0) { inflateEnd(&zs); return false; }
   } while (ret != Z_STREAM_END);
   inflateEnd(&zs);
   return true;
 }
 
-void applyPredictor(std::vector<uint16_t>& data, int width, int rows, int predictor) {
+void applyPredictor(std::vector<uint16_t>& data, int width, int rows, int predictor, int bits) {
   if (predictor != 2) return;
   parallelBlocks(rows, [&](int y0, int y1) {
     for (int y = y0; y < y1; ++y)
-      for (int x = 1; x < width; ++x)
-        data[(size_t)y * width + x] = (uint16_t)(data[(size_t)y * width + x] + data[(size_t)y * width + x - 1]);
+      for (int x = 1; x < width; ++x) {
+        size_t i = (size_t)y * width + x;
+        if (bits == 8) {
+          data[i] = (uint16_t)(uint8_t)(data[i] + data[i - 1]);
+        } else {
+          data[i] = (uint16_t)(data[i] + data[i - 1]);
+        }
+      }
   });
 }
 
@@ -129,31 +142,73 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
   if (rd16(buf, 2, le) != 42) { result.error = "TIFF magic != 42"; return result; }
   Tags tags;
   if (!parseIfd(buf, rd32(buf, 4, le), le, tags)) { result.error = "IFD parse failed"; return result; }
+  // Raw data sometimes lives in a SubIFD (thumbnail/EXIF preview in IFD0): if the
+  // first IFD has no strips/tiles, follow the first SubIFD that does.
+  if (!tags.has(273) && !tags.has(324)) {
+    if (auto* subs = tags.arr(330); subs && !subs->empty()) {
+      for (double subOff : *subs) {
+        if (!std::isfinite(subOff) || subOff < 0 || subOff > 0xFFFFFFFFull) continue;
+        Tags sub;
+        if (parseIfd(buf, (uint32_t)subOff, le, sub) && (sub.has(273) || sub.has(324))) {
+          tags = std::move(sub);
+          break;
+        }
+      }
+    }
+  }
 
-  int W = (int)tags.get(256), H = (int)tags.get(257);
-  int bits = (int)tags.get(258, 16);
-  int compression = (int)tags.get(259, 1);
-  int predictor = (int)tags.get(317, 1);
-  if (W <= 0 || H <= 0 || (bits != 8 && bits != 16)) { result.error = "unsupported dimensions/bits"; return result; }
+  // Safe tag->int: never cast unchecked doubles (NaN/huge/negative) to int (UB).
+  auto tagInt = [&](uint32_t t, double def, int lo, int hi, bool& ok) -> int {
+    double v = tags.get(t, def);
+    ok = std::isfinite(v) && v >= (double)lo && v <= (double)hi;
+    return ok ? (int)v : (int)def;
+  };
+  bool okDim = false;
+  int W = tagInt(256, 0, 1, 1000000, okDim);
+  int okH = 0; bool okHbool = false;
+  int H = tagInt(257, 0, 1, 1000000, okHbool);
+  (void)okH;
+  if (!okDim || !okHbool || W <= 0 || H <= 0) { result.error = "unsupported dimensions"; return result; }
+  if ((int64_t)W * (int64_t)H > 250000000LL) { result.error = "image too large"; return result; }
+  bool okBits = false;
+  int bits = tagInt(258, 16, 1, 64, okBits);
+  if (!okBits || (bits != 8 && bits != 16)) { result.error = "unsupported bits-per-sample"; return result; }
+  bool okComp = false;
+  int compression = tagInt(259, 1, 0, 100000, okComp);
+  if (!okComp) { result.error = "unsupported compression"; return result; }
+  bool okPred = false;
+  int predictor = tagInt(317, 1, 1, 3, okPred);
+  if (!okPred || (predictor != 1 && predictor != 2)) {
+    result.error = "unsupported predictor " + std::to_string(predictor);
+    return result;
+  }
+  // SamplesPerPixel must be 1 (single mosaic plane); SampleFormat must be unsigned
+  // (1) or unspecified (0). Anything else would demosaic scrambled/signed data.
+  if (tags.has(277) && tags.get(277, 1) != 1) { result.error = "unsupported SamplesPerPixel"; return result; }
+  if (tags.has(339) && tags.get(339, 1) != 1 && tags.get(339, 1) != 0) {
+    result.error = "unsupported SampleFormat";
+    return result;
+  }
 
   // --- decode sample plane (uint16 native sample values) ---
   std::vector<uint16_t> samples((size_t)W * H, 0);
-  auto decodeBlock = [&](size_t off, size_t byteCount, int dstX, int dstY, int bw, int bh, std::vector<uint16_t>& dst, int dstW) -> bool {
-    if (off + byteCount > buf.size()) return false;
+  auto decodeBlock = [&](size_t off, size_t byteCount, int dstX, int dstY, int bw, int bh, int strideW, std::vector<uint16_t>& dst, int dstW) -> bool {
+    if (bw <= 0 || bh <= 0 || strideW < bw) return false;
+    if (off > buf.size() || byteCount > buf.size() - off) return false;
     std::vector<uint8_t> raw;
     const uint8_t* data = buf.data() + off;
     size_t dataLen = byteCount;
     std::vector<uint8_t> inflated;
+    size_t need = (size_t)strideW * bh * (bits / 8);
     if (compression == 32946 || compression == 8) {
-      if (!inflateData(data, byteCount, inflated)) return false;
+      if (!inflateData(data, byteCount, need, inflated)) return false;
       data = inflated.data(); dataLen = inflated.size();
     } else if (compression != 1) {
       result.error = "unsupported compression " + std::to_string(compression);
       return false;
     }
-    size_t need = (size_t)bw * bh * (bits / 8);
     if (dataLen < need) return false;
-    std::vector<uint16_t> blk((size_t)bw * bh);
+    std::vector<uint16_t> blk((size_t)strideW * bh);
     if (bits == 16) {
       for (size_t i = 0; i < blk.size(); ++i)
         blk[i] = le ? (uint16_t)(data[i * 2] | (data[i * 2 + 1] << 8))
@@ -161,38 +216,53 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
     } else {
       for (size_t i = 0; i < blk.size(); ++i) blk[i] = data[i];
     }
-    applyPredictor(blk, bw, bh, predictor);
+    applyPredictor(blk, strideW, bh, predictor, bits);
     for (int y = 0; y < bh; ++y)
       for (int x = 0; x < bw; ++x) {
         int gx = dstX + x, gy = dstY + y;
-        if (gx >= 0 && gx < W && gy >= 0 && gy < H) dst[(size_t)gy * dstW + gx] = blk[(size_t)y * bw + x];
+        if (gx >= 0 && gx < W && gy >= 0 && gy < H) dst[(size_t)gy * dstW + gx] = blk[(size_t)y * strideW + x];
       }
     return true;
   };
 
   bool decoded = false;
   if (tags.has(324)) {  // tiles
-    int tw = (int)tags.get(322), th = (int)tags.get(323);
+    bool okTw = false, okTh = false;
+    int tw = tagInt(322, 0, 1, 100000, okTw);
+    int th = tagInt(323, 0, 1, 100000, okTh);
     auto* offs = tags.arr(324); auto* counts = tags.arr(325);
-    if (tw > 0 && th > 0 && offs && counts) {
-      decoded = true;
+    if (okTw && okTh && offs && counts) {
       int tilesX = (W + tw - 1) / tw;
-      for (size_t t = 0; t < offs->size() && decoded; ++t) {
+      int tilesY = (H + th - 1) / th;
+      size_t required = (size_t)tilesX * tilesY;
+      if (offs->size() < required || counts->size() < offs->size()) {
+        result.error = "tile offset/count arrays too short";
+        return result;
+      }
+      decoded = true;
+      for (size_t t = 0; t < required && decoded; ++t) {
         int tx = (int)(t % tilesX) * tw, ty = (int)(t / tilesX) * th;
         int bw = std::min(tw, W - tx), bh = std::min(th, H - ty);
-        decoded = decodeBlock((size_t)(*offs)[t], (size_t)(*counts)[t], tx, ty, bw, bh, samples, W);
+        // Edge tiles are stored padded to full tw x th (spec): row stride is tw.
+        decoded = decodeBlock((size_t)(*offs)[t], (size_t)(*counts)[t], tx, ty, bw, bh, tw, samples, W);
       }
     }
   } else if (tags.has(273)) {  // strips
     auto* offs = tags.arr(273); auto* counts = tags.arr(279);
-    int rowsPerStrip = (int)tags.get(278, (double)H);
-    if (rowsPerStrip <= 0) rowsPerStrip = H;
+    bool okRps = false;
+    int rowsPerStrip = tagInt(278, H, 1, 1000000, okRps);
+    if (!okRps || rowsPerStrip <= 0) rowsPerStrip = H;
     if (offs && counts) {
+      size_t required = (size_t)((H + rowsPerStrip - 1) / rowsPerStrip);
+      if (offs->size() < required || counts->size() < offs->size()) {
+        result.error = "strip offset/count arrays too short";
+        return result;
+      }
       decoded = true;
-      for (size_t s = 0; s < offs->size() && decoded; ++s) {
+      for (size_t s = 0; s < required && decoded; ++s) {
         int y0 = (int)s * rowsPerStrip;
         int bh = std::min(rowsPerStrip, H - y0);
-        decoded = decodeBlock((size_t)(*offs)[s], (size_t)(*counts)[s], 0, y0, W, bh, samples, W);
+        decoded = decodeBlock((size_t)(*offs)[s], (size_t)(*counts)[s], 0, y0, W, bh, W, samples, W);
       }
     }
   }
@@ -202,47 +272,87 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
   for (uint16_t v : samples) sampleMax = std::max(sampleMax, (uint32_t)v);
 
   // --- CFA pattern / planes / levels ---
+  // DNG anchors both the CFA repeat pattern and the BlackLevel repeat pattern at the
+  // ActiveArea top-left (not the full-image origin): cropped coords (x,y) index the
+  // patterns directly. (Anchoring at the full origin rotated R/B/G whenever the
+  // ActiveArea origin was odd — a plausible root of the "writer lies" UW case.)
   int patRows = 2, patCols = 2;
-  if (auto* a = tags.arr(33421); a && a->size() >= 2) { patRows = (int)(*a)[0]; patCols = (int)(*a)[1]; }
+  {
+    bool bad = false;
+    if (auto* a = tags.arr(33421); a && a->size() >= 2) {
+      double r0 = (*a)[0], c0 = (*a)[1];
+      if (!std::isfinite(r0) || !std::isfinite(c0) || r0 < 1 || r0 > 16 || c0 < 1 || c0 > 16) bad = true;
+      else { patRows = (int)r0; patCols = (int)c0; }
+    }
+    if (bad) { result.error = "bad CFARepeatPatternDim"; return result; }
+  }
   std::vector<uint8_t> pattern;
   if (auto it = tags.bytes.find(33422); it != tags.bytes.end()) pattern = it->second;
-  if (pattern.size() < (size_t)(patRows * patCols)) pattern = {0, 1, 1, 2};  // RGGB fallback
-  if (patRows * patCols != (int)pattern.size()) { patRows = 2; patCols = 2; }
-  auto colorAt = [&](int x, int y, int ox, int oy) -> int {
-    int v = pattern[((y + oy) % patRows) * patCols + ((x + ox) % patCols)];
-    return (v >= 0 && v <= 2) ? v : 1;  // R0 G1 B2; others -> G
-  };
+  if (pattern.empty()) {
+    if (auto* a = tags.arr(33422); a) {
+      for (double v : *a) pattern.push_back(std::isfinite(v) ? (uint8_t)std::clamp((int)v, 0, 255) : 1);
+    }
+  }
+  if (pattern.size() < (size_t)(patRows * patCols)) { result.error = "missing/truncated CFAPattern"; return result; }
+  pattern.resize((size_t)patRows * patCols);
   std::vector<uint8_t> planeColor = {0, 1, 2};
   if (auto it = tags.bytes.find(50710); it != tags.bytes.end() && it->second.size() >= 3)
     planeColor = {it->second[0], it->second[1], it->second[2]};
+  else if (auto* a = tags.arr(50710); a && a->size() >= 3)
+    planeColor = {(uint8_t)a->at(0), (uint8_t)a->at(1), (uint8_t)a->at(2)};
+  auto colorAt = [&](int x, int y) -> int {
+    int rawV = pattern[(size_t)((y % patRows) * patCols + (x % patCols))];
+    int v = (rawV >= 0 && rawV < (int)planeColor.size()) ? planeColor[rawV] : rawV;
+    return (v >= 0 && v <= 2) ? v : 1;  // R0 G1 B2; others -> G
+  };
 
   int brdR = 1, brdC = 1;
-  if (auto* a = tags.arr(50713); a && a->size() >= 2) { brdR = (int)(*a)[0]; brdC = (int)(*a)[1]; }
-  std::vector<double> blackVals{0}, whiteVals{65535};
+  if (auto* a = tags.arr(50713); a && a->size() >= 2) {
+    double r0 = (*a)[0], c0 = (*a)[1];
+    if (std::isfinite(r0) && std::isfinite(c0) && r0 >= 1 && r0 <= 16 && c0 >= 1 && c0 <= 16) {
+      brdR = (int)r0; brdC = (int)c0;
+    }
+  }
+  const double defaultWhite = bits == 8 ? 255.0 : 65535.0;
+  std::vector<double> blackVals{0}, whiteVals{defaultWhite};
   if (auto* a = tags.arr(50714); a && !a->empty()) blackVals = *a;
   if (auto* a = tags.arr(50717); a && !a->empty()) whiteVals = *a;
+  for (auto& v : blackVals) if (!std::isfinite(v)) v = 0;
+  for (auto& v : whiteVals) if (!std::isfinite(v)) v = defaultWhite;
   auto levelAt = [&](const std::vector<double>& v, int x, int y) -> double {
     if (v.size() == 1) return v[0];
+    // Per-CFA-position level arrays (count == pattern size) index by pattern coords;
+    // repeat-pattern arrays index by repeat coords. Both in cropped (ActiveArea) space.
+    if (v.size() == pattern.size() && patRows > 0 && patCols > 0) {
+      size_t idx = (size_t)((y % patRows) * patCols + (x % patCols));
+      return idx < v.size() ? v[idx] : v[0];
+    }
     size_t idx = (size_t)(y % std::max(brdR, 1)) * std::max(brdC, 1) + (x % std::max(brdC, 1));
     return idx < v.size() ? v[idx] : v[0];
   };
   // Shifted-to-16-bit heuristic: stored samples far exceed WhiteLevel => effectively 16-bit range.
-  bool shifted = bits == 16 && whiteVals[0] < 65535 && sampleMax > (uint32_t)whiteVals[0] * 2;
+  bool shifted = bits == 16 && whiteVals[0] < 65535 && sampleMax > (uint32_t)std::max(whiteVals[0], 0.0) * 2;
 
-  // --- ActiveArea crop (pattern phase preserved) ---
+  // --- ActiveArea crop (patterns anchored here, per DNG spec) ---
   int aTop = 0, aLeft = 0, aBottom = H, aRight = W;
   if (auto* a = tags.arr(50829); a && a->size() >= 4) {
-    aTop = (int)(*a)[0]; aLeft = (int)(*a)[1]; aBottom = (int)(*a)[2]; aRight = (int)(*a)[3];
-    aTop = std::clamp(aTop, 0, H); aLeft = std::clamp(aLeft, 0, W);
-    aBottom = std::clamp(aBottom, aTop + 1, H); aRight = std::clamp(aRight, aLeft + 1, W);
+    auto safeI = [&](double v, int fallback) {
+      return (std::isfinite(v) && v >= -1000000 && v <= 1000000) ? (int)v : fallback;
+    };
+    if (std::isfinite((*a)[0]) && std::isfinite((*a)[1]) && std::isfinite((*a)[2]) && std::isfinite((*a)[3])) {
+      aTop = safeI((*a)[0], 0); aLeft = safeI((*a)[1], 0);
+      aBottom = safeI((*a)[2], H); aRight = safeI((*a)[3], W);
+      aTop = std::clamp(aTop, 0, std::max(H - 1, 0)); aLeft = std::clamp(aLeft, 0, std::max(W - 1, 0));
+      aBottom = std::clamp(aBottom, aTop + 1, H); aRight = std::clamp(aRight, aLeft + 1, W);
+    }
   }
   int cw = aRight - aLeft, ch = aBottom - aTop;
   std::vector<float> plane((size_t)cw * ch);
   for (int y = 0; y < ch; ++y)
     for (int x = 0; x < cw; ++x) {
       int gx = aLeft + x, gy = aTop + y;
-      double bl = levelAt(blackVals, gx, gy);
-      double wl = shifted ? 65535.0 : levelAt(whiteVals, gx, gy);
+      double bl = levelAt(blackVals, x, y);
+      double wl = shifted ? 65535.0 : levelAt(whiteVals, x, y);
       double v = ((double)samples[(size_t)gy * W + gx] - bl) / std::max(wl - bl, 1.0);
       plane[(size_t)y * cw + x] = (float)std::max(v, 0.0);
     }
@@ -254,10 +364,12 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
   // v0.2.0 misread count-3 as per-position (blue cast); v0.2.1 black-subtraction
   // clamped gains to 1.0 (green cast). Both fixed — verified on real DNG.
   const bool haveNeutral = tags.arr(50728) != nullptr;
+  const std::vector<double>* neutralArr = tags.arr(50728);
   double neutral[3] = {1, 1, 1};
   {
     double sum[3] = {0, 0, 0}; int cnt[3] = {0, 0, 0};
-    if (auto* a = tags.arr(50728)) {
+    if (neutralArr) {
+      auto* a = neutralArr;
       if (a->size() == 3) {
         for (int p = 0; p < 3; ++p) {
           int c = planeColor[p]; if (c < 0 || c > 2) c = p;
@@ -270,6 +382,14 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
           sum[c] += (*a)[i]; cnt[c]++;
         }
         for (int c = 0; c < 3; ++c) if (cnt[c]) neutral[c] = sum[c] / cnt[c];
+      }
+    }
+  }
+  if (haveNeutral) {
+    for (int c = 0; c < 3; ++c) {
+      if (!std::isfinite(neutral[c]) || neutral[c] <= 0) {
+        result.error = "bad AsShotNeutral";
+        return result;
       }
     }
   }
@@ -292,7 +412,7 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
     size_t mc[4] = {0, 0, 0, 0};
     for (int y = 0; y < ch; ++y)
       for (int x = 0; x < cw; ++x) {
-        int k = (((aTop + y) & 1) << 1) | ((aLeft + x) & 1);
+        int k = (((y & 1) << 1) | (x & 1));
         m[k] += plane[(size_t)y * cw + x];
         mc[k]++;
       }
@@ -347,6 +467,17 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
       pattern = fixed;
       cfaCostUsed = (float)bestCost;
       digits(pattern, cfaUsed);
+      // Per-position neutrals were averaged under the declared pattern; recompute
+      // them under the corrected one or WB gains stay attributed to wrong colours.
+      if (neutralArr && neutralArr->size() != 3) {
+        double sum2[3] = {0, 0, 0}; int cnt2[3] = {0, 0, 0};
+        size_t np = std::min(neutralArr->size(), pattern.size());
+        for (size_t i = 0; i < np; ++i) {
+          int c = pattern[i]; if (c < 0 || c > 2) c = 1;
+          sum2[c] += (*neutralArr)[i]; cnt2[c]++;
+        }
+        for (int c = 0; c < 3; ++c) if (cnt2[c]) neutral[c] = sum2[c] / cnt2[c];
+      }
       // Surfaced in the exported debug sidecar (engine.cpp writes it next to the DNG).
     }
   }
@@ -359,7 +490,7 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
   Image3 rgb(cw, ch);
   for (int y = 0; y < ch; ++y)
     for (int x = 0; x < cw; ++x) {
-      int cHere = colorAt(x, y, aLeft, aTop);
+      int cHere = colorAt(x, y);
       float here = plane[(size_t)y * cw + x];
       for (int c = 0; c < 3; ++c) {
         if (c == cHere) { rgb.at(x, y, c) = here; continue; }
@@ -371,13 +502,13 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
         for (int k = 0; k < 4; ++k) {
           int nx = x + dx4[k], ny = y + dy4[k];
           if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue;
-          if (colorAt(nx, ny, aLeft, aTop) == c) { sum += P2(nx, ny); ++cnt; }
+          if (colorAt(nx, ny) == c) { sum += P2(nx, ny); ++cnt; }
         }
         if (cnt == 0) {
           for (int k = 0; k < 4; ++k) {
             int nx = x + dxD[k], ny = y + dyD[k];
             if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue;
-            if (colorAt(nx, ny, aLeft, aTop) == c) { sum += P2(nx, ny); ++cnt; }
+            if (colorAt(nx, ny) == c) { sum += P2(nx, ny); ++cnt; }
           }
         }
         rgb.at(x, y, c) = cnt ? sum / cnt : here;
@@ -450,6 +581,16 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
   if (haveFM1) { FM1c = FM1; haveFM1c = true; } else if (haveCM1) { FM1c = inverse(CM1); haveFM1c = true; }
   if (haveFM2) { FM2c = FM2; haveFM2c = true; } else if (haveCM2) { FM2c = inverse(CM2); haveFM2c = true; }
   if (!haveFM1c) { result.error = "no Forward/ColorMatrix in DNG"; return result; }
+  {
+    auto allFinite = [](const Mat3& m) {
+      for (auto& row : m) for (float v : row) if (!std::isfinite(v)) return false;
+      return true;
+    };
+    if (!allFinite(FM1c) || (haveFM2c && !allFinite(FM2c))) {
+      result.error = "singular/non-finite colour matrix in DNG";
+      return result;
+    }
+  }
   FM1 = FM1c; FM2 = FM2c; haveFM1 = haveFM1c; haveFM2 = haveFM2c;
 
   Mat3 FM = FM1;
@@ -479,6 +620,11 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
   }
   // Debug sidecar (exported with RAW for calibration/diagnosis — see engine.cpp).
   {
+    // Never print inf/nan literally (invalid JSON): sanitize every float field.
+    auto san = [](double v) { return std::isfinite(v) ? v : 0.0; };
+    cfaCostDeclared = std::isfinite(cfaCostDeclared) ? cfaCostDeclared : -1.f;
+    cfaCostUsed = std::isfinite(cfaCostUsed) ? cfaCostUsed : -1.f;
+    cfaGreenRatio = std::isfinite(cfaGreenRatio) ? cfaGreenRatio : 0.f;
     char buf[1280];
     std::snprintf(buf, sizeof(buf),
         "{\"orientation\":%d,\"haveFM1\":%d,\"haveFM2\":%d,\"haveCM1\":%d,\"haveCM2\":%d,"
@@ -488,9 +634,9 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
         "\"cfaDeclared\":\"%s\",\"cfaUsed\":\"%s\",\"cfaCostDeclared\":%.4f,\"cfaCostUsed\":%.4f,\"cfaGreenRatio\":%.4f}",
         (int)tags.get(274,1), haveFM1?1:0, haveFM2?1:0, haveCM1?1:0, haveCM2?1:0,
         (int)tags.get(50778,0), (int)tags.get(50779,0), interpW,
-        neutral[0], neutral[1], neutral[2], gains[0], gains[1], gains[2],
-        levelAt(blackVals,0,0), levelAt(blackVals,1,0), levelAt(blackVals,0,1), levelAt(blackVals,1,1),
-        levelAt(whiteVals,0,0), levelAt(whiteVals,1,0), levelAt(whiteVals,0,1), levelAt(whiteVals,1,1),
+        neutral[0], neutral[1], neutral[2], san(gains[0]), san(gains[1]), san(gains[2]),
+        san(levelAt(blackVals,0,0)), san(levelAt(blackVals,1,0)), san(levelAt(blackVals,0,1)), san(levelAt(blackVals,1,1)),
+        san(levelAt(whiteVals,0,0)), san(levelAt(whiteVals,1,0)), san(levelAt(whiteVals,0,1)), san(levelAt(whiteVals,1,1)),
         shifted?1:0, sampleMax, bits,
         cfaDeclared, cfaUsed, cfaCostDeclared, cfaCostUsed, cfaGreenRatio);
     result.debugJson = buf;

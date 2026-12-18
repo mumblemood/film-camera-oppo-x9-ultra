@@ -30,10 +30,13 @@ bool readFile(const std::string& path, std::vector<uint8_t>& out) {
 }
 
 bool loadF16(const std::string& path, uint32_t res, std::vector<float>& out) {
+  if (res < 2 || res > 256) return false;
   std::vector<uint8_t> b;
   if (!readFile(path, b)) return false;
   size_t need = (size_t)res * res * res * 3 * 2;
-  if (b.size() < need) return false;
+  // Exact size: a larger file means the header res disagrees with the baked res,
+  // which would silently scramble every LUT lookup.
+  if (b.size() != need) return false;
   out.resize((size_t)res * res * res * 3);
   for (size_t i = 0; i < out.size(); ++i) {
     uint16_t h = (uint16_t)(b[i * 2] | (b[i * 2 + 1] << 8));
@@ -44,17 +47,17 @@ bool loadF16(const std::string& path, uint32_t res, std::vector<float>& out) {
 
 bool loadF32(const std::string& path, std::vector<float>& out) {
   std::vector<uint8_t> b;
-  if (!readFile(path, b) || b.size() % 4 != 0) return false;
+  if (!readFile(path, b) || b.empty() || b.size() % 4 != 0) return false;
   out.resize(b.size() / 4);
   std::memcpy(out.data(), b.data(), b.size());
   return true;
 }
 
-// Keep rows whose 3 curve values are all finite (profile arrays may pad with NaN).
+// Keep rows whose x and 3 curve values are all finite (profile arrays may pad with NaN).
 void filterCurveRows(std::vector<float>& rows /*n x4*/) {
   std::vector<float> kept;
   for (size_t i = 0; i + 3 < rows.size(); i += 4) {
-    if (std::isfinite(rows[i + 1]) && std::isfinite(rows[i + 2]) && std::isfinite(rows[i + 3])) {
+    if (std::isfinite(rows[i]) && std::isfinite(rows[i + 1]) && std::isfinite(rows[i + 2]) && std::isfinite(rows[i + 3])) {
       kept.insert(kept.end(), rows.begin() + i, rows.begin() + i + 4);
     }
   }
@@ -93,8 +96,12 @@ bool loadPack(const std::string& dir, Pack& p) {
   if (!loadF32(dir + "/film_layers.f32", p.filmLayers)) return false;
   filterCurveRows(p.filmCurves);
   filterCurveRows(p.filmCurves0);
+  // Row-count cross-checks: the header is authoritative for layers, curves must be usable.
+  if (p.nLayersPts == 0 || p.filmLayers.size() != (size_t)p.nLayersPts * 9) return false;
+  if (p.filmCurves.size() < 8 || p.filmCurves0.size() < 8) return false;
   float gamma = p.f[77];
-  if (gamma != 0.f && gamma != 1.f) {
+  if (!std::isfinite(gamma) || gamma == 0.f) gamma = 1.f;
+  if (gamma != 1.f) {
     for (auto& c : p.filmCurves) { /* divide xs below */ break; }
     for (size_t i = 0; i < p.filmCurves.size(); i += 4) p.filmCurves[i] /= gamma;
     for (size_t i = 0; i < p.filmCurves0.size(); i += 4) p.filmCurves0[i] /= gamma;
@@ -106,6 +113,7 @@ bool loadPack(const std::string& dir, Pack& p) {
     if (!loadF16(dir + "/lut_c.f16", p.resBC, p.lutC)) return false;
     if (!loadF32(dir + "/paper_curves.f32", p.paperCurves)) return false;
     filterCurveRows(p.paperCurves);
+    if (p.paperCurves.size() < 8) return false;
   }
   return true;
 }

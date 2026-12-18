@@ -98,8 +98,8 @@ void interpCurvesInPlace(Image3& img, const std::vector<float>& curves /*n x4*/)
   parallelRows(img.h, fn, &ctx);
 }
 
-void boostHighlights(Image3& img, float boostEv, float boostRange, float protectEv) {
-  if (boostEv <= 0.f) return;
+void boostHighlights(Image3& img, float boostEv, float boostRange, float protectEv, float amountScale = 1.f) {
+  if (boostEv <= 0.f || amountScale <= 0.f) return;
   float maxRaw = 0.f;
   for (float v : img.px) maxRaw = std::max(maxRaw, v);
   if (maxRaw == 0.f) return;
@@ -109,7 +109,7 @@ void boostHighlights(Image3& img, float boostEv, float boostRange, float protect
   float x0 = rawX0 / maxRaw;
   float denom = std::exp(a * (1.f - x0)) - a * (1.f - x0) - 1.f;
   if (denom <= 0.f) return;
-  float k = (std::pow(2.f, boostEv) - 1.f) / denom;
+  float k = (std::pow(2.f, boostEv) - 1.f) / denom * amountScale;
   float scale = k * maxRaw;
   float invMax = 1.f / maxRaw;
   parallelBlocks(img.h, [&](int y0, int y1) {
@@ -127,7 +127,7 @@ void boostHighlights(Image3& img, float boostEv, float boostRange, float protect
 void applyHalation(Image3& img, float pixelSizeUm, const Pack& p, float halationScale) {
   const float* F = p.f;
   if (F[27] < 0.5f) return;  // hal_active
-  boostHighlights(img, F[28], F[29], F[30]);
+  boostHighlights(img, F[28], F[29], F[30], halationScale);
   float sAmount = F[31] * halationScale, sScale = F[32];
   float wS[3] = {F[39], F[40], F[41]};
   float sigmaCore[3], lambdaTail[3];
@@ -230,7 +230,12 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
   if (!neutral && !loadPack(packDir, pack)) return -1;
 
   LinearImage lin = developDngToLinear(dngPath, prm.rotationDegrees);
-  if (!lin.ok) return -4;
+  if (!lin.ok) {
+    // Surface the DNG-level reason (unsupported compression/bits, bad tags) in logcat
+    // instead of discarding it behind a bare rc=-4.
+    std::fprintf(stderr, "filmcamera_engine: DNG develop failed: %s\n", lin.error.c_str());
+    return -4;
+  }
   if (!lin.debugJson.empty()) {
     std::ofstream dbg(outPath + ".debug.json");
     dbg << lin.debugJson;

@@ -161,6 +161,7 @@ void applyGrain(Image3& cmy, float pixelSizeUm, const Pack& pack,
 
   // Sublayer path: apply_grain_to_density_layers
   const int nPts = pack.nLayersPts;
+  if (nPts <= 0 || layers.size() < (size_t)nPts * 9) return;  // corrupt/short pack: no grain, never OOB
   float maxLayers[3][3] = {};  // [sublayer][channel]
   for (int c = 0; c < 3; ++c)
     for (int sl = 0; sl < 3; ++sl) {

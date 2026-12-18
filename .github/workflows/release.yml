@@ -17,8 +17,41 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fail fast on missing signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          missing=""
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then missing="$missing $v"; fi
+          done
+          if [ -n "$missing" ]; then echo "Missing required secrets:$missing" >&2; exit 1; fi
+
+      - name: Tag must match versionName
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          python3 - <<'PYEOF'
+          import re, os, sys
+          tag = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          gradle = open("app/build.gradle.kts").read()
+          vn = re.search(r'versionName = "([^"]+)"', gradle).group(1)
+          def norm(s):
+            head, sep, tail = s.partition("-")
+            parts = [str(int(p)) if p.isdigit() else p for p in head.split(".")]
+            return ".".join(parts) + (sep + tail if sep else "")
+          if norm(tag) != norm(vn):
+            print(f"tag v{tag} != versionName {vn}", file=sys.stderr); sys.exit(1)
+          print(f"tag/version OK: {tag} == {vn}")
+          PYEOF
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -43,16 +76,17 @@ jobs:
           repository: andreavolpato/spektrafilm
           ref: 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc
           path: ref-spektrafilm
+          persist-credentials: false
 
       - name: Install bake runtime deps
-        run: pip install --quiet numpy scipy colour-science scikit-image matplotlib opt-einsum numba OpenImageIO exiv2 Pillow rawpy lensfunpy
+        run: pip install --quiet -r bake/requirements-bake.txt
 
       - name: Restore baked packs cache
         id: packs
         uses: actions/cache@v4
         with:
           path: app/src/main/assets/packs
-          key: film-packs-v4-${{ hashFiles('bake/bake_tables.py', 'bake/validate.py') }}-3bb2c2d2801
+          key: film-packs-v4-${{ hashFiles('bake/bake_tables.py', 'bake/validate.py', 'bake/requirements-bake.txt', 'app/src/main/java/com/filmcamera/domain/Film.kt', '.github/workflows/ci.yml', '.github/workflows/release.yml') }}-3bb2c2d2801
 
       - name: Bake film packs (offline, spec §8.2) + ΔE gate (§13, n=100000)
         if: steps.packs.outputs.cache-hit != 'true'
@@ -97,6 +131,9 @@ jobs:
           python3 bake/validate.py --pack app/src/main/assets/packs/kodak_vision3_500t --film kodak_vision3_500t --print kodak_2383
           python3 bake/validate.py --pack app/src/main/assets/packs/kodak_verita_200d --film kodak_verita_200d --print kodak_2383
 
+      - name: Verify film packs complete
+        run: python3 bake/check_packs.py
+
       - name: Decode signing keystore (from secrets)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -113,6 +150,16 @@ jobs:
           } > keystore.properties
           chmod 600 keystore.properties "$RUNNER_TEMP/release.keystore"
 
+      # Pure-Kotlin core tests (same gate as CI) — see tools/run_core_tests.sh.
+      - name: Core domain tests (JVM)
+        run: |
+          curl --fail -sL -o /tmp/kotlin.zip https://github.com/JetBrains/kotlin/releases/download/v2.2.21/kotlin-compiler-2.2.21.zip
+          unzip -q /tmp/kotlin.zip -d /tmp
+          KOTLINC=/tmp/kotlinc/bin/kotlinc bash tools/run_core_tests.sh
+
+      - name: Lint (release)
+        run: ./gradlew :app:lintRelease --stacktrace
+
       - name: Build signed release APK (arm64-v8a only)
         run: ./gradlew assembleRelease --stacktrace
 
@@ -121,6 +168,16 @@ jobs:
           VERSION=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
           mkdir -p dist
           cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "dist/FilmCamera-${VERSION}-arm64-v8a.apk"
+
+      - name: Verify APK signature
+        run: |
+          APK=$(ls dist/*.apk)
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort | tail -n1)
+          "$APKSIGNER" verify --print-certs "$APK" | head -n 3
+
+      - name: Remove signing key from runner
+        if: always()
+        run: rm -f keystore.properties "$RUNNER_TEMP/release.keystore"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -134,3 +191,4 @@ jobs:
         with:
           files: dist/*.apk
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-rc') }}

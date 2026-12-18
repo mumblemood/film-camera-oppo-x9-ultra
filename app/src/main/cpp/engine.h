@@ -6,7 +6,7 @@ namespace fc {
 
 struct EngineParams {
   float filmEv = 0.f;
-  float appliedAeBiasEv = -0.7f;
+  float appliedAeBiasEv = -0.3f;
   float kDevice = 1.0f;
   float printExposureCompensationEv = 0.f;
   bool autoPrintExposure = true;
