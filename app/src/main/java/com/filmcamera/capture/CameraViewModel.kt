@@ -132,7 +132,12 @@ class CameraViewModel : ViewModel() {
                 _uiState.update { it.copy(rawSupported = false) }
                 return@launch
             }
-            val initial = if (_uiState.value.lens in found) _uiState.value.lens else CameraLens.MAIN
+            // With the teleconverter mounted the other cameras may be covered: start on TELE.
+            val initial = when {
+                tcMounted -> CameraLens.TELE
+                _uiState.value.lens in found -> _uiState.value.lens
+                else -> CameraLens.MAIN
+            }
             openLens(initial, seq = ++switchSeq)
             restoredZoom?.let { z ->
                 _uiState.update { it.copy(zoom = z) }
@@ -289,6 +294,10 @@ class CameraViewModel : ViewModel() {
         if (lens !in _availableLenses.value) {
             return
         }
+        // Teleconverter mounted: it can cover the other cameras, so only TELE is usable.
+        if (_uiState.value.teleconverter && _teleconverterAvailable.value && lens != CameraLens.TELE) {
+            return
+        }
         switchJob?.cancel()
         switchJob = viewModelScope.launch { openLens(lens, seq) }
     }
@@ -373,6 +382,11 @@ class CameraViewModel : ViewModel() {
         }
         return if (teleconverterActive()) Teleconverter.effectiveMm(base) else base
     }
+
+    /** Lenses the selector offers: only TELE while the teleconverter is mounted (it may cover
+     *  the other cameras); every detected lens otherwise. */
+    fun selectableLenses(found: Set<CameraLens>, mounted: Boolean): Set<CameraLens> =
+        if (mounted && _teleconverterAvailable.value && CameraLens.TELE in found) setOf(CameraLens.TELE) else found
 
     /** The lens focal lengths as the lens selector should label them (TELE shows 300mm while
      *  the converter is mounted). */

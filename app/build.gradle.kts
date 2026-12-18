@@ -110,3 +110,11 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
+
+// Oppo Find X9 Ultra fork: own package id so it installs next to the original Film Camera
+// app instead of replacing it (and needs no uninstall when the signing keys differ).
+// Kept in its own block at the end of the file so daily upstream merges don't conflict.
+// The launcher name is overridden in src/debug and src/release res ("Film Camera X9").
+android {
+    defaultConfig { applicationIdSuffix = ".x9ultra" }
+}

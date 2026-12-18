@@ -261,7 +261,7 @@ fun CameraScreen(
                 thumbUri = thumbUri,
                 ev = state.evComp,
                 onEvChanged = viewModel::onEvCompChanged,
-                lenses = lenses,
+                lenses = viewModel.selectableLenses(lenses, state.teleconverter),
                 lens = state.lens,
                 switching = state.isSwitching,
                 lensMm = viewModel.displayLensMm(lensMm, state.teleconverter),
