@@ -67,6 +67,9 @@ data class CameraUiState(
     val focusState: Int = 0,
     /** Active rear lens (main / ultra-wide / tele). */
     val lens: CameraLens = CameraLens.MAIN,
+    /** Optional clip-on teleconverter mounted on the TELE lens (see [Teleconverter]).
+     *  Only takes effect while [lens] is TELE on a phone whose tele the converter fits. */
+    val teleconverter: Boolean = false,
     /** Viewfinder grid overlay (off / thirds / golden / 4x4 / crosshair). */
     val grid: GridType = GridType.OFF,
     /** Aspect ratio (w/h) of the active sensor's full readout, e.g. 4/3 or 3/4. */

@@ -12,6 +12,7 @@ import com.filmcamera.domain.Exposure
 import com.filmcamera.domain.Film
 import com.filmcamera.domain.FlashMode
 import com.filmcamera.domain.GridType
+import com.filmcamera.domain.Teleconverter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -42,6 +43,11 @@ class CameraViewModel : ViewModel() {
 
     private val _lensMm = MutableStateFlow<Map<CameraLens, Int>>(emptyMap())
     val lensMm: StateFlow<Map<CameraLens, Int>> = _lensMm.asStateFlow()
+
+    /** True when this phone's TELE lens fits the optional teleconverter (Find X9 Ultra 70mm).
+     *  False on every other phone (e.g. vivo X200 Pro), so nothing changes there. */
+    private val _teleconverterAvailable = MutableStateFlow(false)
+    val teleconverterAvailable: StateFlow<Boolean> = _teleconverterAvailable.asStateFlow()
 
     /** Device tilt degrees provider (set by MainActivity from its OrientationEventListener). */
     var deviceDegreesProvider: () -> Int = { 0 }
@@ -118,11 +124,20 @@ class CameraViewModel : ViewModel() {
             }
             _lensMm.value = mm
             _availableLenses.value = found
+            val tcOk = Teleconverter.supports(mm[CameraLens.TELE])
+            _teleconverterAvailable.value = tcOk
+            val tcMounted = tcOk && runCatching { Prefs.teleconverter }.getOrDefault(false)
+            _uiState.update { it.copy(teleconverter = tcMounted) }
             if (found.isEmpty()) {
                 _uiState.update { it.copy(rawSupported = false) }
                 return@launch
             }
-            val initial = if (_uiState.value.lens in found) _uiState.value.lens else CameraLens.MAIN
+            // With the teleconverter mounted the other cameras may be covered: start on TELE.
+            val initial = when {
+                tcMounted -> CameraLens.TELE
+                _uiState.value.lens in found -> _uiState.value.lens
+                else -> CameraLens.MAIN
+            }
             openLens(initial, seq = ++switchSeq)
             restoredZoom?.let { z ->
                 _uiState.update { it.copy(zoom = z) }
@@ -243,6 +258,7 @@ class CameraViewModel : ViewModel() {
                 val ok2 = withContext(Dispatchers.IO) { runCatching { ctl.openLens(main) }.getOrDefault(false) }
                 if (ok2) {
                     boundLens = CameraLens.MAIN
+                    controller?.extraOrientation = 0
                     lensZoomBase = (info.focalMm / (specs[CameraLens.MAIN]?.focalMm ?: 23f)).coerceAtLeast(0.1f)
                     _uiState.update { it.copy(lens = CameraLens.MAIN, isSwitching = false) }
                     applyBiasAndZoom()
@@ -254,6 +270,7 @@ class CameraViewModel : ViewModel() {
             return
         }
         initialOpenFailed = false
+        syncTeleconverter()
         runCatching { if (Prefs.saveState) Prefs.sessionLens = lens.name }
         applyBiasAndZoom()
         // First-frame callback clears isSwitching; backstop clears it anyway.
@@ -275,6 +292,10 @@ class CameraViewModel : ViewModel() {
             return
         }
         if (lens !in _availableLenses.value) {
+            return
+        }
+        // Teleconverter mounted: it can cover the other cameras, so only TELE is usable.
+        if (_uiState.value.teleconverter && _teleconverterAvailable.value && lens != CameraLens.TELE) {
             return
         }
         switchJob?.cancel()
@@ -326,7 +347,57 @@ class CameraViewModel : ViewModel() {
     fun focusAtDisplay(fx: Float, fy: Float) {
         _uiState.update { it.copy(focusPoint = fx.coerceIn(0f, 1f) to fy.coerceIn(0f, 1f), focusState = 0) }
         val cw = Exposure.displayRotationCw(_uiState.value.sensorRotationDegrees, deviceDegreesProvider())
-        controller?.focusAtDisplay(fx, fy, cw)
+        // The viewfinder is shown turned 180° behind the teleconverter: map the tap back.
+        if (teleconverterActive()) controller?.focusAtDisplay(1f - fx, 1f - fy, cw)
+        else controller?.focusAtDisplay(fx, fy, cw)
+    }
+
+    /** True while the teleconverter is mounted AND the lens it sits on (TELE) is in use. */
+    fun teleconverterActive(): Boolean {
+        val st = _uiState.value
+        return st.teleconverter && st.lens == CameraLens.TELE && boundLens == CameraLens.TELE &&
+            _teleconverterAvailable.value
+    }
+
+    /** Mount/unmount the optional teleconverter (remembered across launches). */
+    fun setTeleconverter(on: Boolean) {
+        if (on && !_teleconverterAvailable.value) return
+        _uiState.update { it.copy(teleconverter = on, focusPoint = null) }
+        runCatching { Prefs.teleconverter = on }
+        // The converter sits on the tele: mounting it from another lens switches there.
+        if (on && (_uiState.value.lens != CameraLens.TELE || boundLens != CameraLens.TELE)) {
+            switchLens(CameraLens.TELE)
+        } else {
+            syncTeleconverter()
+        }
+    }
+
+    private fun syncTeleconverter() {
+        controller?.extraOrientation = if (teleconverterActive()) Teleconverter.OPTIC_ROTATION_DEG else 0
+    }
+
+    /** 35mm-equivalent focal length of the lens a shot is taken with right now (no pinch). */
+    fun captureLensMm(): Int {
+        val lens = _uiState.value.lens
+        val base = _lensMm.value[lens] ?: when (lens) {
+            CameraLens.ULTRA_WIDE -> 15
+            CameraLens.TELE -> 85
+            CameraLens.TELE2 -> 230
+            else -> 23
+        }
+        return if (teleconverterActive()) Teleconverter.effectiveMm(base) else base
+    }
+
+    /** Lenses the selector offers: only TELE while the teleconverter is mounted (it may cover
+     *  the other cameras); every detected lens otherwise. */
+    fun selectableLenses(found: Set<CameraLens>, mounted: Boolean): Set<CameraLens> =
+        if (mounted && _teleconverterAvailable.value && CameraLens.TELE in found) setOf(CameraLens.TELE) else found
+
+    /** The lens focal lengths as the lens selector should label them (TELE shows 300mm while
+     *  the converter is mounted). */
+    fun displayLensMm(mm: Map<CameraLens, Int>, mounted: Boolean): Map<CameraLens, Int> {
+        val tele = mm[CameraLens.TELE] ?: return mm
+        return if (mounted && _teleconverterAvailable.value) mm + (CameraLens.TELE to Teleconverter.effectiveMm(tele)) else mm
     }
 
     /** Pinch gesture factor (multiplicative). */

@@ -7,6 +7,7 @@ import com.filmcamera.domain.Film
 import com.filmcamera.domain.FilmPath
 import com.filmcamera.domain.FrameFit
 import com.filmcamera.domain.Stage
+import com.filmcamera.domain.Teleconverter
 import com.filmcamera.domain.stageLabel
 import kotlin.math.abs
 import kotlin.system.exitProcess
@@ -117,6 +118,12 @@ fun main() {
     check("snap flat keeps prev", Exposure.snapOrientationDegrees(-1, 90) == 90)
     check("snap 350 -> 0", Exposure.snapOrientationDegrees(350, 0) == 0)
     check("display rotation cw (sensor+device)", Exposure.displayRotationCw(90, 0) == 90 && Exposure.displayRotationCw(90, 90) == 180 && Exposure.displayRotationCw(90, 270) == 0)
+    // --- Optional Hasselblad teleconverter (Oppo Find X9 Ultra, 70mm tele x4.28) ---
+    check("tc 70mm -> 300mm", Teleconverter.effectiveMm(70) == 300)
+    check("tc offered for 70mm tele", Teleconverter.supports(70))
+    check("tc not offered for vivo 85mm tele", !Teleconverter.supports(85))
+    check("tc not offered without tele", !Teleconverter.supports(null))
+    check("tc rotates 180", Teleconverter.correctedRotationCw(90) == 270 && Teleconverter.correctedRotationCw(270) == 90 && Teleconverter.correctedRotationCw(0) == 180)
 
     println(if (failures == 0) "\nALL PASS" else "\n$failures FAILURES")
     exitProcess(if (failures == 0) 0 else 1)
