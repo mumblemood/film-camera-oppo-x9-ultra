@@ -125,6 +125,8 @@ object MediaSaver {
         zoomRatio: Float = 1f,
         evCompensationEv: Float = 0f,
         jpegQuality: Int = 95,
+        /** EXIF lens model; null = "<lensMm>mm" (teleconverter shots name the converter). */
+        lensModel: String? = null,
     ): Uri {
         val img = readRgbFile(rgbFile)
         val bmp = toBitmap(img)
@@ -157,7 +159,8 @@ object MediaSaver {
             if (lensMm > 0) {
                 val effMm = kotlin.math.round(lensMm * zoomRatio).toInt().coerceAtLeast(1)
                 exif.setAttribute(ExifInterface.TAG_LENS_MAKE, "FilmCamera")
-                exif.setAttribute(ExifInterface.TAG_LENS_MODEL, "${lensMm}mm")
+                exif.setAttribute(ExifInterface.TAG_LENS_MODEL, lensModel ?: "${lensMm}mm")
+                exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, effMm.toString())
                 exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "$effMm/1")
             }
             val evNum = kotlin.math.round(evCompensationEv * 100f).toInt()

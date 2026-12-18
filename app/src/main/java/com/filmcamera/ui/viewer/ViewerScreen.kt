@@ -338,7 +338,7 @@ fun ViewerScreen(
                             // image lands rotated 90° away and can't be compared.
                             val rotationCw = runCatching {
                                 val j = org.json.JSONObject(File(dngPath.replace(".dng", ".json")).readText())
-                                Exposure.displayRotationCw(j.optInt("sensorRotation", 90), j.optInt("rotation", 0))
+                                com.filmcamera.capture.DngCapture.sidecarRotationCw(j)
                             }.getOrDefault(-1)
                             val ok = NativeFilmEngine(context).developNeutral(
                                 File(dngPath), out,

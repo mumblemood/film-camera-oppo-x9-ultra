@@ -104,6 +104,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                     lensMm = sidecar?.optInt("lensMm", 0) ?: 0,
                     zoomRatio = sidecar?.optDouble("zoomRatio", 1.0)?.toFloat() ?: 1f,
                     evCompensationEv = sceneEv,
+                    lensModel = sidecar?.optString("lensModel", "")?.takeIf { it.isNotEmpty() },
                 )
             }
             Prefs.init(applicationContext)

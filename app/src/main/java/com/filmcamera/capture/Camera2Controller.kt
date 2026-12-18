@@ -478,6 +478,10 @@ class Camera2Controller(
         handler.postDelayed({ finish(false, "timeout") }, 3000)
     }
 
+    /** Extra clockwise rotation (0/90/180/270) recorded in the DNG orientation tag, on top of
+     *  SENSOR_ORIENTATION. 180 while a teleconverter that inverts the image is mounted. */
+    @Volatile var extraOrientation: Int = 0
+
     /** Capture one RAW frame to [file] via DngCreator. Returns true on success. */
     suspend fun captureRaw(file: File): Boolean {
         val info = current ?: return false
@@ -500,7 +504,8 @@ class Camera2Controller(
         b.set(CaptureRequest.FLASH_MODE,
             if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
         b.set(CaptureRequest.SCALER_CROP_REGION, cropRectFor(info, zoomRatio))
-        b.set(CaptureRequest.JPEG_ORIENTATION, info.sensorRotation)
+        // DNG orientation tag; extraOrientation adds e.g. a teleconverter's 180° optics.
+        b.set(CaptureRequest.JPEG_ORIENTATION, (info.sensorRotation + extraOrientation) % 360)
         val cb = object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: android.hardware.camera2.TotalCaptureResult) {
                 if (!resultDeferred.isCompleted) resultDeferred.complete(result)

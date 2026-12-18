@@ -290,6 +290,7 @@ class MainActivity : ComponentActivity() {
                         viewModel.markCaptureStarted()
                         try {
                             val rotation = lastSnapOrientation
+                            val tcActive = viewModel.teleconverterActive()
                             val raw = DngCapture.takeRaw(
                                 applicationContext,
                                 viewModel::captureRaw,
@@ -302,12 +303,9 @@ class MainActivity : ComponentActivity() {
                                 state.sensorRotationDegrees,
                                 lens = state.lens.name,
                                 zoomRatio = viewModel.currentZoomRatio(),
-                                lensMm = viewModel.lensMm.value[state.lens] ?: when (state.lens) {
-                                    com.filmcamera.domain.CameraLens.ULTRA_WIDE -> 15
-                                    com.filmcamera.domain.CameraLens.TELE -> 85
-                                    com.filmcamera.domain.CameraLens.TELE2 -> 230
-                                    else -> 23
-                                },
+                                lensMm = viewModel.captureLensMm(),
+                                opticRotation = if (tcActive) com.filmcamera.domain.Teleconverter.OPTIC_ROTATION_DEG else 0,
+                                lensModel = if (tcActive) viewModel.lensMm.value[state.lens]?.let { "${viewModel.captureLensMm()}mm Hasselblad Teleconverter (${it}mm x4.28)" } else null,
                             )
                             DevelopWorker.enqueue(
                                 applicationContext, raw.file, state.film, raw.frame, Prefs.gamut, Prefs.keepDng,
@@ -315,7 +313,8 @@ class MainActivity : ComponentActivity() {
                                 appliedBiasEv = state.appliedAeBiasEv,
                                 exportDng = Prefs.exportDng,
                                 filmEv = com.filmcamera.domain.Exposure.DEFAULT_DEVELOP_EV,  // baseline only; wheel EV already applied by camera (no double-count)
-                                rotationCw = com.filmcamera.domain.Exposure.displayRotationCw(state.sensorRotationDegrees, rotation),
+                                rotationCw = com.filmcamera.domain.Exposure.displayRotationCw(state.sensorRotationDegrees, rotation)
+                                    .let { if (tcActive) com.filmcamera.domain.Teleconverter.correctedRotationCw(it) else it },
                                 sceneEv = state.evComp,  // wheel EV keys auto print-exposure compensation in the engine
                             )
                         } catch (e: Exception) {
@@ -352,11 +351,7 @@ class MainActivity : ComponentActivity() {
                     }.getOrDefault(0f)
                     val rotationCw = if (rotationOverride >= 0) rotationOverride else runCatching {
                         val sidecar = java.io.File(dngPath.replace(".dng", ".json"))
-                        val j = org.json.JSONObject(sidecar.readText())
-                        com.filmcamera.domain.Exposure.displayRotationCw(
-                            j.optInt("sensorRotation", 90),
-                            j.optInt("rotation", 0),
-                        )
+                        DngCapture.sidecarRotationCw(org.json.JSONObject(sidecar.readText()))
                     }.getOrDefault(-1)
                     DevelopWorker.enqueue(
                         applicationContext, java.io.File(dngPath), film, frame, gamutInt, Prefs.keepDng,

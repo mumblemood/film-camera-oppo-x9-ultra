@@ -8,6 +8,9 @@
     <string name="settings">Settings</string>
     <string name="ev_control">Exposure compensation. Tap to expand the ruler, drag to change, double-tap to reset.</string>
     <string name="lens_control">Choose camera lens</string>
+    <string name="teleconverter_label">TC 300</string>
+    <string name="teleconverter_on">Hasselblad teleconverter mounted (300mm). Tap to remove.</string>
+    <string name="teleconverter_off">Hasselblad teleconverter not mounted. Tap if it is attached.</string>
     <string name="film_info">Film info</string>
     <string name="film_label">Film</string>
     <string name="iso_format">ISO %1$d</string>

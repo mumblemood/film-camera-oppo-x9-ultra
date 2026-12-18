@@ -57,6 +57,10 @@ object DngCapture {
         lens: String = "MAIN",
         zoomRatio: Float = 1f,
         lensMm: Int = 0,
+        /** Extra CW rotation from add-on optics (teleconverter: 180), 0 = none. */
+        opticRotation: Int = 0,
+        /** EXIF lens model override (e.g. "300mm Hasselblad Teleconverter (70mm x4.28)"); null = "<lensMm>mm". */
+        lensModel: String? = null,
     ): RawCapture {
         // App-private DNG store: files/dng/<filmId>/frame_####.dng (+ sidecar).
         // Never overwrite an existing frame: the prefs counter has produced the same number
@@ -74,6 +78,7 @@ object DngCapture {
         val ok = capture(dng)
         if (!ok) throw java.io.IOException("RAW capture failed")
         // Sidecar (best-effort; DNG itself is the contract).
+        val lensModelJson = if (lensModel != null) ",\"lensModel\":" + org.json.JSONObject.quote(lensModel) else ""
         runCatching {
             sidecar.writeText(
                 """
@@ -81,10 +86,21 @@ object DngCapture {
                  "appliedAeBiasEv":$appliedAeBiasEv,
                  "evCompensationEv":$evCompensationEv,"zoom":$zoom,
                  "zoomRatio":$zoomRatio,"lensMm":$lensMm,"sensorRotation":$sensorRotation,
+                 "opticRotation":$opticRotation$lensModelJson,
                  "timestampEpochMs":${System.currentTimeMillis()},"rotation":$rotation}
                 """.trimIndent()
             )
         }
         return RawCapture(dng, frame)
+    }
+
+    /** Display rotation (CW) recorded for a frame in its sidecar: sensor + device tilt, plus
+     *  any add-on optics rotation (teleconverter). Older sidecars have no opticRotation (0). */
+    fun sidecarRotationCw(j: org.json.JSONObject): Int {
+        val base = com.filmcamera.domain.Exposure.displayRotationCw(
+            j.optInt("sensorRotation", 90),
+            j.optInt("rotation", 0),
+        )
+        return ((base + j.optInt("opticRotation", 0)) % 360 + 360) % 360
     }
 }

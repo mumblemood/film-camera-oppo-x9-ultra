@@ -131,6 +131,10 @@ fun CameraScreen(
     val state by viewModel.uiState.collectAsState()
     val lenses by viewModel.availableLenses.collectAsState()
     val lensMm by viewModel.lensMm.collectAsState()
+    val tcAvailable by viewModel.teleconverterAvailable.collectAsState()
+    // Optional teleconverter on the tele lens: its optics flip the frame, so the viewfinder
+    // is turned 180° to show it upright. Never true on phones the converter doesn't fit.
+    val tcActive = tcAvailable && state.teleconverter && state.lens == CameraLens.TELE
     var blinkTick by remember { mutableIntStateOf(0) }
     val blinkAlpha = remember { Animatable(0f) }
     // Auto-clear the reticle shortly after focus locks/fails (iOS-like fade-out).
@@ -201,6 +205,9 @@ fun CameraScreen(
                                 viewModel.focusAtDisplay(fx, fy)
                             }
                         }
+                        // After pointerInput: taps stay in display space (the ViewModel maps
+                        // them through the 180° turn for focus metering).
+                        .graphicsLayer { rotationZ = if (tcActive) 180f else 0f }
 
                 )
                 GridOverlay(state.grid)
@@ -225,6 +232,14 @@ fun CameraScreen(
                     tint = if (state.grid != GridType.OFF) Color(state.film.accentArgb) else Color.White,
                     modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
                 )
+                if (tcAvailable && state.lens == CameraLens.TELE) {
+                    TeleconverterChip(
+                        mounted = state.teleconverter,
+                        accent = Color(state.film.accentArgb),
+                        onToggle = { viewModel.setTeleconverter(!state.teleconverter) },
+                        modifier = Modifier.align(Alignment.TopCenter).padding(12.dp),
+                    )
+                }
                 GlassIconButton(
                     onClick = { viewModel.setFlashOn(state.flash != FlashMode.On) },
                     icon = DockIcon.FLASH,
@@ -249,7 +264,7 @@ fun CameraScreen(
                 lenses = lenses,
                 lens = state.lens,
                 switching = state.isSwitching,
-                lensMm = lensMm,
+                lensMm = viewModel.displayLensMm(lensMm, state.teleconverter),
                 onLensSelected = { lens ->
                     viewModel.switchLens(lens)
                 },
@@ -619,6 +634,38 @@ private fun GlassIconButton(
             },
             tint = tint,
             modifier = Modifier.size(22.dp),
+        )
+    }
+}
+
+/** Toggle for the optional Hasselblad teleconverter (Find X9 Ultra kit) on the 70mm tele.
+ *  Mounted: the tele shoots as 300mm (label, EXIF) and frames are turned upright. */
+@Composable
+private fun TeleconverterChip(
+    mounted: Boolean,
+    accent: Color,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val desc = stringResource(if (mounted) R.string.teleconverter_on else R.string.teleconverter_off)
+    Box(
+        modifier = modifier
+            .height(48.dp)
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFF1C1C1E).copy(alpha = 0.85f))
+            .border(1.dp, if (mounted) accent.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.12f), RoundedCornerShape(50))
+            .clickable(onClick = onToggle)
+            .semantics { contentDescription = desc }
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = stringResource(R.string.teleconverter_label),
+            color = if (mounted) accent else Color.White.copy(alpha = 0.55f),
+            fontSize = 13.sp,
+            style = FilmTokens.DataTextStyle,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
