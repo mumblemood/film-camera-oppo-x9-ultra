@@ -191,7 +191,8 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
     /** Neutral (no-film) render for Viewer Compare (§11.4 S4): plain develop of the same DNG. */
     suspend fun developNeutral(dngFile: File, outFile: File, gamut: OutputGamut, appliedAeBiasEv: Float, rotationDegrees: Int = -1): Boolean {
         if (!loaded) return false
-        val rc = withContext(Dispatchers.Default) {
+        val rc = try {
+            withContext(Dispatchers.Default) {
             nativeDevelop(
                 dngFile.absolutePath, outFile.absolutePath, "__neutral__", null,
                 0f, if (appliedAeBiasEv.isFinite()) appliedAeBiasEv else com.filmcamera.domain.Exposure.AE_BIAS_EV, 1.0f,
@@ -200,6 +201,11 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
                 1f, 1f, 1f, 1f, 1f, 1f, 1f, true,
                 1f, 1f, 1f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0, 1f, 0f,
             )
+            }
+        } catch (e: Throwable) {
+            // LinkageError etc. must degrade to "no neutral" — never crash the Viewer.
+            android.util.Log.w("NativeFilmEngine", "neutral develop unavailable", e)
+            return false
         }
         return rc == 0 && outFile.exists()
     }

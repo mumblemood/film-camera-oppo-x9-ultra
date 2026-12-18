@@ -166,16 +166,21 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         val debugJson = File(tmpRgb.absolutePath + ".debug.json")
         val engine = NativeFilmEngine(applicationContext)
 
+        // Promote to foreground BEFORE acquiring the serial gate: expedited jobs
+        // must call setForegroundAsync promptly (system FGS-start timeout ~5s),
+        // while a predecessor develop can hold the gate for tens of seconds.
+        // Promoting inside the lock let queued jobs die silently on timeout.
+        try {
+            setForegroundAsync(getForegroundInfo())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "foreground promotion unavailable", e)
+        }
+
         // Serialise develops within this process without chain dependencies.
         return serialGate.withLock {
             try {
-                try {
-                    setForegroundAsync(getForegroundInfo())
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(LOG_TAG, "foreground promotion unavailable", e)
-                }
                 setProgress(workDataOf(KEY_PROGRESS to 0f))
                 val result = coroutineScope {
                     val job = async(Dispatchers.Default) {
@@ -295,6 +300,13 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 fail(e.message ?: "engine not baked")
             } catch (e: Exception) {
                 tmpRgb.delete(); debugJson.delete()
+                fail(e.message ?: e.javaClass.simpleName)
+            } catch (e: Throwable) {
+                // Errors (LinkageError from a native signature mismatch, OOM, ...)
+                // are not Exceptions: without this catch they escape doWork with
+                // no failure recorded — the job just vanishes from Roll.
+                tmpRgb.delete(); debugJson.delete()
+                Log.e(LOG_TAG, "develop died with ${e.javaClass.simpleName}", e)
                 fail(e.message ?: e.javaClass.simpleName)
             }
         }

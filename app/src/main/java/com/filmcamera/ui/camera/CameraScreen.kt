@@ -989,10 +989,7 @@ private fun FilmInfoContent(film: Film) {
         Film.VISION3_200T, Film.VERITA_200D -> 1
         else -> 2
     }
-    Column(
-        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 8.dp),
-    ) {
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
         Text(film.label, style = MaterialTheme.typography.titleLarge.copy(fontFamily = FilmTokens.displayFont()),
             color = FilmTokens.OnSurface)
         Box(modifier = Modifier.padding(top = 4.dp).width(48.dp).height(3.dp)
