@@ -319,6 +319,8 @@ class MainActivity : ComponentActivity() {
                 }
 
                 var succeededCount by remember { mutableIntStateOf(0) }
+                var seenFailedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+                var failedSeenInit by remember { mutableStateOf(false) }
                 LaunchedEffect(dest) {
                     // Returning to Camera: refresh the dock thumbnail (the newest
                     // photo may have been deleted from Roll/Viewer meanwhile).
@@ -328,6 +330,23 @@ class MainActivity : ComponentActivity() {
                 }
 
                 LaunchedEffect(workInfos) {
+                    // Surface failures that happen before doWork can record them
+                    // (system-cancelled/pre-start failures leave no FailedJob record):
+                    // toast the recorded error once per new failed job.
+                    val failedNow = workInfos.filter { it.state == WorkInfo.State.FAILED }
+                    if (!failedSeenInit) {
+                        seenFailedIds = failedNow.map { it.id.toString() }.toSet()
+                        failedSeenInit = true
+                    } else {
+                        val fresh = failedNow.filter { it.id.toString() !in seenFailedIds }
+                        if (fresh.isNotEmpty()) {
+                            seenFailedIds = seenFailedIds + fresh.map { it.id.toString() }
+                            fresh.forEach { info ->
+                                val reason = info.outputData.getString(DevelopWorker.KEY_ERROR) ?: "unknown error"
+                                Toast.makeText(applicationContext, "Develop failed: $reason", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
                     // Refresh thumbnail only when the number of succeeded jobs actually
                     // increases (any historical success used to retrigger a full scan on
                     // every progress emission).

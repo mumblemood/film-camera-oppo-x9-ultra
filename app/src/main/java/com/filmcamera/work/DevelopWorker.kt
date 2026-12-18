@@ -7,7 +7,6 @@ import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
@@ -433,7 +432,6 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
             )
             val req = OneTimeWorkRequestBuilder<DevelopWorker>()
                 .setInputData(data)
-                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .addTag(TAG)
                 // WorkInfo does not expose inputData; the frame tag lets the UI order
                 // pending tiles by shot order and label each loading thumbnail.
@@ -442,7 +440,25 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 .build()
             // Independent request (NOT a unique-work chain): execution is serialised by
             // serialGate in the worker, so one failure cannot cascade-cancel the queue.
-            WorkManager.getInstance(context).enqueue(req)
+            // Deliberately NOT expedited: expedited jobs are promoted via
+            // getForegroundInfo() BEFORE doWork runs, and a failure there (FGS type/
+            // quota/start restrictions) kills the job before any of our code can
+            // record it — develop silently vanished on device. Plain enqueue +
+            // best-effort setForegroundAsync inside doWork (caught) is the safe path.
+            val op = WorkManager.getInstance(context).enqueue(req)
+            op.result.addListener(
+                {
+                    runCatching { op.result.get() }.onFailure { e ->
+                        Log.e(LOG_TAG, "develop enqueue failed", e)
+                        runCatching {
+                            android.widget.Toast.makeText(
+                                context, "Develop failed to start: ${e.message}", android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                },
+                androidx.core.content.ContextCompat.getMainExecutor(context),
+            )
         }
     }
 }
