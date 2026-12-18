@@ -232,14 +232,6 @@ fun CameraScreen(
                     tint = if (state.grid != GridType.OFF) Color(state.film.accentArgb) else Color.White,
                     modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
                 )
-                if (tcAvailable && state.lens == CameraLens.TELE) {
-                    TeleconverterChip(
-                        mounted = state.teleconverter,
-                        accent = Color(state.film.accentArgb),
-                        onToggle = { viewModel.setTeleconverter(!state.teleconverter) },
-                        modifier = Modifier.align(Alignment.TopCenter).padding(12.dp),
-                    )
-                }
                 GlassIconButton(
                     onClick = { viewModel.setFlashOn(state.flash != FlashMode.On) },
                     icon = DockIcon.FLASH,
@@ -268,6 +260,9 @@ fun CameraScreen(
                 onLensSelected = { lens ->
                     viewModel.switchLens(lens)
                 },
+                tcAvailable = tcAvailable,
+                tcMounted = state.teleconverter,
+                onToggleTc = { viewModel.setTeleconverter(!state.teleconverter) },
             )
             }
         }
@@ -361,6 +356,9 @@ private fun BottomDock(
     switching: Boolean,
     lensMm: Map<CameraLens, Int>,
     onLensSelected: (CameraLens) -> Unit,
+    tcAvailable: Boolean = false,
+    tcMounted: Boolean = false,
+    onToggleTc: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -377,7 +375,8 @@ private fun BottomDock(
     // Lens segments shrink gracefully on narrow/high-density screens so the
     // capsule + EV chip + settings always fit the row (never clipped).
     val screenWdp = LocalConfiguration.current.screenWidthDp.dp
-    val lensCount = lenses.size.coerceAtLeast(1)
+    // +1 segment for the teleconverter toggle on phones it fits (Find X9 Ultra only).
+    val lensCount = (lenses.size + if (tcAvailable) 1 else 0).coerceAtLeast(1)
     val lensSegW = ((screenWdp - 40.dp - 56.dp - 24.dp - 8.dp - 64.dp) / lensCount)
         .coerceIn(44.dp, 52.dp)
     val evChipW = (screenWdp - 40.dp - (lensSegW * lensCount + 8.dp) - 56.dp - 24.dp)
@@ -447,6 +446,9 @@ private fun BottomDock(
                 hapticsOn = hapticsOn,
                 onLensSelected = onLensSelected,
                 description = lensDesc,
+                tcAvailable = tcAvailable,
+                tcMounted = tcMounted,
+                onToggleTc = onToggleTc,
             )
             GlassIconButton(
                 onClick = onOpenSettings,
@@ -638,38 +640,6 @@ private fun GlassIconButton(
     }
 }
 
-/** Toggle for the optional Hasselblad teleconverter (Find X9 Ultra kit) on the 70mm tele.
- *  Mounted: the tele shoots as 300mm (label, EXIF) and frames are turned upright. */
-@Composable
-private fun TeleconverterChip(
-    mounted: Boolean,
-    accent: Color,
-    onToggle: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val desc = stringResource(if (mounted) R.string.teleconverter_on else R.string.teleconverter_off)
-    Box(
-        modifier = modifier
-            .height(48.dp)
-            .clip(RoundedCornerShape(50))
-            .background(Color(0xFF1C1C1E).copy(alpha = 0.85f))
-            .border(1.dp, if (mounted) accent.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.12f), RoundedCornerShape(50))
-            .clickable(onClick = onToggle)
-            .semantics { contentDescription = desc }
-            .padding(horizontal = 16.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = stringResource(R.string.teleconverter_label),
-            color = if (mounted) accent else Color.White.copy(alpha = 0.55f),
-            fontSize = 13.sp,
-            style = FilmTokens.DataTextStyle,
-            maxLines = 1,
-            softWrap = false,
-        )
-    }
-}
-
 /** One glass capsule; single outer border, sliding selected pill inset 3dp (concentric), sorted ascending.
  *  Fixed geometry: every segment is segW wide and every label is always "<mm>mm" at one
  *  size, so selecting a lens never resizes the capsule (or the flex-weighted EV chip beside it).
@@ -686,10 +656,17 @@ private fun LensCapsule(
     hapticsOn: Boolean,
     onLensSelected: (CameraLens) -> Unit,
     description: String,
+    /** Show a trailing "TC" segment toggling the optional teleconverter (Find X9 Ultra). */
+    tcAvailable: Boolean = false,
+    tcMounted: Boolean = false,
+    onToggleTc: () -> Unit = {},
 ) {
     val haptic = LocalHapticFeedback.current
+    val tcOnDesc = stringResource(R.string.teleconverter_on)
+    val tcOffDesc = stringResource(R.string.teleconverter_off)
     val ordered = lenses.sortedBy { l -> lensMm[l] ?: when (l) { CameraLens.MAIN -> 23; CameraLens.ULTRA_WIDE -> 15; CameraLens.TELE -> 85; CameraLens.TELE2 -> 230 } }
     val selectedIdx = ordered.indexOf(lens).coerceAtLeast(0)
+    val segCount = ordered.size + if (tcAvailable) 1 else 0
     fun mmOf(l: CameraLens): Int = lensMm[l] ?: when (l) {
         CameraLens.MAIN -> 23; CameraLens.ULTRA_WIDE -> 15; CameraLens.TELE -> 85; CameraLens.TELE2 -> 230
     }
@@ -702,7 +679,7 @@ private fun LensCapsule(
     )
     Box(
         modifier = Modifier
-            .width(segW * ordered.size + 8.dp)
+            .width(segW * segCount + 8.dp)
             .height(56.dp)
             .clip(RoundedCornerShape(50))
             .background(Color(0xFF1C1C1E).copy(alpha = 0.85f))
@@ -740,6 +717,33 @@ private fun LensCapsule(
                     Text(
                         text = "${mm}mm",
                         color = if (selected) accent else inactive,
+                        fontSize = 13.sp,
+                        style = FilmTokens.DataTextStyle,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+            if (tcAvailable) {
+                // Teleconverter toggle: mounted = accent ring + accent label; the TELE pill
+                // then reads 300mm and is the only lens offered.
+                Box(
+                    modifier = Modifier
+                        .width(segW)
+                        .height(56.dp)
+                        .padding(vertical = 4.dp)
+                        .clip(RoundedCornerShape(50))
+                        .border(1.dp, if (tcMounted) accent.copy(alpha = 0.7f) else Color.Transparent, RoundedCornerShape(50))
+                        .clickable(enabled = enabled) {
+                            if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleTc()
+                        }
+                        .semantics { contentDescription = if (tcMounted) tcOnDesc else tcOffDesc },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "TC",
+                        color = if (tcMounted) accent else inactive,
                         fontSize = 13.sp,
                         style = FilmTokens.DataTextStyle,
                         maxLines = 1,

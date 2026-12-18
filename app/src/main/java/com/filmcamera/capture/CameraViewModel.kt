@@ -364,7 +364,12 @@ class CameraViewModel : ViewModel() {
         if (on && !_teleconverterAvailable.value) return
         _uiState.update { it.copy(teleconverter = on, focusPoint = null) }
         runCatching { Prefs.teleconverter = on }
-        syncTeleconverter()
+        // The converter sits on the tele: mounting it from another lens switches there.
+        if (on && (_uiState.value.lens != CameraLens.TELE || boundLens != CameraLens.TELE)) {
+            switchLens(CameraLens.TELE)
+        } else {
+            syncTeleconverter()
+        }
     }
 
     private fun syncTeleconverter() {
