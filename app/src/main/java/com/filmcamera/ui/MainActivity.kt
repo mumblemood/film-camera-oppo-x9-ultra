@@ -333,7 +333,9 @@ class MainActivity : ComponentActivity() {
                     // Surface failures that happen before doWork can record them
                     // (system-cancelled/pre-start failures leave no FailedJob record):
                     // toast the recorded error once per new failed job.
-                    val failedNow = workInfos.filter { it.state == WorkInfo.State.FAILED }
+                    val failedNow = workInfos.filter {
+                        it.state == WorkInfo.State.FAILED || it.state == WorkInfo.State.CANCELLED
+                    }
                     if (!failedSeenInit) {
                         seenFailedIds = failedNow.map { it.id.toString() }.toSet()
                         failedSeenInit = true
@@ -342,7 +344,8 @@ class MainActivity : ComponentActivity() {
                         if (fresh.isNotEmpty()) {
                             seenFailedIds = seenFailedIds + fresh.map { it.id.toString() }
                             fresh.forEach { info ->
-                                val reason = info.outputData.getString(DevelopWorker.KEY_ERROR) ?: "unknown error"
+                                val reason = info.outputData.getString(DevelopWorker.KEY_ERROR)
+                                    ?: if (info.state == WorkInfo.State.CANCELLED) "cancelled before starting" else "unknown error"
                                 Toast.makeText(applicationContext, "Develop failed: $reason", Toast.LENGTH_LONG).show()
                             }
                         }
@@ -447,6 +450,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, tweaks: RedevelopTweaks = RedevelopTweaks()) {
+                    try {
                     if (!java.io.File(dngPath).exists()) {
                         // JPEG-only photo (Keep RAW was off): no DNG to re-develop from.
                         Toast.makeText(applicationContext, getString(R.string.redevelop_unavailable), Toast.LENGTH_SHORT).show()
@@ -516,6 +520,17 @@ class MainActivity : ComponentActivity() {
                     // Land on Roll so the pending tile (ring + frame + re-develop glyph)
                     // is the visible indicator that background developing is running.
                     dest = Dest.Roll
+                    } catch (e: Throwable) {
+                        // Never die silently on the main thread: a throw here previously
+                        // killed the process and relaunched straight back to the Viewer
+                        // (saveable dest), looking like "develop does nothing".
+                        android.util.Log.e("Redevelop", "redevelop() failed before enqueue", e)
+                        Toast.makeText(
+                            applicationContext,
+                            "Re-develop failed: ${e.javaClass.simpleName}: ${e.message}",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
                 }
 
                 SharedTransitionLayout {
