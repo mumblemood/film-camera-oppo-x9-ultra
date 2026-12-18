@@ -15,13 +15,19 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import android.util.Size
 import android.view.Surface
 import android.graphics.SurfaceTexture
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -55,6 +61,8 @@ class Camera2Controller(
         val zoomMin: Float,
         val zoomMax: Float,
         val characteristics: CameraCharacteristics,
+        /** FLASH_INFO_AVAILABLE (torch support); false on flashless sensors. */
+        val flashAvailable: Boolean = true,
     ) {
         /** Smallest candidate preview size covering [viewW]x[viewH] px, else the largest available. */
         fun bestPreview(viewW: Int, viewH: Int): Size {
@@ -78,28 +86,45 @@ class Camera2Controller(
     private val thread = HandlerThread("cam2").apply { start() }
     private val handler = Handler(thread.looper)
 
-    private var device: CameraDevice? = null
-    private var session: CameraCaptureSession? = null
-    private var reader: ImageReader? = null
-    private var previewSurface: Surface? = null
+    // Shared controller state is touched from Main, Dispatchers.IO and the cam2
+    // handler thread: every field here is @Volatile for safe publication, and
+    // open operations carry a generation token so stale callbacks from a
+    // superseded lens switch can never clobber the live session.
+    @Volatile private var device: CameraDevice? = null
+    @Volatile private var session: CameraCaptureSession? = null
+    @Volatile private var reader: ImageReader? = null
+    @Volatile private var previewSurface: Surface? = null
     /** Surface the live session was created on (stale after background/Recents returns). */
-    private var sessionSurface: Surface? = null
-    private var pendingOpen: Pair<LensInfo, CompletableDeferred<Boolean>>? = null
+    @Volatile private var sessionSurface: Surface? = null
+    private var pendingOpen: Triple<LensInfo, CompletableDeferred<Boolean>, Int>? = null
+    private val openSeq = AtomicInteger(0)
+    /** Generation of the currently-live open (set by [beginOpenToken]/[openLens]). */
+    @Volatile private var openToken = 0
 
-    var current: LensInfo? = null
+    /** Mint a new open generation; callbacks carrying older tokens are rejected. */
+    fun beginOpenToken(): Int {
+        val t = openSeq.incrementAndGet()
+        openToken = t
+        return t
+    }
+
+    fun currentOpenToken(): Int = openToken
+
+    @Volatile var current: LensInfo? = null
         private set
-    var evSteps: Int = 0
+    @Volatile var evSteps: Int = 0
         private set
-    var zoomRatio: Float = 1f
+    @Volatile var zoomRatio: Float = 1f
         private set
     var onFocusResult: ((Boolean) -> Unit)? = null
-    var onFirstFrame: (() -> Unit)? = null
-    private var firstFramePending = false
+    /** Receives the open generation the first frame belongs to. */
+    var onFirstFrame: ((Int) -> Unit)? = null
+    @Volatile private var firstFramePending = false
     /** Active tap-focus/metering region (sensor coords); applied to every preview request. */
-    private var focusRect: MeteringRectangle? = null
+    @Volatile private var focusRect: MeteringRectangle? = null
     private var focusGen = 0
     /** Flashlight (torch) state: light stays on for preview+capture when true. */
-    private var torchOn = false
+    @Volatile private var torchOn = false
 
     fun discover(): List<LensInfo> {
         val out = mutableListOf<LensInfo>()
@@ -171,7 +196,9 @@ class Camera2Controller(
             val aeRangeArr = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
             val aeRange = if (aeRangeArr != null) aeRangeArr.lower..aeRangeArr.upper else -12..12
             val aeStep = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble()?.toFloat() ?: 0.5f
-            val zr = ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            val zr = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            } else null
             out += LensInfo(
                 cameraId = id,
                 logicalId = parent,
@@ -188,6 +215,7 @@ class Camera2Controller(
                 zoomMin = zr?.lower ?: 1f,
                 zoomMax = zr?.upper ?: 10f,
                 characteristics = ch,
+                flashAvailable = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) ?: false,
             )
         }
         return out
@@ -195,15 +223,18 @@ class Camera2Controller(
 
     fun setPreviewSurface(surface: Surface) {
         val replaced = previewSurface != null && previewSurface !== surface
+        val old = previewSurface
         previewSurface = surface
+        if (replaced) runCatching { old?.release() }
         val pending = pendingOpen
         if (pending != null && device != null) {
             pendingOpen = null
-            createSession(pending.first, pending.second)
+            createSession(pending.first, pending.second, pending.third)
             return
         }
         if (pending != null) {
-            device?.let { createSession(pending.first, pending.second) }
+            // Open still in flight (device == null): its onOpened will create the
+            // session on this surface. Nothing to do here.
             return
         }
         // No open in flight: a replaced surface (returning from another screen recreates
@@ -213,7 +244,7 @@ class Camera2Controller(
         if (info != null && device != null && (session == null || replaced)) {
             runCatching { session?.close() }
             session = null
-            createSession(info, CompletableDeferred<Boolean>().also { it.complete(true) })
+            createSession(info, CompletableDeferred<Boolean>().also { it.complete(true) }, openToken)
         }
     }
 
@@ -223,6 +254,40 @@ class Camera2Controller(
         sessionSurface = null
         runCatching { session?.close() }
         session = null
+    }
+
+    /** True when a lens is selected but no usable device/session exists (death, pause,
+     *  failed open): the ViewModel should re-open the bound lens. */
+    fun needsReopen(): Boolean = current != null && pendingOpen == null && (device == null || session == null)
+
+    fun isSessionActive(): Boolean = session != null && device != null
+
+    /** Activity paused: release session+device+reader (torch request dies with the
+     *  session; torchOn state is retained and reapplied on the next session). */
+    fun pauseCamera() {
+        openToken = openSeq.incrementAndGet()
+        pendingOpen?.let { (_, deferred, _) -> if (!deferred.isCompleted) deferred.complete(false) }
+        pendingOpen = null
+        runCatching { session?.close() }
+        session = null
+        sessionSurface = null
+        runCatching { device?.close() }
+        device = null
+        runCatching { reader?.close() }
+        reader = null
+    }
+
+    /** TextureView resized: rebuild the session so the new buffer size takes effect
+     *  (the caller sets the default buffer size before invoking this). */
+    fun resizePreview() {
+        val info = current ?: return
+        val dev = device ?: return
+        previewSurface ?: return
+        runCatching { session?.close() }
+        session = null
+        sessionSurface = null
+        createSession(info, CompletableDeferred<Boolean>().also { it.complete(true) }, openToken)
+        @Suppress("UNUSED_EXPRESSION") dev
     }
 
     private fun cropRectFor(info: LensInfo, zoom: Float): Rect {
@@ -240,6 +305,17 @@ class Camera2Controller(
         return cropRectFor(info, zoomRatio)
     }
 
+    /** Apply the tap AF/AE/AWB metering region (shared by preview AND still builders —
+     *  the still previously dropped it, so captures metered full-frame unlike preview). */
+    private fun applyFocusRegions(b: CaptureRequest.Builder) {
+        focusRect?.let { rect ->
+            val arr = arrayOf(rect)
+            b.set(CaptureRequest.CONTROL_AF_REGIONS, arr)
+            b.set(CaptureRequest.CONTROL_AE_REGIONS, arr)
+            b.set(CaptureRequest.CONTROL_AWB_REGIONS, arr)
+        }
+    }
+
     private fun previewBuilder(dev: CameraDevice): CaptureRequest.Builder {
         val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
         previewSurface?.let { b.addTarget(it) }
@@ -248,29 +324,24 @@ class Camera2Controller(
         b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
         b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps)
         current?.let { b.set(CaptureRequest.SCALER_CROP_REGION, cropRectFor(it, zoomRatio)) }
-        focusRect?.let { rect ->
-            val arr = arrayOf(rect)
-            b.set(CaptureRequest.CONTROL_AF_REGIONS, arr)
-            b.set(CaptureRequest.CONTROL_AE_REGIONS, arr)
-            b.set(CaptureRequest.CONTROL_AWB_REGIONS, arr)
-        }
+        applyFocusRegions(b)
         b.set(CaptureRequest.FLASH_MODE,
             if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
         return b
     }
 
-    private fun startRepeating() {
+    private fun startRepeating(seq: Int) {
         val dev = device ?: return
         val ses = session ?: return
         val surf = previewSurface ?: return
         firstFramePending = true
         val cb = object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: android.hardware.camera2.TotalCaptureResult) {
-                if (firstFramePending) { firstFramePending = false; onFirstFrame?.invoke() }
+                if (firstFramePending) { firstFramePending = false; onFirstFrame?.invoke(seq) }
             }
         }
         runCatching { ses.setRepeatingRequest(previewBuilder(dev).build(), cb, handler) }
-            .onFailure {  }
+            .onFailure { Log.w("Camera2Controller", "setRepeatingRequest rejected", it) }
         @Suppress("UNUSED_EXPRESSION") surf
     }
 
@@ -284,16 +355,20 @@ class Camera2Controller(
         runCatching { session?.close() }
         session = null
         sessionSurface = null
-        createSession(info, CompletableDeferred<Boolean>().also { it.complete(true) })
+        createSession(info, CompletableDeferred<Boolean>().also { it.complete(true) }, openToken)
     }
 
     fun setZoom(ratio: Float) {
         val info = current ?: return
-        focusRect = null // crop changed: stored region coordinates no longer apply
-        zoomRatio = ratio.coerceIn(info.zoomMin.coerceAtLeast(0.1f), info.zoomMax.coerceAtLeast(1f))
+        val clamped = ratio.coerceIn(info.zoomMin.coerceAtLeast(0.1f), info.zoomMax.coerceAtLeast(1f))
+        // Only an actual crop change invalidates the stored focus region (EV drags
+        // re-apply zoom and previously cleared metering while the reticle lingered).
+        if (clamped != zoomRatio) focusRect = null
+        zoomRatio = clamped
         val dev = device ?: return
         val ses = session ?: return
         runCatching { ses.setRepeatingRequest(previewBuilder(dev).build(), null, handler) }
+            .onFailure { Log.w("Camera2Controller", "setZoom request rejected", it) }
     }
 
     /** Flashlight on/off. Torch mode (always-on during preview+capture): a RAW still
@@ -304,6 +379,7 @@ class Camera2Controller(
         val dev = device ?: return
         val ses = session ?: return
         runCatching { ses.setRepeatingRequest(previewBuilder(dev).build(), null, handler) }
+            .onFailure { Log.w("Camera2Controller", "setTorch request rejected", it) }
     }
 
     fun setExposureSteps(steps: Int) {
@@ -312,6 +388,7 @@ class Camera2Controller(
         val dev = device ?: return
         val ses = session ?: return
         runCatching { ses.setRepeatingRequest(previewBuilder(dev).build(), null, handler) }
+            .onFailure { Log.w("Camera2Controller", "setExposure request rejected", it) }
     }
 
     private fun closeSessionAndDevice() {
@@ -325,59 +402,129 @@ class Camera2Controller(
         reader = null
     }
 
-    suspend fun openLens(info: LensInfo): Boolean {
+    /** Reset to a clean dead state (death/disconnect/error): nothing stale may be
+     *  mistaken for a live session by the recovery paths afterwards. */
+    private fun resetDeadState(seq: Int) {
+        if (pendingOpen?.third == seq) pendingOpen = null
+        runCatching { session?.close() }
+        session = null
+        sessionSurface = null
+        device = null
+        runCatching { reader?.close() }
+        reader = null
+        current = null
+        focusRect = null
+    }
+
+    suspend fun openLens(info: LensInfo, token: Int): Boolean {
+        val seq = token
+        openToken = seq
         closeSessionAndDevice()
         current = info
-        val r = ImageReader.newInstance(info.captureSize.width, info.captureSize.height, ImageFormat.RAW_SENSOR, 2)
+        val r = try {
+            ImageReader.newInstance(info.captureSize.width, info.captureSize.height, ImageFormat.RAW_SENSOR, 2)
+        } catch (e: Exception) {
+            Log.w("Camera2Controller", "ImageReader creation failed", e)
+            if (seq == openToken) resetDeadState(seq)
+            return false
+        }
         reader = r
         val deferred = CompletableDeferred<Boolean>()
-        pendingOpen = info to deferred
+        pendingOpen = Triple(info, deferred, seq)
         try {
             manager.openCamera(info.cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(dev: CameraDevice) {
+                    if (seq != openToken) {
+                        // Superseded by a newer switch: this device must never become live.
+                        runCatching { dev.close() }
+                        return
+                    }
                     device = dev
                     if (previewSurface != null) {
                         pendingOpen = null
-                        createSession(info, deferred)
+                        createSession(info, deferred, seq)
                     }
                     // else: setPreviewSurface() will create the session when the surface arrives
                 }
-                override fun onDisconnected(dev: CameraDevice) { dev.close(); if (!deferred.isCompleted) deferred.complete(false) }
+                override fun onDisconnected(dev: CameraDevice) {
+                    runCatching { dev.close() }
+                    if (seq == openToken) resetDeadState(seq)
+                    if (!deferred.isCompleted) deferred.complete(false)
+                }
                 override fun onError(dev: CameraDevice, err: Int) {
-                    dev.close()
+                    Log.w("Camera2Controller", "camera error $err")
+                    runCatching { dev.close() }
+                    if (seq == openToken) resetDeadState(seq)
                     if (!deferred.isCompleted) deferred.complete(false)
                 }
             }, handler)
         } catch (e: Exception) {
+            Log.w("Camera2Controller", "openCamera failed", e)
+            if (seq == openToken) resetDeadState(seq)
+            if (!deferred.isCompleted) deferred.complete(false)
             return false
         }
-        return withTimeoutOrNull(6000) { deferred.await() } ?: false
+        val ok = withTimeoutOrNull(6000) { deferred.await() } ?: false
+        if (!ok && seq == openToken) {
+            // Timed out with the open still pending: abandon it cleanly so a late
+            // onOpened (seq now stale after resetDeadState bumps nothing) is rejected
+            // by dropping pendingOpen and closing any device that shows up via seq check.
+            // Bump the generation so late callbacks lose the race deterministically.
+            openToken = openSeq.incrementAndGet()
+            resetDeadState(seq)
+        }
+        return ok
     }
 
-    private fun createSession(info: LensInfo, done: CompletableDeferred<Boolean>) {
+    private fun createSession(info: LensInfo, done: CompletableDeferred<Boolean>, seq: Int) {
+        if (seq != openToken) {
+            if (!done.isCompleted) done.complete(false)
+            return
+        }
         val dev = device ?: run { if (!done.isCompleted) done.complete(false); return }
-        val surf = previewSurface ?: run { pendingOpen = info to done; return }
+        val surf = previewSurface ?: run { pendingOpen = Triple(info, done, seq); return }
         sessionSurface = surf
         val surfaces = listOfNotNull(surf, reader?.surface)
         @Suppress("DEPRECATION")
-        dev.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
-            override fun onConfigured(s: CameraCaptureSession) {
-                session = s
-                startRepeating()
-                if (!done.isCompleted) done.complete(true)
-            }
-            override fun onConfigureFailed(s: CameraCaptureSession) {
-                sessionSurface = null
-                if (!done.isCompleted) done.complete(false)
-            }
-        }, handler)
+        val created = runCatching {
+            dev.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    if (seq != openToken) {
+                        runCatching { s.close() }
+                        if (!done.isCompleted) done.complete(false)
+                        return
+                    }
+                    session = s
+                    startRepeating(seq)
+                    if (!done.isCompleted) done.complete(true)
+                }
+                override fun onConfigureFailed(s: CameraCaptureSession) {
+                    Log.w("Camera2Controller", "session configure failed")
+                    if (sessionSurface === surf) sessionSurface = null
+                    if (!done.isCompleted) done.complete(false)
+                }
+                override fun onClosed(s: CameraCaptureSession) {
+                    if (session === s) {
+                        session = null
+                        if (sessionSurface === surf) sessionSurface = null
+                    }
+                }
+            }, handler)
+        }
+        if (created.isFailure) {
+            // Closed/stale device: never throw out of a callback into the HAL thread.
+            Log.w("Camera2Controller", "createCaptureSession rejected", created.exceptionOrNull())
+            sessionSurface = null
+            if (!done.isCompleted) done.complete(false)
+        }
     }
 
-    /** Focus+metering at a display-space fraction (0..1). [cwDegrees] = display rotation CW needed. */
-    fun focusAtDisplay(fx: Float, fy: Float, cwDegrees: Int) {
-        val dev = device ?: return
-        val ses = session ?: return
-        val info = current ?: return
+    /** Focus+metering at a display-space fraction (0..1). [cwDegrees] = display rotation CW needed.
+     *  Returns false when no live session exists (caller must not show a searching reticle). */
+    fun focusAtDisplay(fx: Float, fy: Float, cwDegrees: Int): Boolean {
+        val dev = device ?: return false
+        val ses = session ?: return false
+        val info = current ?: return false
         val crop = cropRectFor(info, zoomRatio)
         // Rotate the display fraction into sensor space (inverse of the CW display rotation).
         val cw = ((cwDegrees % 360) + 360) % 360
@@ -389,8 +536,8 @@ class Camera2Controller(
         }
         val cx = crop.left + (sx * crop.width()).roundToInt()
         val cy = crop.top + (sy * crop.height()).roundToInt()
-        val w = (crop.width() / 6).coerceIn(16, crop.width())
-        val h = (crop.height() / 6).coerceIn(16, crop.height())
+        val w = (crop.width() / 6).coerceIn(1, crop.width().coerceAtLeast(1))
+        val h = (crop.height() / 6).coerceIn(1, crop.height().coerceAtLeast(1))
         val rect = MeteringRectangle(
             (cx - w / 2).coerceIn(crop.left, crop.right - w),
             (cy - h / 2).coerceIn(crop.top, crop.bottom - h),
@@ -404,15 +551,12 @@ class Camera2Controller(
             reported = true
             onFocusResult?.invoke(ok)
             // Resume continuous AF/AE at the tapped region.
-            val b = previewBuilder(dev)
-            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
-            runCatching { ses.setRepeatingRequest(b.build(), null, handler) }
-                .onFailure {  }
+            runCatching {
+                val b = previewBuilder(dev)
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                ses.setRepeatingRequest(b.build(), null, handler)
+            }.onFailure { Log.w("Camera2Controller", "focus cancel request rejected", it) }
         }
-        val b = previewBuilder(dev)
-        b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-        b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-        b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
         val cb = object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: android.hardware.camera2.TotalCaptureResult) {
                 when (result.get(CaptureResult.CONTROL_AF_STATE)) {
@@ -421,12 +565,20 @@ class Camera2Controller(
                 }
             }
         }
-        val submitted = runCatching { ses.setRepeatingRequest(b.build(), cb, handler) }
+        val submitted = runCatching {
+            val b = previewBuilder(dev)
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+            b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            ses.setRepeatingRequest(b.build(), cb, handler)
+        }
         if (submitted.isFailure) {
+            Log.w("Camera2Controller", "focus request rejected", submitted.exceptionOrNull())
             finish(false, "submit failed")
-            return
+            return true
         }
         handler.postDelayed({ finish(false, "timeout") }, 3000)
+        return true
     }
 
     /** Capture one RAW frame to [file] via DngCreator. Returns true on success. */
@@ -439,7 +591,12 @@ class Camera2Controller(
         val imageDeferred = CompletableDeferred<android.media.Image?>()
         rdr.setOnImageAvailableListener({ reader ->
             val img = runCatching { reader.acquireLatestImage() }.getOrNull()
-            if (img != null && !imageDeferred.isCompleted) imageDeferred.complete(img)
+            if (img != null && !imageDeferred.isCompleted) {
+                imageDeferred.complete(img)
+            } else {
+                // Losing the race must still close the image or maxImages exhausts.
+                runCatching { img?.close() }
+            }
         }, handler)
         val b = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
         previewSurface?.let { b.addTarget(it) }
@@ -448,6 +605,7 @@ class Camera2Controller(
         b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
         b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
         b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps)
+        applyFocusRegions(b)
         b.set(CaptureRequest.FLASH_MODE,
             if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
         b.set(CaptureRequest.SCALER_CROP_REGION, cropRectFor(info, zoomRatio))
@@ -460,30 +618,52 @@ class Camera2Controller(
                 if (!resultDeferred.isCompleted) resultDeferred.complete(null)
             }
         }
-        @Suppress("UNUSED_EXPRESSION") ses
-        val captureOk = runCatching { session?.capture(b.build(), cb, handler) }.isSuccess
-        if (!captureOk) { rdr.setOnImageAvailableListener(null, null); return false }
-        val result = withTimeoutOrNull(8000) { resultDeferred.await() }
-        val image = withTimeoutOrNull(8000) { imageDeferred.await() }
+        val captureOk = runCatching { ses.capture(b.build(), cb, handler) }.isSuccess
+        if (!captureOk) {
+            rdr.setOnImageAvailableListener(null, null)
+            drainReader(rdr)
+            return false
+        }
+        // Await result and image in parallel under one deadline (previously sequential:
+        // a known-failed capture still waited a second full 8 s timeout).
+        val (result, image) = coroutineScope {
+            val r = async { withTimeoutOrNull(8000) { resultDeferred.await() } }
+            val im = async { withTimeoutOrNull(8000) { imageDeferred.await() } }
+            r.await() to im.await()
+        }
         rdr.setOnImageAvailableListener(null, null)
+        drainReader(rdr)
         if (result == null || image == null) {
-            image?.close()
+            runCatching { image?.close() }
             return false
         }
         return try {
-            val chars = manager.getCameraCharacteristics(info.cameraId)
-            DngCreator(chars, result).use { creator ->
-                file.outputStream().use { out -> creator.writeImage(out, image) }
+            withContext(Dispatchers.IO) {
+                val chars = manager.getCameraCharacteristics(info.cameraId)
+                DngCreator(chars, result).use { creator ->
+                    file.outputStream().use { out -> creator.writeImage(out, image) }
+                }
             }
             true
         } catch (e: Exception) {
+            Log.w("Camera2Controller", "DNG write failed", e)
             false
         } finally {
-            image.close()
+            runCatching { image.close() }
+        }
+    }
+
+    /** Close any queued reader images so a timed-out capture cannot hand a stale
+     *  frame (or leak pool slots) to the next capture. */
+    private fun drainReader(rdr: ImageReader) {
+        repeat(4) {
+            val img = runCatching { rdr.acquireLatestImage() }.getOrNull() ?: return
+            runCatching { img.close() }
         }
     }
 
     fun close() {
+        openSeq.incrementAndGet()
         closeSessionAndDevice()
         runCatching { thread.quitSafely() }
     }

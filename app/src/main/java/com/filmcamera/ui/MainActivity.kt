@@ -1,6 +1,7 @@
 package com.filmcamera.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -19,8 +20,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
+import androidx.compose.foundation.lazy.staggeredgrid.LazyStaggeredGridState
+import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +42,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -53,6 +61,7 @@ import com.filmcamera.ui.settings.SettingsScreen
 import com.filmcamera.ui.theme.FilmCameraTheme
 import com.filmcamera.ui.viewer.ViewerScreen
 import com.filmcamera.work.DevelopWorker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -64,6 +73,29 @@ private sealed interface Dest {
     data object Settings : Dest
     data class Viewer(val uris: List<Uri>, val index: Int) : Dest
 }
+
+/** Saveable form of [Dest]: "camera" | "roll" | "settings" | ["viewer", index, uri...]. */
+private val DestSaver = listSaver<Dest, String>(
+    save = { dest ->
+        when (dest) {
+            Dest.Camera -> listOf("camera")
+            Dest.Roll -> listOf("roll")
+            Dest.Settings -> listOf("settings")
+            is Dest.Viewer -> listOf("viewer", dest.index.toString()) + dest.uris.map { it.toString() }
+        }
+    },
+    restore = { saved ->
+        when (saved.firstOrNull()) {
+            "roll" -> Dest.Roll
+            "settings" -> Dest.Settings
+            "viewer" -> Dest.Viewer(
+                uris = saved.drop(2).map { Uri.parse(it) },
+                index = saved.getOrNull(1)?.toIntOrNull() ?: 0,
+            )
+            else -> Dest.Camera
+        }
+    },
+)
 
 /**
  * Entry + navigation. Edge-to-edge over the punch-hole cutout (manifest +
@@ -105,6 +137,9 @@ class MainActivity : ComponentActivity() {
      */
     private fun handleShutterKey(keyCode: Int, repeatCount: Int): Boolean {
         if (repeatCount != 0 || !isOnCameraDest) return false
+        // During onboarding (before the SideEffect below runs) no action is bound:
+        // don't consume the key, let it fall through to normal volume behaviour.
+        if (volumeShutterAction == null && cameraKeyFocusAction == null) return false
         return when (keyCode) {
             KeyEvent.KEYCODE_CAMERA -> {
                 volumeShutterAction?.invoke()
@@ -131,6 +166,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // super.* calls below trip RestrictedApi lint (ComponentActivity methods are
+    // in the androidx.core group); suppressing locally is the standard workaround.
+    @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN && handleShutterKey(event.keyCode, event.repeatCount)) {
             return true
@@ -138,6 +176,7 @@ class MainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    @SuppressLint("RestrictedApi")
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (event != null && event.action == KeyEvent.ACTION_DOWN &&
             handleShutterKey(keyCode, event.repeatCount)
@@ -145,6 +184,12 @@ class MainActivity : ComponentActivity() {
             return true
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onDestroy() {
+        orientationListener?.disable()
+        orientationListener = null
+        super.onDestroy()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -191,6 +236,18 @@ class MainActivity : ComponentActivity() {
                         permissionDenied = true
                     }
                 }
+                // Develop runs foreground-promoted; without this the notification is
+                // suppressed on API 33+ (the FGS itself still works, silently).
+                val notifLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestPermission()
+                ) { /* result only affects notification visibility */ }
+                // Permission can be revoked while backgrounded without process death:
+                // recheck on resume instead of trusting the composition-time snapshot.
+                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                    granted = ContextCompat.checkSelfPermission(
+                        this@MainActivity, Manifest.permission.CAMERA,
+                    ) == PackageManager.PERMISSION_GRANTED
+                }
 
                 val viewModel: CameraViewModel = viewModel()
                 LaunchedEffect(Unit) {
@@ -198,8 +255,19 @@ class MainActivity : ComponentActivity() {
                 }
                 val lifecycleOwner = LocalLifecycleOwner.current
                 val uiState by viewModel.uiState.collectAsState()
-                var dest by remember { mutableStateOf<Dest>(Dest.Camera) }
+                var dest by rememberSaveable(stateSaver = DestSaver) { mutableStateOf<Dest>(Dest.Camera) }
+                // Hoisted so Roll scroll survives navigation round-trips (the screen
+                // composition is disposed by AnimatedContent on every visit).
+                val rollGridState = rememberLazyStaggeredGridState()
+                val reduceMotion = remember {
+                    runCatching {
+                        Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+                    }.getOrDefault(false)
+                }
                 var thumbUri by remember { mutableStateOf<Uri?>(null) }
+                var failedJobs by remember {
+                    mutableStateOf(runCatching { Prefs.failedJobs(applicationContext) }.getOrDefault(emptyList()))
+                }
                 val workInfos by remember {
                     WorkManager.getInstance(applicationContext).getWorkInfosByTagFlow(DevelopWorker.TAG)
                 }.collectAsState(initial = emptyList())
@@ -249,10 +317,26 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(workInfos) {
-                    // Refresh thumbnail when the latest job finishes.
-                    if (workInfos.any { it.state == WorkInfo.State.SUCCEEDED }) {
+                var succeededCount by remember { mutableIntStateOf(0) }
+                LaunchedEffect(dest) {
+                    // Returning to Camera: refresh the dock thumbnail (the newest
+                    // photo may have been deleted from Roll/Viewer meanwhile).
+                    if (dest == Dest.Camera) {
                         thumbUri = withContext(Dispatchers.IO) { queryPhotos(applicationContext).firstOrNull()?.uri }
+                    }
+                }
+
+                LaunchedEffect(workInfos) {
+                    // Refresh thumbnail only when the number of succeeded jobs actually
+                    // increases (any historical success used to retrigger a full scan on
+                    // every progress emission).
+                    val succeeded = workInfos.count { it.state == WorkInfo.State.SUCCEEDED }
+                    if (succeeded > succeededCount) {
+                        succeededCount = succeeded
+                        thumbUri = withContext(Dispatchers.IO) { queryPhotos(applicationContext).firstOrNull()?.uri }
+                    }
+                    failedJobs = withContext(Dispatchers.IO) {
+                        runCatching { Prefs.failedJobs(applicationContext) }.getOrDefault(emptyList())
                     }
                 }
 
@@ -280,14 +364,20 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     runCatching { viewModel.setGrid(GridType.valueOf(Prefs.grid)) }
                     launch { viewModel.start(applicationContext) }
-                    thumbUri = withContext(Dispatchers.IO) { queryPhotos(applicationContext).firstOrNull()?.uri }
+                    if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                        ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
                 }
 
                 fun shoot() {
+                    // Single capture slot: a second tap/key while a capture is in flight
+                    // must not allocate a frame or race the ImageReader listener.
+                    if (!viewModel.tryStartCapture()) return
                     lifecycleScope.launch {
                         val state = viewModel.uiState.value
                         val frame = Prefs.nextFrame(applicationContext)
-                        viewModel.markCaptureStarted()
                         try {
                             val rotation = lastSnapOrientation
                             val raw = DngCapture.takeRaw(
@@ -308,6 +398,9 @@ class MainActivity : ComponentActivity() {
                                     else -> 23
                                 },
                             )
+                            // Keep the counter in step with the file actually written
+                            // (DngCapture may have advanced past an occupied frame).
+                            if (raw.frame != frame) Prefs.setNextFrame(applicationContext, raw.frame + 1)
                             DevelopWorker.enqueue(
                                 applicationContext, raw.file, state.film, raw.frame, Prefs.gamut, Prefs.keepDng,
                                 queueCount = developing.size + 1,
@@ -317,6 +410,8 @@ class MainActivity : ComponentActivity() {
                                 rotationCw = com.filmcamera.domain.Exposure.displayRotationCw(state.sensorRotationDegrees, rotation),
                                 sceneEv = state.evComp,  // wheel EV keys auto print-exposure compensation in the engine
                             )
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             Toast.makeText(applicationContext, getString(R.string.capture_failed), Toast.LENGTH_SHORT).show()
                         } finally {
@@ -338,27 +433,25 @@ class MainActivity : ComponentActivity() {
                         return
                     }
                     val frame = Prefs.nextFrame(applicationContext)
-                    // Bias recorded in the capture sidecar next to the DNG (fallback: default bias).
-                    val bias = runCatching {
-                        val sidecar = java.io.File(dngPath.replace(".dng", ".json"))
-                        org.json.JSONObject(sidecar.readText()).optDouble("appliedAeBiasEv", Exposure.AE_BIAS_EV.toDouble()).toFloat()
-                    }.getOrDefault(Exposure.AE_BIAS_EV)
-                    // Wheel EV recorded at capture keys print compensation again; the
-                    // sheet's rescue EV (extraEv) deliberately stays outside it.
-                    val capturedSceneEv = runCatching {
-                        val sidecar = java.io.File(dngPath.replace(".dng", ".json"))
-                        org.json.JSONObject(sidecar.readText()).optDouble("evCompensationEv", 0.0).toFloat()
-                    }.getOrDefault(0f)
-                    val rotationCw = if (rotationOverride >= 0) rotationOverride else runCatching {
-                        val sidecar = java.io.File(dngPath.replace(".dng", ".json"))
-                        val j = org.json.JSONObject(sidecar.readText())
-                        com.filmcamera.domain.Exposure.displayRotationCw(
-                            j.optInt("sensorRotation", 90),
-                            j.optInt("rotation", 0),
-                        )
-                    }.getOrDefault(-1)
+                    // One sidecar parse for all recorded values. Parse failure / missing
+                    // rotation fields fall back to -1 (use the DNG's own orientation tag)
+                    // instead of assuming a 90° sensor; bias/scene are finite-clamped.
+                    val sidecarJson = runCatching {
+                        org.json.JSONObject(java.io.File(dngPath.replace(".dng", ".json")).readText())
+                    }.getOrNull()
+                    val bias = sidecarJson?.optDouble("appliedAeBiasEv", Exposure.AE_BIAS_EV.toDouble())?.toFloat()
+                        ?.takeIf { it.isFinite() }?.coerceIn(-4f, 4f) ?: Exposure.AE_BIAS_EV
+                    val capturedSceneEv = sidecarJson?.optDouble("evCompensationEv", 0.0)?.toFloat()
+                        ?.takeIf { it.isFinite() }?.coerceIn(-4f, 4f) ?: 0f
+                    val rotationCw = if (rotationOverride >= 0) rotationOverride else {
+                        if (sidecarJson == null || !sidecarJson.has("sensorRotation")) -1 else
+                            com.filmcamera.domain.Exposure.displayRotationCw(
+                                sidecarJson.optInt("sensorRotation", 90),
+                                if (sidecarJson.has("rotation")) sidecarJson.optInt("rotation", 0) else 0,
+                            )
+                    }
                     DevelopWorker.enqueue(
-                        applicationContext, java.io.File(dngPath), film, frame, gamutInt, Prefs.keepDng,
+                        applicationContext, java.io.File(dngPath), film, frame, gamutInt, true,
                         queueCount = developing.size + 1,
                         appliedBiasEv = bias,
                         exportDng = Prefs.exportDng,
@@ -381,7 +474,13 @@ class MainActivity : ComponentActivity() {
                 SharedTransitionLayout {
                     AnimatedContent(
                         targetState = dest,
-                        transitionSpec = { (fadeIn(androidx.compose.animation.core.spring(0.75f, 320f)) + androidx.compose.animation.scaleIn(androidx.compose.animation.core.spring(0.75f, 320f), initialScale = 0.96f)) togetherWith fadeOut(tween(180)) },
+                        transitionSpec = {
+                            if (reduceMotion) {
+                                fadeIn(tween(120)) togetherWith fadeOut(tween(120))
+                            } else {
+                                (fadeIn(androidx.compose.animation.core.spring(0.75f, 320f)) + androidx.compose.animation.scaleIn(androidx.compose.animation.core.spring(0.75f, 320f), initialScale = 0.96f)) togetherWith fadeOut(tween(180))
+                            }
+                        },
                         label = "nav",
                     ) { d ->
                         when (d) {
@@ -399,6 +498,38 @@ class MainActivity : ComponentActivity() {
                                 onOpenViewer = { uris, idx -> dest = Dest.Viewer(uris, idx) },
                                 onShoot = { dest = Dest.Camera },
                                 pendingJobs = pendingJobs,
+                                gridState = rollGridState,
+                                failedJobs = failedJobs,
+                                onRetryFailed = { failed ->
+                                    val film = com.filmcamera.domain.Film.entries.firstOrNull { it.profileId == failed.filmProfileId }
+                                    val dngFile = java.io.File(failed.dngPath)
+                                    if (film != null && dngFile.exists()) {
+                                        Prefs.removeFailedJob(applicationContext, failed.jobKey)
+                                        failedJobs = failedJobs.filter { it.jobKey != failed.jobKey }
+                                        DevelopWorker.enqueue(
+                                            applicationContext, dngFile, film, failed.frame, failed.gamut,
+                                            failed.keepDng,
+                                            queueCount = developing.size + 1,
+                                            appliedBiasEv = failed.appliedBiasEv,
+                                            exportDng = failed.exportDng,
+                                            filmEv = failed.filmEv,
+                                            rotationCw = failed.rotationCw,
+                                            isRedevelop = failed.isRedevelop,
+                                            sceneEv = failed.sceneEv,
+                                            halationScale = failed.halationScale,
+                                            grainScale = failed.grainScale,
+                                            bloomScale = failed.bloomScale,
+                                            caScale = failed.caScale,
+                                        )
+                                    } else {
+                                        Prefs.removeFailedJob(applicationContext, failed.jobKey)
+                                        failedJobs = failedJobs.filter { it.jobKey != failed.jobKey }
+                                    }
+                                },
+                                onDismissFailed = { failed ->
+                                    Prefs.removeFailedJob(applicationContext, failed.jobKey)
+                                    failedJobs = failedJobs.filter { it.jobKey != failed.jobKey }
+                                },
                             )
                             Dest.Settings -> SettingsScreen(onBack = { dest = Dest.Camera }, onGridChanged = viewModel::setGrid)
                             is Dest.Viewer -> ViewerScreen(

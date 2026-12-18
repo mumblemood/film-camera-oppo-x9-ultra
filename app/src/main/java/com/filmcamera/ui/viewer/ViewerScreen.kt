@@ -24,6 +24,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -33,11 +36,14 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -64,6 +70,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.filmcamera.R
@@ -120,13 +127,17 @@ private fun rotateByExif(context: android.content.Context, uri: Uri, bmp: Bitmap
 }
 
 private fun decodeSampled(context: android.content.Context, uri: Uri, maxPx: Int = 2000): Bitmap? {
-    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-    var sample = 1
-    while (opts.outWidth / sample > maxPx * 2 || opts.outHeight / sample > maxPx * 2) sample *= 2
-    val o2 = BitmapFactory.Options().apply { inSampleSize = sample }
-    val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o2) } ?: return null
-    return rotateByExif(context, uri, bmp)
+    // A photo deleted/corrupted under us must degrade to "unavailable", not crash
+    // the viewer (openInputStream throws FileNotFoundException on stale URIs).
+    return runCatching {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        var sample = 1
+        while (opts.outWidth / sample > maxPx * 2 || opts.outHeight / sample > maxPx * 2) sample *= 2
+        val o2 = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o2) } ?: return null
+        rotateByExif(context, uri, bmp)
+    }.getOrNull()
 }
 
 private data class PhotoMeta(
@@ -211,6 +222,13 @@ fun ViewerScreen(
     var neutralBitmapState by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     var neutralUriState by remember { mutableStateOf<Uri?>(null) }
     var showingNeutral by remember { mutableStateOf(false) }
+    // Invalidates in-flight neutral renders: bumped on release and on page change so a
+    // late completion can never flip the image to neutral after the finger is up.
+    var compareToken by remember { mutableIntStateOf(0) }
+    LaunchedEffect(currentUri) {
+        compareToken++
+        showingNeutral = false
+    }
 
     val dateTitle = currentMeta?.dateMs?.let { SimpleDateFormat("d MMM yyyy", Locale.US).format(Date(it)) } ?: ""
     val timePart = currentMeta?.dateMs?.let { SimpleDateFormat("HH:mm", Locale.US).format(Date(it)) } ?: ""
@@ -241,13 +259,19 @@ fun ViewerScreen(
             ) {
                 IosTopBar(
                     onBack = onBack,
-                    backDescription = stringResource(R.string.roll_title),
+                    backDescription = stringResource(R.string.back_action),
                     trailing = {
                         Box(
                             modifier = Modifier
                                 .size(48.dp)
                                 .glass(androidx.compose.foundation.shape.CircleShape)
-                                .clickable { showInfo = true }
+                                .clickable {
+                                    showInfo = true
+                                    showRedevelop = false
+                                    showDeleteConfirm = false
+                                    showingNeutral = false
+                                    compareToken++
+                                }
                                 .semantics { contentDescription = filmInfoDesc },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -313,6 +337,7 @@ fun ViewerScreen(
                 glyph = ToolbarGlyph.SHARE, caption = stringResource(R.string.share),
                 tint = Color.White, modifier = Modifier.weight(1f),
             ) {
+                if (showInfo) return@ViewerToolButton
                 val intent = Intent(Intent.ACTION_SEND).apply {
                     type = "image/jpeg"; putExtra(Intent.EXTRA_STREAM, currentUri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -324,12 +349,14 @@ fun ViewerScreen(
                 enabled = keptDngPath != null,
                 tint = Color.White, modifier = Modifier.weight(1f),
                 onEngaged = {
+                    if (showInfo) return@CompareButton
                     if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.Confirm)
                     Prefs.compareHintShown = true
                     val dngPath = Prefs.dngForUri(context, currentUri.toString())
                     if (dngPath != null) {
+                        val myToken = ++compareToken
                         scope.launch {
-                            val out = File(context.cacheDir, "neutral_${currentUri.lastPathSegment}.rgb")
+                            val out = File(context.cacheDir, "neutral_${currentUri.lastPathSegment}_$myToken.rgb")
                             val bias = runCatching {
                                 val sidecar = File(dngPath.replace(".dng", ".json"))
                                 org.json.JSONObject(sidecar.readText()).optDouble("appliedAeBiasEv", Exposure.AE_BIAS_EV.toDouble()).toFloat()
@@ -338,33 +365,49 @@ fun ViewerScreen(
                             // image lands rotated 90° away and can't be compared.
                             val rotationCw = runCatching {
                                 val j = org.json.JSONObject(File(dngPath.replace(".dng", ".json")).readText())
-                                Exposure.displayRotationCw(j.optInt("sensorRotation", 90), j.optInt("rotation", 0))
+                                if (j.has("sensorRotation")) {
+                                    Exposure.displayRotationCw(j.optInt("sensorRotation", 90), j.optInt("rotation", 0))
+                                } else -1
                             }.getOrDefault(-1)
                             val ok = NativeFilmEngine(context).developNeutral(
                                 File(dngPath), out,
                                 if (Prefs.gamut == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB, bias, rotationCw,
                             )
-                            if (ok) {
+                            if (ok && myToken == compareToken) {
                                 neutralBitmapState = withContext(Dispatchers.IO) {
                                     runCatching { MediaSaver.toBitmap(MediaSaver.readRgbFile(out)) }.getOrNull()
                                 }
                                 neutralUriState = currentUri
-                                showingNeutral = neutralBitmapState != null
+                                showingNeutral = myToken == compareToken && neutralBitmapState != null
                             }
+                            out.delete()
+                            File(out.absolutePath + ".debug.json").delete()
                         }
                     }
                 },
-                onReleased = { showingNeutral = false },
+                onReleased = {
+                    compareToken++
+                    showingNeutral = false
+                },
             )
             ViewerToolButton(
                 glyph = ToolbarGlyph.REDEVELOP, caption = stringResource(R.string.redevelop_as),
                 tint = Color.White, modifier = Modifier.weight(1f),
-                enabled = keptDngPath != null,
-            ) { showRedevelop = true }
+                enabled = keptDngPath != null && currentMeta != null && !showInfo,
+            ) {
+                showRedevelop = true
+                showInfo = false
+                showDeleteConfirm = false
+            }
             ViewerToolButton(
                 glyph = ToolbarGlyph.DELETE, caption = stringResource(R.string.delete),
                 tint = Color(0xFFFF6B5E), modifier = Modifier.weight(1f),
-            ) { showDeleteConfirm = true }
+                enabled = !showInfo,
+            ) {
+                showDeleteConfirm = true
+                showInfo = false
+                showRedevelop = false
+            }
         }
     }
 
@@ -419,7 +462,7 @@ fun ViewerScreen(
                         modifier = Modifier.clickable {
                             showDeleteConfirm = false
                             val deleted = currentUri
-                            context.contentResolver.delete(deleted, null)
+                            context.contentResolver.delete(deleted, null, null)
                             val newPages = pages - deleted
                             pages = newPages
                             if (newPages.isNotEmpty()) {
@@ -503,7 +546,21 @@ private fun CompareButton(
                     })
                 } else Modifier,
             )
-            .semantics { contentDescription = compareHoldDesc },
+            .semantics {
+                contentDescription = compareHoldDesc
+                if (enabled) {
+                    onClick {
+                        if (engaged) {
+                            engaged = false
+                            onReleased()
+                        } else {
+                            engaged = true
+                            onEngaged()
+                        }
+                        true
+                    }
+                }
+            },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -534,8 +591,11 @@ private fun ViewerPage(
     reduceMotion: Boolean,
 ) {
     val context = LocalContext.current
+    var loadFailed by remember(uri) { mutableStateOf(false) }
     val bitmap by produceState<Bitmap?>(initialValue = null, uri) {
-        value = withContext(Dispatchers.IO) { decodeSampled(context, uri) }
+        val decoded = withContext(Dispatchers.IO) { decodeSampled(context, uri) }
+        loadFailed = decoded == null
+        value = decoded
     }
     val bmp = neutralBitmap ?: bitmap
     val currentBmp by rememberUpdatedState(bmp)
@@ -579,7 +639,7 @@ private fun ViewerPage(
                 detectTapGestures(
                     onDoubleTap = { tap ->
                         scope.launch {
-                            val spec = spring<Float>(dampingRatio = 0.85f, stiffness = 320f)
+                            val spec = if (reduceMotion) tween<Float>(100) else spring<Float>(dampingRatio = 0.85f, stiffness = 320f)
                             if (scaleA.value > 1.5f) {
                                 dismissDy = 0f
                                 launch { scaleA.animateTo(1f, spec) }
@@ -601,10 +661,14 @@ private fun ViewerPage(
             .pointerInput(uri) {
                 detectVerticalDragGestures(
                     onDragStart = { if (scaleA.value <= 1.01f) dragging = true },
-                    onDragCancel = { if (dismissDy < 420f) { dragging = false } },
+                    onDragCancel = {
+                        dragging = false
+                        dismissDy = 0f
+                    },
                     onDragEnd = {
                         dragging = false
-                        if (dismissDy > 420f) onDismissDown() else dismissDy = 0f
+                        val thresholdPx = with(density) { 140.dp.toPx() }
+                        if (dismissDy > thresholdPx) onDismissDown() else dismissDy = 0f
                     },
                     onVerticalDrag = { change, amount ->
                         if (scaleA.value <= 1.01f) {
@@ -688,6 +752,13 @@ private fun ViewerPage(
                 },
                 contentScale = ContentScale.Fit,
             )
+        } else if (loadFailed) {
+            Text(
+                "Couldn't load this photo", color = Color.White.copy(alpha = 0.7f),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        } else {
+            CircularProgressIndicator(color = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(34.dp))
         }
     }
 }
@@ -729,10 +800,13 @@ private fun RedevelopSheet(
     val films = Film.entries
     val pagerState = rememberPagerState(initialPage = films.indexOf(selected)) { films.size }
     LaunchedEffect(pagerState.currentPage) {
-        selected = films[pagerState.currentPage]
-        if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        val picked = films[pagerState.currentPage]
+        if (picked != selected) {
+            selected = picked
+            if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
     }
-    Box(
+    BoxWithConstraints(
         modifier = Modifier.fillMaxSize()
             .background(Color.Black.copy(alpha = 0.45f))
             .clickable { onDismiss() },
@@ -741,6 +815,8 @@ private fun RedevelopSheet(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                .heightIn(max = maxHeight * 0.94f)
+                .verticalScroll(rememberScrollState())
                 .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
                 .background(Color(0xFF1C1C1E))
                 .clickable(
@@ -964,12 +1040,17 @@ private fun RedevelopScaleSlider(
     description: String,
 ) {
     val haptic = LocalHapticFeedback.current
+    // pointerInput(Unit) never relaunches: always read the latest value/callback,
+    // or returning a slider to its initial value compares against the stale
+    // first-composition value and never fires.
+    val currentValue by rememberUpdatedState(value)
+    val currentOnValue by rememberUpdatedState(onValue)
 
     fun applySteps(steps: Int) {
         val clamped = steps.coerceIn(0, 20)
         val newValue = clamped / 10f
-        if (newValue != value) {
-            onValue(newValue)
+        if (newValue != currentValue) {
+            currentOnValue(newValue)
             if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
     }
@@ -1049,14 +1130,17 @@ private fun RedevelopEvSlider(
     description: String,
 ) {
     val haptic = LocalHapticFeedback.current
+    val currentValue by rememberUpdatedState(value)
+    val currentOnValue by rememberUpdatedState(onValue)
 
     fun applySteps(steps: Int) {
         val clamped = steps.coerceIn(-6, 6)
         val newValue = clamped / 3f
-        if (newValue != value) {
-            onValue(newValue)
+        val cur = currentValue
+        if (newValue != cur) {
+            currentOnValue(newValue)
             if (hapticsOn) {
-                val crossedZero = (value > 0f && newValue <= 0f) || (value < 0f && newValue >= 0f)
+                val crossedZero = (cur > 0f && newValue <= 0f) || (cur < 0f && newValue >= 0f)
                 haptic.performHapticFeedback(
                     if (crossedZero) HapticFeedbackType.Confirm else HapticFeedbackType.TextHandleMove
                 )

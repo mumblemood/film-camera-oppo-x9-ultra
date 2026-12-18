@@ -40,6 +40,7 @@
     <string name="roll_title">Roll</string>
     <string name="roll_empty">No photos yet. Take your first shot.</string>
     <string name="back_to_camera">Back to camera</string>
+    <string name="back_action">Back</string>
     <string name="share">Share</string>
     <string name="delete">Delete</string>
     <string name="compare_hold">Hold to compare</string>

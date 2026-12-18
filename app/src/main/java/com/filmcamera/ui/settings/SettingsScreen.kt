@@ -89,7 +89,7 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
             .background(FilmTokens.Bg)
             .padding(top = topSystemInset()),
     ) {
-        IosTopBar(onBack = onBack, backDescription = stringResource(R.string.settings_title)) {
+        IosTopBar(onBack = onBack, backDescription = stringResource(R.string.back_action)) {
             Text(stringResource(R.string.settings_title), fontFamily = displayFont, color = Color.White, fontSize = 28.sp)
         }
 
