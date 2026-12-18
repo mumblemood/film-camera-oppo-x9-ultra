@@ -49,7 +49,7 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
         caScale: Float,
     ): Int
 
-    private fun ensurePack(profileId: String): File? {
+    internal fun ensurePack(profileId: String): File? {
         val dest = File(appContext.filesDir, "packs/$profileId")
         val marker = File(dest, "pack.sha256")
         // Compare against asset marker; recopy when missing or changed.
