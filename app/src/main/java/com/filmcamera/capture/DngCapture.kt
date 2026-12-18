@@ -65,14 +65,32 @@ object DngCapture {
         // first free number and report it back so the develop/output name matches the file.
         val dir = File(context.filesDir, "dng/${film.profileId}").apply { mkdirs() }
         var frame = frameNumber.coerceAtLeast(1)
-        var dng = File(dir, "frame_%04d.dng".format(frame))
-        while (dng.exists() && frame < 9999) {
+        fun nameFor(ext: String) = "frame_" + "%04d".format(java.util.Locale.US, frame) + ext
+        var dng = File(dir, nameFor(".dng"))
+        while (dng.exists()) {
             frame++
-            dng = File(dir, "frame_%04d.dng".format(frame))
+            dng = File(dir, nameFor(".dng"))
         }
-        val sidecar = File(dir, "frame_%04d.json".format(frame))
-        val ok = capture(dng)
-        if (!ok) throw java.io.IOException("RAW capture failed")
+        // Reserve the file NOW: a second capture selecting in parallel must not pick
+        // the same frame and overwrite this shot when its write lands seconds later.
+        if (!dng.createNewFile()) {
+            // Lost a race anyway: advance once more (bounded loop above handles normal cases).
+            frame++
+            dng = File(dir, nameFor(".dng"))
+            dng.createNewFile()
+        }
+        val sidecar = File(dir, nameFor(".json"))
+        val ok = try {
+            capture(dng)
+        } catch (e: Exception) {
+            dng.delete(); sidecar.delete()
+            throw e
+        }
+        if (!ok) {
+            // Never leave a partial/orphaned DNG occupying the frame number.
+            dng.delete(); sidecar.delete()
+            throw java.io.IOException("RAW capture failed")
+        }
         // Sidecar (best-effort; DNG itself is the contract).
         runCatching {
             sidecar.writeText(

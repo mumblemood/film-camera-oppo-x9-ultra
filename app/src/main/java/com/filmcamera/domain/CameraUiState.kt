@@ -47,7 +47,12 @@ data class DevelopJob(
     val dngPath: String,
     val frameNumber: Int,
     val state: DevelopJobState = DevelopJobState.Queued,
-)
+) {
+    init {
+        require(id.isNotBlank()) { "job id must not be blank" }
+        require(dngPath.isNotBlank()) { "dng path must not be blank" }
+    }
+}
 
 data class CameraUiState(
     val film: Film = Film.PORTRA_400,
@@ -79,6 +84,8 @@ data class CameraUiState(
     val rawSupported: Boolean = true,
     val thermalWarning: Boolean = false,
     val storageLow: Boolean = false,
+    /** Torch available on the active lens (FLASH_INFO_AVAILABLE). */
+    val flashAvailable: Boolean = true,
 ) {
     init {
         require(evComp in Exposure.EV_COMP_MIN..Exposure.EV_COMP_MAX) { "evComp out of range: $evComp" }
@@ -107,6 +114,7 @@ object DevelopTransitions {
 
     /** Worker reports progress; must stay in [0,1] and not go backwards within a stage. */
     fun progress(state: DevelopJobState.Running, progress: Float): DevelopJobState.Running {
+        require(progress.isFinite()) { "progress must be finite: $progress" }
         val p = progress.coerceIn(0f, 1f)
         require(p >= state.progress) { "progress must be monotonic: ${state.progress} -> $p" }
         return state.copy(progress = p)
@@ -118,7 +126,9 @@ object DevelopTransitions {
 
     /** Retry (§11.5): failed job re-queues from its kept DNG. */
     fun retry(job: DevelopJob): DevelopJob {
-        require(job.state is DevelopJobState.Failed) { "only Failed jobs can retry" }
+        val failed = job.state as? DevelopJobState.Failed
+            ?: throw IllegalStateException("only Failed jobs can retry")
+        require(failed.retryable) { "job is not retryable: ${failed.reason}" }
         return job.copy(state = DevelopJobState.Queued)
     }
 

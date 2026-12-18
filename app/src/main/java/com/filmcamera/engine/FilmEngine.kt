@@ -1,5 +1,6 @@
 package com.filmcamera.engine
 
+import com.filmcamera.domain.Exposure
 import com.filmcamera.domain.Film
 import com.filmcamera.domain.FilmPath
 import java.io.File
@@ -24,9 +25,6 @@ data class EngineParams(
     /** Path N only: auto print exposure ON mimics lab printer (§8.1). Inert on Path P. */
     val autoPrintExposure: Boolean = true,
     val printExposureCompensationEv: Float = 0f,
-    /** Frame-max for highlight boost. Reference boost is image-global (§8.3/ADR-001);
-     *  computed by caller from scene-linear frame, never baked into tables. */
-    val highlightBoostFrameMax: Float? = null,
     val gamut: OutputGamut = OutputGamut.SRGB,
     /** Clockwise display rotation to apply (0/90/180/270), or -1 to use the DNG tag. Auto from orientation sensors. */
     val rotationDegrees: Int = -1,
@@ -44,8 +42,8 @@ data class DevelopRequest(
     /** Kept DNG (capture/develop contract, §5) — never deleted on failure (§11.5). */
     val dngFile: File,
     val params: EngineParams,
-    /** Capture AE bias actually applied (§6.3); develop restores ×2^(+appliedBias) (§7.9). Default −0.7 EV. */
-    val appliedAeBiasEv: Float = -0.7f,
+    /** Capture AE bias actually applied (§6.3); develop restores ×2^(−appliedBias) (§7.9). */
+    val appliedAeBiasEv: Float = Exposure.AE_BIAS_EV,
     /** Per-device constant (§7.9/M8). 1.0 until calibrated — flagged in XMP until then. */
     val kDevice: Float = 1.0f,
     /**
@@ -61,7 +59,7 @@ data class DevelopRequest(
 )
 
 data class DevelopResult(
-    /** MediaStore uri string of the written final image. */
+    /** Temp RGB file path written by the engine (worker saves it to MediaStore). */
     val uriString: String,
     val engineVersion: String,
     val dataPackHash: String,

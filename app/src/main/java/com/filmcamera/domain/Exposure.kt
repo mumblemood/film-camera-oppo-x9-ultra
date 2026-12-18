@@ -26,7 +26,12 @@ object Exposure {
     const val EV_COMP_MIN = -2f
     const val EV_COMP_MAX = 2f
 
-    fun clampEvComp(ev: Float): Float = ev.coerceIn(EV_COMP_MIN, EV_COMP_MAX)
+    fun clampEvComp(ev: Float): Float = when {
+        ev.isNaN() -> 0f
+        ev == Float.POSITIVE_INFINITY -> EV_COMP_MAX
+        ev == Float.NEGATIVE_INFINITY -> EV_COMP_MIN
+        else -> ev.coerceIn(EV_COMP_MIN, EV_COMP_MAX)
+    }
 
     /**
      * Develop-stage restore factor for capture bias.
@@ -37,14 +42,20 @@ object Exposure {
      * here is unambiguous; v0.2.0 shipped the wrong direction and photos were
      * ~1.4 EV too dark — fixed in 0.2.1.)
      */
-    fun restoreFactor(biasEv: Float): Float = 2f.pow(-biasEv)
+    fun restoreFactor(biasEv: Float): Float {
+        if (!biasEv.isFinite()) return 1f
+        return 2f.pow(-biasEv.coerceIn(-16f, 16f))
+    }
 
     /**
-     * Exposure normalisation (§7.9): value × 2^(+bias) × K_device, so an 18% grey
+     * Exposure normalisation (§7.9): value × 2^(−bias) × K_device, so an 18% grey
      * card lands at 0.18. K_device is calibrated per phone model (M8, §13).
      */
-    fun normalize(value: Float, biasEv: Float, kDevice: Float): Float =
-        value * restoreFactor(biasEv) * kDevice
+    fun normalize(value: Float, biasEv: Float, kDevice: Float): Float {
+        if (!value.isFinite() || !kDevice.isFinite()) return 0f
+        val out = value * restoreFactor(biasEv) * kDevice
+        return if (out.isFinite()) out else 0f
+    }
 
     /**
      * K_device from a grey-card measurement: K = 0.18 / measuredLinearGrey
@@ -52,8 +63,10 @@ object Exposure {
      * passing the post-restore measurement).
      */
     fun kDeviceFromGreyCard(measuredLinearGreyPostRestore: Float): Float {
-        require(measuredLinearGreyPostRestore > 0f) { "grey measurement must be positive" }
-        return 0.18f / measuredLinearGreyPostRestore
+        require(measuredLinearGreyPostRestore > 0f && measuredLinearGreyPostRestore.isFinite()) { "grey measurement must be positive" }
+        val k = 0.18f / measuredLinearGreyPostRestore
+        require(k.isFinite()) { "grey measurement too small" }
+        return k
     }
 
     /**
@@ -62,6 +75,7 @@ object Exposure {
      */
     fun sigmaPx(sigmaMm: Float, imageWidthPx: Int): Float {
         require(imageWidthPx > 0) { "image width must be positive" }
+        require(sigmaMm.isFinite() && sigmaMm >= 0f) { "sigma must be finite and >= 0" }
         return sigmaMm * (imageWidthPx.toFloat() / 36f)
     }
 
@@ -71,8 +85,8 @@ object Exposure {
      * Independent of Android auto-rotate lock (reads motion sensors directly).
      */
     fun snapOrientationDegrees(degrees: Int, previous: Int): Int {
-        if (degrees < 0) return ((previous % 360) + 360) % 360
         fun snapped(v: Int) = ((v + 45) / 90 * 90) % 360
+        if (degrees < 0) return snapped(((previous % 360) + 360) % 360)
         val prevSnapped = snapped(((previous % 360) + 360) % 360)
         var diff = (degrees - prevSnapped) % 360
         if (diff > 180) diff -= 360
@@ -89,8 +103,16 @@ object Exposure {
      * top-right landscape needs 0. (The mirrored (360-sensor-device) form was 180° off
      * in portrait; the naive (sensor-device) form was wrong for top-right landscape.)
      */
-    fun displayRotationCw(sensorRotationDegrees: Int, deviceDegrees: Int): Int =
-        ((sensorRotationDegrees + deviceDegrees) % 360 + 360) % 360
+    fun displayRotationCw(sensorRotationDegrees: Int, deviceDegrees: Int): Int {
+        // Snap both inputs to the nearest 90° multiple first: downstream (native EXIF
+        // mapping, focus rotation) assumes 0/90/180/270, and a corrupt/unsnapped input
+        // would otherwise map to different angles in different layers.
+        fun snap90(v: Int): Int {
+            val n = ((v % 360) + 360) % 360
+            return ((n + 45) / 90 * 90) % 360
+        }
+        return (snap90(sensorRotationDegrees) + snap90(deviceDegrees)) % 360
+    }
 
     /** Pixel size in µm for a frame of [imageWidthPx] treated as 36mm long edge. Port helper for native spatial passes. */
     fun pixelSizeUm(imageWidthPx: Int): Float {

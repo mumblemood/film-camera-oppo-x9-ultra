@@ -47,10 +47,9 @@ enum class Film(
         path = FilmPath.NEGATIVE_PRINT,
     ),
     /**
-     * Imagined film (spec §9). Base stock is DECIDED at M8 by ΔE fitting:
-     * candidates fujifilm_provia_100f (Fuji's design baseline) and
-     * kodak_kodachrome_64. Until then this is the Provia candidate —
-     * do not bake Classic Chrome assets before the M8 fit.
+     * Imagined film (spec §9), baked from the Provia 100F profile as a positive
+     * scan (Path P) — the M8 ΔE fit vs Fuji X pairs is still pending, so the
+     * base-stock choice remains provisional pending hardware evidence.
      */
     CLASSIC_CHROME(
         profileId = "fujifilm_provia_100f",
@@ -91,7 +90,7 @@ enum class Film(
         paperProfileId = null,
         label = "Velvia 100",
         iso = 100,
-        accentArgb = 0xFF2E7D32L,
+        accentArgb = 0xFF66BB6AL,
         path = FilmPath.POSITIVE_SCAN,
     ),
     KODACHROME_64(
@@ -181,5 +180,5 @@ enum class Film(
     );
 
     /** Edge-print label echoing film rebate markings (spec §11.3), e.g. "PORTRA 400 ▸ 14 ▸ 14A". */
-    fun edgePrint(frameNumber: Int): String = "${label.uppercase()} ▸ $frameNumber ▸ ${frameNumber}A"
+    fun edgePrint(frameNumber: Int): String = "${label.uppercase(java.util.Locale.US)} ▸ $frameNumber ▸ ${frameNumber}A"
 }

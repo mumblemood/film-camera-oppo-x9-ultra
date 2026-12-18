@@ -63,11 +63,23 @@ fun main() {
     check("gold profile id", Film.GOLD_200.profileId == "kodak_gold_200")
     check("c200 profile id", Film.FUJI_C200.profileId == "fujifilm_c200")
     check("edge print format", Film.PORTRA_400.edgePrint(14) == "PORTRA 400 ▸ 14 ▸ 14A", Film.PORTRA_400.edgePrint(14))
+    check("film profile ids unique", Film.entries.map { it.profileId }.distinct().size == Film.entries.size)
+    check("film labels unique", Film.entries.map { it.label }.distinct().size == Film.entries.size)
+    check("film iso sane", Film.entries.all { it.iso in 1..12800 })
+    check("positives have no paper", Film.entries.filter { it.path == FilmPath.POSITIVE_SCAN }.all { it.paperProfileId == null })
+    check("negatives all have papers", Film.entries.filter { it.path == FilmPath.NEGATIVE_PRINT }.all { !it.paperProfileId.isNullOrBlank() })
 
     // --- §6.3/§7.9 exposure ---
     check("ae bias -0.3", Exposure.AE_BIAS_EV == -0.3f)
     check("restore factor 2^0.7 (signed bias -0.7)", approx(Exposure.restoreFactor(-0.7f), 1.624505f, 1e-5f), "${Exposure.restoreFactor(-0.7f)}")
     check("ev clamp", Exposure.clampEvComp(3f) == 2f && Exposure.clampEvComp(-3f) == -2f)
+    check("ev clamp NaN -> 0", Exposure.clampEvComp(Float.NaN) == 0f)
+    check("ev clamp Inf -> bounds", Exposure.clampEvComp(Float.POSITIVE_INFINITY) == 2f && Exposure.clampEvComp(Float.NEGATIVE_INFINITY) == -2f)
+    check("restore factor NaN finite", Exposure.restoreFactor(Float.NaN).isFinite())
+    check("normalize nonfinite -> 0", Exposure.normalize(Float.NaN, 0f, 1f) == 0f && Exposure.normalize(1f, 0f, Float.NaN) == 0f)
+    check("grey card rejects NaN/tiny", runCatching { Exposure.kDeviceFromGreyCard(Float.NaN) }.isFailure &&
+        runCatching { Exposure.kDeviceFromGreyCard(1e-45f) }.isFailure)
+    check("sigma rejects negative", runCatching { Exposure.sigmaPx(-1f, 4000) }.isFailure)
     check("grey card norm: 0.18 at K", run {
         val k = Exposure.kDeviceFromGreyCard(0.09f) // measured post-restore grey = 0.09
         approx(Exposure.normalize(0.09f, biasEv = 0f, kDevice = k), 0.18f, 1e-5f)
@@ -104,11 +116,37 @@ fun main() {
     check("done next() rejected", runCatching { DevelopTransitions.next(job.state) }.isFailure)
     val failed = job.copy(state = DevelopTransitions.fail("engine not baked"))
     check("retry requeues", DevelopTransitions.retry(failed).state is DevelopJobState.Queued)
+    val failedNoRetry = job.copy(state = DevelopTransitions.fail("corrupt dng", retryable = false))
+    check("retry non-retryable rejected", runCatching { DevelopTransitions.retry(failedNoRetry) }.isFailure)
+    check("retry queued rejected", runCatching { DevelopTransitions.retry(DevelopJob("x", Film.GOLD_200, "/tmp/a.dng", 1)) }.isFailure)
+    check("progress NaN rejected", runCatching {
+        DevelopTransitions.progress(DevelopJobState.Running(Stage.RAW, 0f), Float.NaN)
+    }.isFailure)
 
     // --- §11.6 UiState invariants ---
     check("ui defaults", CameraUiState().film == Film.PORTRA_400 && CameraUiState().rawSupported)
     check("ui ev range enforced", runCatching { CameraUiState(evComp = 3f) }.isFailure)
     check("ui zoom range enforced", runCatching { CameraUiState(zoom = 3f) }.isFailure)
+    check("ui NaN ev/zoom rejected", runCatching { CameraUiState(evComp = Float.NaN) }.isFailure &&
+        runCatching { CameraUiState(zoom = Float.NaN) }.isFailure)
+    check("ui boundary values accepted", runCatching { CameraUiState(evComp = 2f, zoom = 2f) }.isSuccess &&
+        runCatching { CameraUiState(evComp = -2f, zoom = 1f) }.isSuccess)
+
+    // --- FrameFit full-sensor (the app's actual entry point) + degenerate windows ---
+    check("fullsensor portrait width-bound", run {
+        val s = FrameFit.frameSizeFullSensor(750f, 2000f, portrait = true)
+        approx(s.width, 750f, 1e-3f) && approx(s.height, 1000f, 1e-3f)
+    })
+    check("fullsensor landscape height-bound", run {
+        val s = FrameFit.frameSizeFullSensor(2000f, 300f, portrait = false)
+        approx(s.width, 400f, 1e-3f) && approx(s.height, 300f, 1e-3f)
+    })
+    check("frame degenerate sizes are zero, not throws", run {
+        val a = FrameFit.frameSizeFullSensor(750f, 0f, portrait = true)
+        val b = FrameFit.frameSize(0f, 100f)
+        val c = FrameFit.frameSizeForScreen(750f, 100f, 264f)
+        a.width == 0f && b.width == 0f && c.width == 0f && a.aspect == 0f
+    })
 
     // --- Orientation snap (hysteresis, flat keeps previous) ---
     check("snap 10 -> 0", Exposure.snapOrientationDegrees(10, 0) == 0)
@@ -117,6 +155,8 @@ fun main() {
     check("snap flat keeps prev", Exposure.snapOrientationDegrees(-1, 90) == 90)
     check("snap 350 -> 0", Exposure.snapOrientationDegrees(350, 0) == 0)
     check("display rotation cw (sensor+device)", Exposure.displayRotationCw(90, 0) == 90 && Exposure.displayRotationCw(90, 90) == 180 && Exposure.displayRotationCw(90, 270) == 0)
+    check("display rotation snaps corrupt inputs", Exposure.displayRotationCw(180, 180) == 0 && Exposure.displayRotationCw(90, -1) == 90)
+    check("snap negative keeps snapped prev", Exposure.snapOrientationDegrees(-1, 37) == 0)
 
     println(if (failures == 0) "\nALL PASS" else "\n$failures FAILURES")
     exitProcess(if (failures == 0) 0 else 1)
