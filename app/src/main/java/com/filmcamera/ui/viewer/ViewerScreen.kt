@@ -194,6 +194,8 @@ fun ViewerScreen(
     val keptDngPath = remember(currentUri) {
         Prefs.dngForUri(context, currentUri.toString())?.takeIf { File(it).exists() }
     }
+    // Fork: clear (no-film) copy saved next to every develop — compare works without RAW.
+    val clearUri = remember(currentUri) { com.filmcamera.work.ClearCopy.clearFor(context, currentUri) }
     val currentMeta by produceState<PhotoMeta?>(initialValue = null, currentUri) {
         value = withContext(Dispatchers.IO) { parseMeta(context, currentUri) }
     }
@@ -211,6 +213,8 @@ fun ViewerScreen(
     var neutralBitmapState by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     var neutralUriState by remember { mutableStateOf<Uri?>(null) }
     var showingNeutral by remember { mutableStateOf(false) }
+    // Still held? A render that finishes after release must not stick on screen.
+    var compareHeld by remember { mutableStateOf(false) }
 
     val dateTitle = currentMeta?.dateMs?.let { SimpleDateFormat("d MMM yyyy", Locale.US).format(Date(it)) } ?: ""
     val timePart = currentMeta?.dateMs?.let { SimpleDateFormat("HH:mm", Locale.US).format(Date(it)) } ?: ""
@@ -321,13 +325,26 @@ fun ViewerScreen(
             }
             CompareButton(
                 uri = currentUri,
-                enabled = keptDngPath != null,
+                enabled = keptDngPath != null || clearUri != null,
                 tint = Color.White, modifier = Modifier.weight(1f),
                 onEngaged = {
                     if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.Confirm)
                     Prefs.compareHintShown = true
+                    compareHeld = true
+                    val engagedUri = currentUri
                     val dngPath = Prefs.dngForUri(context, currentUri.toString())
-                    if (dngPath != null) {
+                    if (neutralUriState == engagedUri && neutralBitmapState != null) {
+                        showingNeutral = true  // already rendered/loaded for this photo
+                    } else if (clearUri != null) {
+                        scope.launch {
+                            val clearBmp = withContext(Dispatchers.IO) { runCatching { decodeSampled(context, clearUri) }.getOrNull() }
+                            if (clearBmp != null) {
+                                neutralBitmapState = clearBmp
+                                neutralUriState = engagedUri
+                                showingNeutral = compareHeld
+                            }
+                        }
+                    } else if (dngPath != null) {
                         scope.launch {
                             val out = File(context.cacheDir, "neutral_${currentUri.lastPathSegment}.rgb")
                             val bias = runCatching {
@@ -348,13 +365,13 @@ fun ViewerScreen(
                                 neutralBitmapState = withContext(Dispatchers.IO) {
                                     runCatching { MediaSaver.toBitmap(MediaSaver.readRgbFile(out)) }.getOrNull()
                                 }
-                                neutralUriState = currentUri
-                                showingNeutral = neutralBitmapState != null
+                                neutralUriState = engagedUri
+                                showingNeutral = compareHeld && neutralBitmapState != null
                             }
                         }
                     }
                 },
-                onReleased = { showingNeutral = false },
+                onReleased = { compareHeld = false; showingNeutral = false },
             )
             ViewerToolButton(
                 glyph = ToolbarGlyph.REDEVELOP, caption = stringResource(R.string.redevelop_as),
@@ -420,6 +437,7 @@ fun ViewerScreen(
                             showDeleteConfirm = false
                             val deleted = currentUri
                             context.contentResolver.delete(deleted, null)
+                            com.filmcamera.work.ClearCopy.deleteFor(context, deleted)
                             val newPages = pages - deleted
                             pages = newPages
                             if (newPages.isNotEmpty()) {
