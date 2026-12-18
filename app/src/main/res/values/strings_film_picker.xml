@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Film picker sheet (fork addition; separate file keeps upstream strings.xml merges clean). -->
+<resources>
+    <string name="film_picker_title">Choose film</string>
+    <string name="film_picker_open">Show all films</string>
+    <string name="film_picker_grid">Grid</string>
+    <string name="film_picker_list">List</string>
+    <string name="film_picker_source_live">Viewfinder</string>
+    <string name="film_picker_source_chart">Test chart</string>
+    <string name="film_picker_no_viewfinder">Camera not ready, showing the test chart.</string>
+    <string name="film_picker_note">Previews show each film\'s colour and tone. Grain and halation appear only in the developed photo.</string>
+    <string name="film_picker_kind_negative">Negative</string>
+    <string name="film_picker_kind_slide">Slide</string>
+    <string name="film_picker_kind_cine">Cine</string>
+</resources>
