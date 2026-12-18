@@ -59,6 +59,7 @@ import com.filmcamera.ui.roll.RollScreen
 import com.filmcamera.ui.roll.queryPhotos
 import com.filmcamera.ui.settings.SettingsScreen
 import com.filmcamera.ui.theme.FilmCameraTheme
+import com.filmcamera.ui.viewer.RedevelopTweaks
 import com.filmcamera.ui.viewer.ViewerScreen
 import com.filmcamera.work.DevelopWorker
 import kotlinx.coroutines.CancellationException
@@ -426,7 +427,7 @@ class MainActivity : ComponentActivity() {
                     cameraKeyFocusAction = { viewModel.focusAtDisplay(0.5f, 0.5f) }
                 }
 
-                fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, halationScale: Float = 1f, grainScale: Float = 1f, bloomScale: Float = 0f, caScale: Float = 0f) {
+                fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, tweaks: RedevelopTweaks = RedevelopTweaks()) {
                     if (!java.io.File(dngPath).exists()) {
                         // JPEG-only photo (Keep RAW was off): no DNG to re-develop from.
                         Toast.makeText(applicationContext, getString(R.string.redevelop_unavailable), Toast.LENGTH_SHORT).show()
@@ -461,10 +462,37 @@ class MainActivity : ComponentActivity() {
                             extraEv.coerceIn(Exposure.EV_COMP_MIN, Exposure.EV_COMP_MAX),
                         isRedevelop = true,
                         sceneEv = capturedSceneEv,
-                        halationScale = halationScale,
-                        grainScale = grainScale,
-                        bloomScale = bloomScale,
-                        caScale = caScale,
+                        halationScale = tweaks.halationScale,
+                        grainScale = tweaks.grainScale,
+                        bloomScale = tweaks.bloomScale,
+                        caScale = tweaks.caScale,
+                        printExposureCompensationEv = tweaks.printExposureCompensationEv,
+                        autoPrintExposure = tweaks.autoPrintExposure,
+                        scatterScale = tweaks.scatterScale,
+                        halationSize = tweaks.halationSize,
+                        boostScale = tweaks.boostScale,
+                        grainSize = tweaks.grainSize,
+                        dirAmount = tweaks.dirAmount,
+                        dirSpread = tweaks.dirSpread,
+                        unsharpScale = tweaks.unsharpScale,
+                        bwCorrection = tweaks.bwCorrection,
+                        printGamma = tweaks.printGamma,
+                        printGammaR = tweaks.printGammaR,
+                        printGammaG = tweaks.printGammaG,
+                        printGammaB = tweaks.printGammaB,
+                        lensBlurUm = tweaks.lensBlurUm,
+                        scannerBlurUm = tweaks.scannerBlurUm,
+                        viewGlare = tweaks.viewGlare,
+                        preflashExposure = tweaks.preflashExposure,
+                        preflashM = tweaks.preflashM,
+                        preflashY = tweaks.preflashY,
+                        filtrationM = tweaks.filtrationM,
+                        filtrationY = tweaks.filtrationY,
+                        diffusionStrength = tweaks.diffusionStrength,
+                        diffusionFamily = tweaks.diffusionFamily,
+                        diffusionSize = tweaks.diffusionSize,
+                        diffusionWarmth = tweaks.diffusionWarmth,
+                        paperProfileId = tweaks.paperProfileId,
                     )
                     // Land on Roll so the pending tile (ring + frame + re-develop glyph)
                     // is the visible indicator that background developing is running.
@@ -520,6 +548,33 @@ class MainActivity : ComponentActivity() {
                                             grainScale = failed.grainScale,
                                             bloomScale = failed.bloomScale,
                                             caScale = failed.caScale,
+                                            printExposureCompensationEv = failed.printExposureCompensationEv,
+                                            autoPrintExposure = failed.autoPrintExposure,
+                                            scatterScale = failed.scatterScale,
+                                            halationSize = failed.halationSize,
+                                            boostScale = failed.boostScale,
+                                            grainSize = failed.grainSize,
+                                            dirAmount = failed.dirAmount,
+                                            dirSpread = failed.dirSpread,
+                                            unsharpScale = failed.unsharpScale,
+                                            bwCorrection = failed.bwCorrection,
+                                            printGamma = failed.printGamma,
+                                            printGammaR = failed.printGammaR,
+                                            printGammaG = failed.printGammaG,
+                                            printGammaB = failed.printGammaB,
+                                            lensBlurUm = failed.lensBlurUm,
+                                            scannerBlurUm = failed.scannerBlurUm,
+                                            viewGlare = failed.viewGlare,
+                                            preflashExposure = failed.preflashExposure,
+                                            preflashM = failed.preflashM,
+                                            preflashY = failed.preflashY,
+                                            filtrationM = failed.filtrationM,
+                                            filtrationY = failed.filtrationY,
+                                            diffusionStrength = failed.diffusionStrength,
+                                            diffusionFamily = failed.diffusionFamily,
+                                            diffusionSize = failed.diffusionSize,
+                                            diffusionWarmth = failed.diffusionWarmth,
+                                            paperProfileId = failed.paperProfileId,
                                         )
                                     } else {
                                         Prefs.removeFailedJob(applicationContext, failed.jobKey)
@@ -536,8 +591,8 @@ class MainActivity : ComponentActivity() {
                                 uris = d.uris,
                                 initialIndex = d.index,
                                 onBack = { dest = Dest.Roll },
-                                onRedevelop = { film, dng, ev, gamutInt, rotationOverride, halationScale, grainScale, bloomScale, caScale ->
-                                    redevelop(film, dng, ev, gamutInt, rotationOverride, halationScale, grainScale, bloomScale, caScale)
+                                onRedevelop = { film, dng, ev, gamutInt, rotationOverride, tweaks ->
+                                    redevelop(film, dng, ev, gamutInt, rotationOverride, tweaks)
                                 },
                             )
                         }

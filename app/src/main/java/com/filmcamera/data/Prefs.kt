@@ -186,6 +186,34 @@ object Prefs {
         val grainScale: Float,
         val bloomScale: Float,
         val caScale: Float,
+        // Wave 1-3 re-develop tweaks (defaults = stock behaviour for legacy records):
+        val printExposureCompensationEv: Float = 0f,
+        val autoPrintExposure: Boolean = true,
+        val scatterScale: Float = 1f,
+        val halationSize: Float = 1f,
+        val boostScale: Float = 1f,
+        val grainSize: Float = 1f,
+        val dirAmount: Float = 1f,
+        val dirSpread: Float = 1f,
+        val unsharpScale: Float = 1f,
+        val bwCorrection: Boolean = true,
+        val printGamma: Float = 1f,
+        val printGammaR: Float = 1f,
+        val printGammaG: Float = 1f,
+        val printGammaB: Float = 1f,
+        val lensBlurUm: Float = 0f,
+        val scannerBlurUm: Float = 0f,
+        val viewGlare: Float = 0f,
+        val preflashExposure: Float = 0f,
+        val preflashM: Float = 0f,
+        val preflashY: Float = 0f,
+        val filtrationM: Float = 0f,
+        val filtrationY: Float = 0f,
+        val diffusionStrength: Float = 0f,
+        val diffusionFamily: Int = 0,
+        val diffusionSize: Float = 1f,
+        val diffusionWarmth: Float = 0f,
+        val paperProfileId: String = "",
     )
 
     private const val FAILED_KEY = "failed_jobs"
@@ -215,6 +243,33 @@ object Prefs {
                 grainScale = o.optDouble("grainScale", 1.0).toFloat(),
                 bloomScale = o.optDouble("bloomScale", 0.0).toFloat(),
                 caScale = o.optDouble("caScale", 0.0).toFloat(),
+                printExposureCompensationEv = o.optDouble("printExposureCompensationEv", 0.0).toFloat(),
+                autoPrintExposure = o.optBoolean("autoPrintExposure", true),
+                scatterScale = o.optDouble("scatterScale", 1.0).toFloat(),
+                halationSize = o.optDouble("halationSize", 1.0).toFloat(),
+                boostScale = o.optDouble("boostScale", 1.0).toFloat(),
+                grainSize = o.optDouble("grainSize", 1.0).toFloat(),
+                dirAmount = o.optDouble("dirAmount", 1.0).toFloat(),
+                dirSpread = o.optDouble("dirSpread", 1.0).toFloat(),
+                unsharpScale = o.optDouble("unsharpScale", 1.0).toFloat(),
+                bwCorrection = o.optBoolean("bwCorrection", true),
+                printGamma = o.optDouble("printGamma", 1.0).toFloat(),
+                printGammaR = o.optDouble("printGammaR", 1.0).toFloat(),
+                printGammaG = o.optDouble("printGammaG", 1.0).toFloat(),
+                printGammaB = o.optDouble("printGammaB", 1.0).toFloat(),
+                lensBlurUm = o.optDouble("lensBlurUm", 0.0).toFloat(),
+                scannerBlurUm = o.optDouble("scannerBlurUm", 0.0).toFloat(),
+                viewGlare = o.optDouble("viewGlare", 0.0).toFloat(),
+                preflashExposure = o.optDouble("preflashExposure", 0.0).toFloat(),
+                preflashM = o.optDouble("preflashM", 0.0).toFloat(),
+                preflashY = o.optDouble("preflashY", 0.0).toFloat(),
+                filtrationM = o.optDouble("filtrationM", 0.0).toFloat(),
+                filtrationY = o.optDouble("filtrationY", 0.0).toFloat(),
+                diffusionStrength = o.optDouble("diffusionStrength", 0.0).toFloat(),
+                diffusionFamily = o.optInt("diffusionFamily", 0),
+                diffusionSize = o.optDouble("diffusionSize", 1.0).toFloat(),
+                diffusionWarmth = o.optDouble("diffusionWarmth", 0.0).toFloat(),
+                paperProfileId = o.optString("paperProfileId", ""),
             )
         }
         return out.filter { it.dngPath.isNotEmpty() && it.filmProfileId.isNotEmpty() }
@@ -239,6 +294,21 @@ object Prefs {
                 put("sceneEv", job.sceneEv.toDouble()); put("halationScale", job.halationScale.toDouble())
                 put("grainScale", job.grainScale.toDouble()); put("bloomScale", job.bloomScale.toDouble())
                 put("caScale", job.caScale.toDouble())
+                put("printExposureCompensationEv", job.printExposureCompensationEv.toDouble())
+                put("autoPrintExposure", job.autoPrintExposure)
+                put("scatterScale", job.scatterScale.toDouble()); put("halationSize", job.halationSize.toDouble())
+                put("boostScale", job.boostScale.toDouble()); put("grainSize", job.grainSize.toFloat().toDouble())
+                put("dirAmount", job.dirAmount.toDouble()); put("dirSpread", job.dirSpread.toDouble())
+                put("unsharpScale", job.unsharpScale.toDouble()); put("bwCorrection", job.bwCorrection)
+                put("printGamma", job.printGamma.toDouble()); put("printGammaR", job.printGammaR.toDouble())
+                put("printGammaG", job.printGammaG.toDouble()); put("printGammaB", job.printGammaB.toDouble())
+                put("lensBlurUm", job.lensBlurUm.toDouble()); put("scannerBlurUm", job.scannerBlurUm.toDouble())
+                put("viewGlare", job.viewGlare.toDouble()); put("preflashExposure", job.preflashExposure.toDouble())
+                put("preflashM", job.preflashM.toDouble()); put("preflashY", job.preflashY.toDouble())
+                put("filtrationM", job.filtrationM.toDouble()); put("filtrationY", job.filtrationY.toDouble())
+                put("diffusionStrength", job.diffusionStrength.toDouble()); put("diffusionFamily", job.diffusionFamily)
+                put("diffusionSize", job.diffusionSize.toDouble()); put("diffusionWarmth", job.diffusionWarmth.toDouble())
+                put("paperProfileId", job.paperProfileId)
             }
         )
         sp.edit().putString(FAILED_KEY, kept.toString()).commit()

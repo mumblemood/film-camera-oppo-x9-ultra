@@ -49,6 +49,30 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
         caScale: Float,
         autoPrintExposure: Boolean,
         printExposureCompensationEv: Float,
+        scatterScale: Float,
+        halationSize: Float,
+        boostScale: Float,
+        grainSize: Float,
+        dirAmount: Float,
+        dirSpread: Float,
+        unsharpScale: Float,
+        bwCorrection: Boolean,
+        printGamma: Float,
+        printGammaR: Float,
+        printGammaG: Float,
+        printGammaB: Float,
+        lensBlurUm: Float,
+        scannerBlurUm: Float,
+        viewGlare: Float,
+        preflashExposure: Float,
+        preflashM: Float,
+        preflashY: Float,
+        filtrationM: Float,
+        filtrationY: Float,
+        diffusionStrength: Float,
+        diffusionFamily: Int,
+        diffusionSize: Float,
+        diffusionWarmth: Float,
     ): Int
 
     private fun ensurePack(profileId: String): File? {
@@ -96,16 +120,22 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
     override suspend fun develop(request: DevelopRequest, onProgress: suspend (Float) -> Unit): DevelopResult {
         if (request.png16) throw IllegalStateException("16-bit PNG not supported yet (JPEG path only)")
         if (!loaded) throw IllegalStateException("native engine library not loaded")
-        val packDir = ensurePack(request.params.film.profileId)
-            ?: throw EngineNotBakedException("no baked tables for ${request.params.film.profileId} — run bake (see CI)")
         fun fin(v: Float, fallback: Float) = if (v.isFinite()) v else fallback
+        fun gam(v: Float) = fin(v, 1f).takeIf { it > 0f }?.coerceIn(0.2f, 3f) ?: 1f
+        // Pack dir encodes film+paper (alt-paper packs are "<film>__<paper>").
+        val packId = request.params.paperProfileIdOverride
+            ?.takeIf { it.isNotBlank() && it != request.params.film.paperProfileId }
+            ?.let { "${request.params.film.profileId}__$it" }
+            ?: request.params.film.profileId
+        val packDir = ensurePack(packId)
+            ?: throw EngineNotBakedException("no baked tables for $packId — run bake (see CI)")
         _progress.value = 0f
         val t0 = System.nanoTime()
         val rc = withContext(Dispatchers.Default) {
             nativeDevelop(
                 request.dngFile.absolutePath,
                 request.outputFile.absolutePath,
-                request.params.film.profileId,
+                packId,
                 request.params.film.paperProfileId,
                 fin(request.params.filmEv, 0f),
                 fin(request.appliedAeBiasEv, com.filmcamera.domain.Exposure.AE_BIAS_EV),
@@ -121,15 +151,39 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
                 fin(request.params.caScale, 0f).coerceIn(0f, 4f),
                 request.params.autoPrintExposure,
                 fin(request.params.printExposureCompensationEv, 0f).coerceIn(-4f, 4f),
+                fin(request.params.scatterScale, 1f).coerceIn(0f, 4f),
+                fin(request.params.halationSize, 1f).coerceIn(0.05f, 4f),
+                fin(request.params.boostScale, 1f).coerceIn(0f, 4f),
+                fin(request.params.grainSize, 1f).coerceIn(0.05f, 4f),
+                fin(request.params.dirAmount, 1f).coerceIn(0f, 1f),
+                fin(request.params.dirSpread, 1f).coerceIn(0.05f, 4f),
+                fin(request.params.unsharpScale, 1f).coerceIn(0f, 4f),
+                request.params.bwCorrection,
+                gam(request.params.printGamma),
+                gam(request.params.printGammaR),
+                gam(request.params.printGammaG),
+                gam(request.params.printGammaB),
+                fin(request.params.lensBlurUm, 0f).coerceIn(0f, 100f),
+                fin(request.params.scannerBlurUm, 0f).coerceIn(0f, 100f),
+                fin(request.params.viewGlare, 0f).coerceIn(0f, 0.5f),
+                fin(request.params.preflashExposure, 0f).coerceIn(0f, 2f),
+                fin(request.params.preflashM, 0f).coerceIn(-200f, 200f),
+                fin(request.params.preflashY, 0f).coerceIn(-200f, 200f),
+                fin(request.params.filtrationM, 0f).coerceIn(-200f, 200f),
+                fin(request.params.filtrationY, 0f).coerceIn(-200f, 200f),
+                fin(request.params.diffusionStrength, 0f).coerceIn(0f, 1f),
+                request.params.diffusionFamily.coerceIn(0, 3),
+                fin(request.params.diffusionSize, 1f).coerceIn(0.1f, 4f),
+                fin(request.params.diffusionWarmth, 0f).coerceIn(-1.5f, 1.5f),
             )
         }
-        if (rc == -1) throw EngineNotBakedException("pack missing/corrupt for ${request.params.film.profileId} (rc=$rc)")
-        if (rc != 0) throw IllegalStateException("native develop rc=$rc (${request.params.film.profileId})")
+        if (rc == -1) throw EngineNotBakedException("pack missing/corrupt for $packId (rc=$rc)")
+        if (rc != 0) throw IllegalStateException("native develop rc=$rc ($packId)")
         onProgress(1f)
         return DevelopResult(
             uriString = request.outputFile.absolutePath, // temp RGB file; worker saves to MediaStore
             engineVersion = engineVersion,
-            dataPackHash = packHashFor(request.params.film.profileId),
+            dataPackHash = packHashFor(packId),
             elapsedMs = (System.nanoTime() - t0) / 1_000_000,
         )
     }
@@ -143,6 +197,8 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
                 0f, if (appliedAeBiasEv.isFinite()) appliedAeBiasEv else com.filmcamera.domain.Exposure.AE_BIAS_EV, 1.0f,
                 if (gamut == OutputGamut.SRGB) 0 else 1, false,
                 appContext.filesDir.absolutePath, rotationDegrees, 0f, 1f, 1f, 0f, 0f, true, 0f,
+                1f, 1f, 1f, 1f, 1f, 1f, 1f, true,
+                1f, 1f, 1f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0, 1f, 0f,
             )
         }
         return rc == 0 && outFile.exists()

@@ -36,6 +36,52 @@ data class EngineParams(
     val bloomScale: Float = 0f,
     /** Lateral chromatic aberration strength (0 = off, default; re-develop option). */
     val caScale: Float = 0f,
+    // --- Upstream-parity re-develop controls (all default = stock behaviour) ---
+    /** In-emulsion scatter multiplier (split from halation; 1 = pack). */
+    val scatterScale: Float = 1f,
+    /** Spatial scale for scatter+halation sigmas (1 = pack). */
+    val halationSize: Float = 1f,
+    /** Highlight-boost amount multiplier (1 = pack boost). */
+    val boostScale: Float = 1f,
+    /** Grain particle size multiplier (1 = pack; scales particle area by size^2). */
+    val grainSize: Float = 1f,
+    /** DIR coupler correction amount 0..1 (1 = pack; clamped natively). */
+    val dirAmount: Float = 1f,
+    /** DIR inhibitor diffusion size multiplier (1 = pack). */
+    val dirSpread: Float = 1f,
+    /** Scanner unsharp amount multiplier (1 = pack). */
+    val unsharpScale: Float = 1f,
+    /** Scanner B/W point correction on/off (on = stock behaviour). */
+    val bwCorrection: Boolean = true,
+    /** Print curve gamma (Path N; 1 = pack curves). */
+    val printGamma: Float = 1f,
+    val printGammaR: Float = 1f,
+    val printGammaG: Float = 1f,
+    val printGammaB: Float = 1f,
+    /** Camera lens blur sigma in µm (0 = off). */
+    val lensBlurUm: Float = 0f,
+    /** Scanner lens blur sigma in µm (0 = off). */
+    val scannerBlurUm: Float = 0f,
+    /** Viewing glare fraction added from a blurred copy (Path N; 0 = off). */
+    val viewGlare: Float = 0f,
+    /** Paper preflash exposure (linear, relative mid-grey ≈1; 0 = off; Path N). */
+    val preflashExposure: Float = 0f,
+    /** Preflash filtration shifts in CC units (Path N). */
+    val preflashM: Float = 0f,
+    val preflashY: Float = 0f,
+    /** Enlarger filtration shifts in CC units (Path N; approximate per-channel exposure). */
+    val filtrationM: Float = 0f,
+    val filtrationY: Float = 0f,
+    /** Camera diffusion filter strength 0..1 (0 = off). */
+    val diffusionStrength: Float = 0f,
+    /** Diffusion family: 0=Black Pro-Mist, 1=Pro-Mist, 2=Glimmerglass, 3=CineBloom. */
+    val diffusionFamily: Int = 0,
+    /** Diffusion halo spatial scale multiplier. */
+    val diffusionSize: Float = 1f,
+    /** Diffusion halo warmth -1.5..1.5 (+ warm outer halo, - cool). */
+    val diffusionWarmth: Float = 0f,
+    /** Print paper override (pack selection); null = film's target paper. */
+    val paperProfileIdOverride: String? = null,
 )
 
 data class DevelopRequest(

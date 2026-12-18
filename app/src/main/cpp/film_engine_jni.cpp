@@ -31,7 +31,14 @@ Java_com_filmcamera_engine_NativeFilmEngine_nativeDevelop(
     jfloat filmEv, jfloat appliedAeBiasEv, jfloat kDevice,
     jint gamut, jboolean png16, jstring assetsDir, jint rotationDegrees, jfloat sceneEv,
     jfloat halationScale, jfloat grainScale, jfloat bloomScale, jfloat caScale,
-    jboolean autoPrintExposure, jfloat printExposureCompensationEv) {
+    jboolean autoPrintExposure, jfloat printExposureCompensationEv,
+    jfloat scatterScale, jfloat halationSize, jfloat boostScale, jfloat grainSize,
+    jfloat dirAmount, jfloat dirSpread, jfloat unsharpScale, jboolean bwCorrection,
+    jfloat printGamma, jfloat printGammaR, jfloat printGammaG, jfloat printGammaB,
+    jfloat lensBlurUm, jfloat scannerBlurUm, jfloat viewGlare,
+    jfloat preflashExposure, jfloat preflashM, jfloat preflashY,
+    jfloat filtrationM, jfloat filtrationY,
+    jfloat diffusionStrength, jint diffusionFamily, jfloat diffusionSize, jfloat diffusionWarmth) {
   (void)paperProfileId;  // pack selection is by film profile dir; paper encoded in pack choice
   if (!dngPath || !outputPath || !profileId || !assetsDir) return -2;
   if (png16) {
@@ -61,6 +68,30 @@ Java_com_filmcamera_engine_NativeFilmEngine_nativeDevelop(
   params.caScale = fin(caScale, 0.f);
   params.autoPrintExposure = autoPrintExposure != JNI_FALSE;
   params.printExposureCompensationEv = fin(printExposureCompensationEv, 0.f);
+  params.scatterScale = fin(scatterScale, 1.f);
+  params.halationSize = fin(halationSize, 1.f);
+  params.boostScale = fin(boostScale, 1.f);
+  params.grainSize = fin(grainSize, 1.f);
+  params.dirAmount = fin(dirAmount, 1.f);
+  params.dirSpread = fin(dirSpread, 1.f);
+  params.unsharpScale = fin(unsharpScale, 1.f);
+  params.bwCorrection = bwCorrection != JNI_FALSE;
+  params.printGamma = fin(printGamma, 1.f);
+  params.printGammaR = fin(printGammaR, 1.f);
+  params.printGammaG = fin(printGammaG, 1.f);
+  params.printGammaB = fin(printGammaB, 1.f);
+  params.lensBlurUm = fin(lensBlurUm, 0.f);
+  params.scannerBlurUm = fin(scannerBlurUm, 0.f);
+  params.viewGlare = fin(viewGlare, 0.f);
+  params.preflashExposure = fin(preflashExposure, 0.f);
+  params.preflashM = fin(preflashM, 0.f);
+  params.preflashY = fin(preflashY, 0.f);
+  params.filtrationM = fin(filtrationM, 0.f);
+  params.filtrationY = fin(filtrationY, 0.f);
+  params.diffusionStrength = fin(diffusionStrength, 0.f);
+  params.diffusionFamily = diffusionFamily;
+  params.diffusionSize = fin(diffusionSize, 1.f);
+  params.diffusionWarmth = fin(diffusionWarmth, 0.f);
   auto cb = [&](float f) {
     if (progressMid) {
       env->CallVoidMethod(thiz, progressMid, (jfloat)f);

@@ -21,6 +21,9 @@ enum class Film(
     /** Per-film UI accent, small marks only (spec §11.3). ARGB. */
     val accentArgb: Long,
     val path: FilmPath,
+    /** Alternate print paper offered in re-develop (cine stocks only): the RA-4
+     *  alternative to the default Vision 2383 cinema print film. */
+    val altPaperProfileId: String? = null,
 ) {
     PORTRA_400(
         profileId = "kodak_portra_400",
@@ -145,6 +148,7 @@ enum class Film(
         iso = 50,
         accentArgb = 0xFF9FB6C3L,
         path = FilmPath.NEGATIVE_PRINT,
+        altPaperProfileId = "kodak_portra_endura",
     ),
     VISION3_250D(
         profileId = "kodak_vision3_250d",
@@ -153,6 +157,7 @@ enum class Film(
         iso = 250,
         accentArgb = 0xFF7FA6B8L,
         path = FilmPath.NEGATIVE_PRINT,
+        altPaperProfileId = "kodak_portra_endura",
     ),
     VISION3_200T(
         profileId = "kodak_vision3_200t",
@@ -161,6 +166,7 @@ enum class Film(
         iso = 200,
         accentArgb = 0xFFD9A05AL,
         path = FilmPath.NEGATIVE_PRINT,
+        altPaperProfileId = "kodak_portra_endura",
     ),
     VISION3_500T(
         profileId = "kodak_vision3_500t",
@@ -169,6 +175,7 @@ enum class Film(
         iso = 500,
         accentArgb = 0xFFE08A3CL,
         path = FilmPath.NEGATIVE_PRINT,
+        altPaperProfileId = "kodak_portra_endura",
     ),
     VERITA_200D(
         profileId = "kodak_verita_200d",
@@ -177,8 +184,23 @@ enum class Film(
         iso = 200,
         accentArgb = 0xFFE4572EL,
         path = FilmPath.NEGATIVE_PRINT,
+        altPaperProfileId = "kodak_portra_endura",
     );
 
     /** Edge-print label echoing film rebate markings (spec §11.3), e.g. "PORTRA 400 ▸ 14 ▸ 14A". */
     fun edgePrint(frameNumber: Int): String = "${label.uppercase(java.util.Locale.US)} ▸ $frameNumber ▸ ${frameNumber}A"
+
+    /** Print papers offered for this stock in re-develop (default + optional alternate). */
+    fun paperOptions(): List<String> = listOfNotNull(paperProfileId, altPaperProfileId)
+
+    companion object {
+        fun paperLabel(paperId: String?): String = when (paperId) {
+            "kodak_2383" -> "2383 print film"
+            "kodak_portra_endura" -> "Portra Endura"
+            "kodak_endura_premier" -> "Endura Premier"
+            "fujifilm_crystal_archive_typeii" -> "Crystal Archive"
+            null -> "—"
+            else -> paperId
+        }
+    }
 }

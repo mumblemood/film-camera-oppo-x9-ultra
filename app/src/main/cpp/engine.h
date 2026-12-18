@@ -18,6 +18,27 @@ struct EngineParams {
   float grainScale = 1.f;     // runtime grain amount (0 = off, 1 = pack values, >1 = stronger/coarser)
   float bloomScale = 0.f;     // highlight bloom added back after halation (0 = off, default)
   float caScale = 0.f;        // lateral chromatic aberration strength (0 = off, default)
+  // Upstream-parity re-develop controls (defaults = stock behaviour):
+  float scatterScale = 1.f;
+  float halationSize = 1.f;
+  float boostScale = 1.f;
+  float grainSize = 1.f;
+  float dirAmount = 1.f;
+  float dirSpread = 1.f;
+  float unsharpScale = 1.f;
+  bool bwCorrection = true;
+  float printGamma = 1.f;
+  float printGammaR = 1.f, printGammaG = 1.f, printGammaB = 1.f;
+  float lensBlurUm = 0.f;
+  float scannerBlurUm = 0.f;
+  float viewGlare = 0.f;
+  float preflashExposure = 0.f;
+  float preflashM = 0.f, preflashY = 0.f;
+  float filtrationM = 0.f, filtrationY = 0.f;
+  float diffusionStrength = 0.f;
+  int diffusionFamily = 0;  // 0 BlackProMist 1 ProMist 2 Glimmerglass 3 CineBloom
+  float diffusionSize = 1.f;
+  float diffusionWarmth = 0.f;
 };
 
 // Returns 0 ok; -1 pack missing/corrupt; -2 bad args; -4 DNG develop failed; -5 IO failed.

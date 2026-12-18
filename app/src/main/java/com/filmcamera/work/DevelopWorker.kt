@@ -66,6 +66,33 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         val grainScale = inputData.getFloat(KEY_GRAIN, 1f)
         val bloomScale = inputData.getFloat(KEY_BLOOM, 0f)
         val caScale = inputData.getFloat(KEY_CA, 0f)
+        val printExposureCompensationEv = inputData.getFloat(KEY_PRINT_EXP_EV, 0f)
+        val autoPrintExposure = inputData.getBoolean(KEY_AUTO_PRINT, true)
+        val scatterScale = inputData.getFloat(KEY_SCATTER, 1f)
+        val halationSize = inputData.getFloat(KEY_HALATION_SIZE, 1f)
+        val boostScale = inputData.getFloat(KEY_BOOST, 1f)
+        val grainSize = inputData.getFloat(KEY_GRAIN_SIZE, 1f)
+        val dirAmount = inputData.getFloat(KEY_DIR_AMOUNT, 1f)
+        val dirSpread = inputData.getFloat(KEY_DIR_SPREAD, 1f)
+        val unsharpScale = inputData.getFloat(KEY_UNSHARP, 1f)
+        val bwCorrection = inputData.getBoolean(KEY_BW_CORRECTION, true)
+        val printGamma = inputData.getFloat(KEY_PRINT_GAMMA, 1f)
+        val printGammaR = inputData.getFloat(KEY_PRINT_GAMMA_R, 1f)
+        val printGammaG = inputData.getFloat(KEY_PRINT_GAMMA_G, 1f)
+        val printGammaB = inputData.getFloat(KEY_PRINT_GAMMA_B, 1f)
+        val lensBlurUm = inputData.getFloat(KEY_LENS_BLUR, 0f)
+        val scannerBlurUm = inputData.getFloat(KEY_SCANNER_BLUR, 0f)
+        val viewGlare = inputData.getFloat(KEY_VIEW_GLARE, 0f)
+        val preflashExposure = inputData.getFloat(KEY_PREFLASH, 0f)
+        val preflashM = inputData.getFloat(KEY_PREFLASH_M, 0f)
+        val preflashY = inputData.getFloat(KEY_PREFLASH_Y, 0f)
+        val filtrationM = inputData.getFloat(KEY_FILT_M, 0f)
+        val filtrationY = inputData.getFloat(KEY_FILT_Y, 0f)
+        val diffusionStrength = inputData.getFloat(KEY_DIFFUSION_STRENGTH, 0f)
+        val diffusionFamily = inputData.getInt(KEY_DIFFUSION_FAMILY, 0)
+        val diffusionSize = inputData.getFloat(KEY_DIFFUSION_SIZE, 1f)
+        val diffusionWarmth = inputData.getFloat(KEY_DIFFUSION_WARMTH, 0f)
+        val paperProfileId = inputData.getString(KEY_PAPER_PROFILE) ?: ""
         val jobKey = inputData.getString(KEY_JOB_KEY) ?: "$dngPath|$frame|${System.nanoTime()}"
         // A re-develop NEVER deletes its source RAW: the Keep-RAW toggle is a
         // capture-time choice for NEW shots, and deleting the only copy as a
@@ -95,6 +122,33 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                         grainScale = grainScale,
                         bloomScale = bloomScale,
                         caScale = caScale,
+                        printExposureCompensationEv = printExposureCompensationEv,
+                        autoPrintExposure = autoPrintExposure,
+                        scatterScale = scatterScale,
+                        halationSize = halationSize,
+                        boostScale = boostScale,
+                        grainSize = grainSize,
+                        dirAmount = dirAmount,
+                        dirSpread = dirSpread,
+                        unsharpScale = unsharpScale,
+                        bwCorrection = bwCorrection,
+                        printGamma = printGamma,
+                        printGammaR = printGammaR,
+                        printGammaG = printGammaG,
+                        printGammaB = printGammaB,
+                        lensBlurUm = lensBlurUm,
+                        scannerBlurUm = scannerBlurUm,
+                        viewGlare = viewGlare,
+                        preflashExposure = preflashExposure,
+                        preflashM = preflashM,
+                        preflashY = preflashY,
+                        filtrationM = filtrationM,
+                        filtrationY = filtrationY,
+                        diffusionStrength = diffusionStrength,
+                        diffusionFamily = diffusionFamily,
+                        diffusionSize = diffusionSize,
+                        diffusionWarmth = diffusionWarmth,
+                        paperProfileId = paperProfileId,
                     ),
                 )
             }.onFailure { Log.w(LOG_TAG, "could not record failed job", it) }
@@ -137,6 +191,33 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                                     grainScale = grainScale,
                                     bloomScale = bloomScale,
                                     caScale = caScale,
+                                    printExposureCompensationEv = printExposureCompensationEv,
+                                    autoPrintExposure = autoPrintExposure,
+                                    scatterScale = scatterScale,
+                                    halationSize = halationSize,
+                                    boostScale = boostScale,
+                                    grainSize = grainSize,
+                                    dirAmount = dirAmount,
+                                    dirSpread = dirSpread,
+                                    unsharpScale = unsharpScale,
+                                    bwCorrection = bwCorrection,
+                                    printGamma = printGamma,
+                                    printGammaR = printGammaR,
+                                    printGammaG = printGammaG,
+                                    printGammaB = printGammaB,
+                                    lensBlurUm = lensBlurUm,
+                                    scannerBlurUm = scannerBlurUm,
+                                    viewGlare = viewGlare,
+                                    preflashExposure = preflashExposure,
+                                    preflashM = preflashM,
+                                    preflashY = preflashY,
+                                    filtrationM = filtrationM,
+                                    filtrationY = filtrationY,
+                                    diffusionStrength = diffusionStrength,
+                                    diffusionFamily = diffusionFamily,
+                                    diffusionSize = diffusionSize,
+                                    diffusionWarmth = diffusionWarmth,
+                                    paperProfileIdOverride = paperProfileId.takeIf { it.isNotBlank() },
                                 ),
                                 appliedAeBiasEv = appliedBias,
                                 sceneEvCompensationEv = sceneEv,
@@ -247,6 +328,33 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         const val KEY_GRAIN = "grain_scale"
         const val KEY_BLOOM = "bloom_scale"
         const val KEY_CA = "ca_scale"
+        const val KEY_PRINT_EXP_EV = "print_exp_ev"
+        const val KEY_AUTO_PRINT = "auto_print"
+        const val KEY_SCATTER = "scatter_scale"
+        const val KEY_HALATION_SIZE = "halation_size"
+        const val KEY_BOOST = "boost_scale"
+        const val KEY_GRAIN_SIZE = "grain_size"
+        const val KEY_DIR_AMOUNT = "dir_amount"
+        const val KEY_DIR_SPREAD = "dir_spread"
+        const val KEY_UNSHARP = "unsharp_scale"
+        const val KEY_BW_CORRECTION = "bw_correction"
+        const val KEY_PRINT_GAMMA = "print_gamma"
+        const val KEY_PRINT_GAMMA_R = "print_gamma_r"
+        const val KEY_PRINT_GAMMA_G = "print_gamma_g"
+        const val KEY_PRINT_GAMMA_B = "print_gamma_b"
+        const val KEY_LENS_BLUR = "lens_blur_um"
+        const val KEY_SCANNER_BLUR = "scanner_blur_um"
+        const val KEY_VIEW_GLARE = "view_glare"
+        const val KEY_PREFLASH = "preflash_exposure"
+        const val KEY_PREFLASH_M = "preflash_m"
+        const val KEY_PREFLASH_Y = "preflash_y"
+        const val KEY_FILT_M = "filtration_m"
+        const val KEY_FILT_Y = "filtration_y"
+        const val KEY_DIFFUSION_STRENGTH = "diffusion_strength"
+        const val KEY_DIFFUSION_FAMILY = "diffusion_family"
+        const val KEY_DIFFUSION_SIZE = "diffusion_size"
+        const val KEY_DIFFUSION_WARMTH = "diffusion_warmth"
+        const val KEY_PAPER_PROFILE = "paper_profile"
         const val KEY_JOB_KEY = "job_key"
         const val KEY_EXPORT_INFO = "export_info"
         const val NOTIFICATION_ID = 1001
@@ -263,7 +371,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 ?.removePrefix("frame:")
                 ?.toIntOrNull()
 
-        fun enqueue(context: Context, dng: File, film: Film, frame: Int, gamut: Int, keepDng: Boolean, queueCount: Int = 1, appliedBiasEv: Float = Exposure.AE_BIAS_EV, exportDng: Boolean = false, filmEv: Float = 0f, rotationCw: Int = -1, isRedevelop: Boolean = false, sceneEv: Float = 0f, halationScale: Float = 1f, grainScale: Float = 1f, bloomScale: Float = 0f, caScale: Float = 0f) {
+        fun enqueue(context: Context, dng: File, film: Film, frame: Int, gamut: Int, keepDng: Boolean, queueCount: Int = 1, appliedBiasEv: Float = Exposure.AE_BIAS_EV, exportDng: Boolean = false, filmEv: Float = 0f, rotationCw: Int = -1, isRedevelop: Boolean = false, sceneEv: Float = 0f, halationScale: Float = 1f, grainScale: Float = 1f, bloomScale: Float = 0f, caScale: Float = 0f, printExposureCompensationEv: Float = 0f, autoPrintExposure: Boolean = true, scatterScale: Float = 1f, halationSize: Float = 1f, boostScale: Float = 1f, grainSize: Float = 1f, dirAmount: Float = 1f, dirSpread: Float = 1f, unsharpScale: Float = 1f, bwCorrection: Boolean = true, printGamma: Float = 1f, printGammaR: Float = 1f, printGammaG: Float = 1f, printGammaB: Float = 1f, lensBlurUm: Float = 0f, scannerBlurUm: Float = 0f, viewGlare: Float = 0f, preflashExposure: Float = 0f, preflashM: Float = 0f, preflashY: Float = 0f, filtrationM: Float = 0f, filtrationY: Float = 0f, diffusionStrength: Float = 0f, diffusionFamily: Int = 0, diffusionSize: Float = 1f, diffusionWarmth: Float = 0f, paperProfileId: String = "") {
             val jobKey = "${dng.absolutePath}|$frame|${System.nanoTime()}"
             val data = workDataOf(
                 KEY_DNG_PATH to dng.absolutePath,
@@ -282,6 +390,33 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 KEY_GRAIN to grainScale,
                 KEY_BLOOM to bloomScale,
                 KEY_CA to caScale,
+                KEY_PRINT_EXP_EV to printExposureCompensationEv,
+                KEY_AUTO_PRINT to autoPrintExposure,
+                KEY_SCATTER to scatterScale,
+                KEY_HALATION_SIZE to halationSize,
+                KEY_BOOST to boostScale,
+                KEY_GRAIN_SIZE to grainSize,
+                KEY_DIR_AMOUNT to dirAmount,
+                KEY_DIR_SPREAD to dirSpread,
+                KEY_UNSHARP to unsharpScale,
+                KEY_BW_CORRECTION to bwCorrection,
+                KEY_PRINT_GAMMA to printGamma,
+                KEY_PRINT_GAMMA_R to printGammaR,
+                KEY_PRINT_GAMMA_G to printGammaG,
+                KEY_PRINT_GAMMA_B to printGammaB,
+                KEY_LENS_BLUR to lensBlurUm,
+                KEY_SCANNER_BLUR to scannerBlurUm,
+                KEY_VIEW_GLARE to viewGlare,
+                KEY_PREFLASH to preflashExposure,
+                KEY_PREFLASH_M to preflashM,
+                KEY_PREFLASH_Y to preflashY,
+                KEY_FILT_M to filtrationM,
+                KEY_FILT_Y to filtrationY,
+                KEY_DIFFUSION_STRENGTH to diffusionStrength,
+                KEY_DIFFUSION_FAMILY to diffusionFamily,
+                KEY_DIFFUSION_SIZE to diffusionSize,
+                KEY_DIFFUSION_WARMTH to diffusionWarmth,
+                KEY_PAPER_PROFILE to paperProfileId,
                 KEY_JOB_KEY to jobKey,
             )
             val req = OneTimeWorkRequestBuilder<DevelopWorker>()
