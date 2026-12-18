@@ -30,6 +30,15 @@ android {
         versionName = "1.0.07"
     }
     signingConfigs {
+        // Fixed debug key, committed on purpose (debug keys are not secret): every CI
+        // runner would otherwise generate its own, and a debug APK from one run could
+        // not be installed over one from another ("App not installed").
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
         if (hasReleaseSigning) {
             create("release") {
                 storeFile = file(keystoreProperties.getProperty("storeFile"))

@@ -20,3 +20,6 @@ app/src/main/assets/packs/
 *.o
 # Owner-supplied on-device calibration shots (large JPEGs/DNGs; local only)
 debug/
+
+# Fixed debug signing key (intentionally versioned, see app/build.gradle.kts)
+!app/debug.keystore
