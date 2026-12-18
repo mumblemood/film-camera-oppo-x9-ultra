@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Oppo Find X9 Ultra fork: distinct launcher name, so it is clearly the second app next to
+     the original Film Camera (own package id, see app/build.gradle.kts). -->
+<resources>
+    <string name="app_name">Film Camera X9</string>
+</resources>

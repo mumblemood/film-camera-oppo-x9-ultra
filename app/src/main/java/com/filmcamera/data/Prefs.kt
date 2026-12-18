@@ -65,6 +65,11 @@ object Prefs {
         var sessionZoom: Float
             get() = sp.getFloat("session_zoom", 1f)
             set(v) = sp.edit().putFloat("session_zoom", v).apply()
+        // Optional Hasselblad teleconverter (Find X9 Ultra kit) mounted on the tele lens.
+        // Hardware state, so it is remembered regardless of Save State. Default off.
+        var teleconverter: Boolean
+            get() = sp.getBoolean("teleconverter", false)
+            set(v) = sp.edit().putBoolean("teleconverter", v).apply()
     }
 
     fun init(context: Context) {
@@ -109,6 +114,9 @@ object Prefs {
     var sessionZoom: Float
         get() = prefsCached.sessionZoom
         set(v) { prefsCached.sessionZoom = v }
+    var teleconverter: Boolean
+        get() = prefsCached.teleconverter
+        set(v) { prefsCached.teleconverter = v }
 
     /** Reset saved session choices (called when Save State is switched off). */
     fun clearSessionState() {

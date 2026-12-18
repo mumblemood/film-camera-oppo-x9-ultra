@@ -134,6 +134,10 @@ fun CameraScreen(
     val state by viewModel.uiState.collectAsState()
     val lenses by viewModel.availableLenses.collectAsState()
     val lensMm by viewModel.lensMm.collectAsState()
+    val tcAvailable by viewModel.teleconverterAvailable.collectAsState()
+    // Optional teleconverter on the tele lens: its optics flip the frame, so the viewfinder
+    // is turned 180° to show it upright. Never true on phones the converter doesn't fit.
+    val tcActive = tcAvailable && state.teleconverter && state.lens == CameraLens.TELE
     var blinkTick by remember { mutableIntStateOf(0) }
     val blinkAlpha = remember { Animatable(0f) }
     // Auto-clear the reticle shortly after focus locks/fails (iOS-like fade-out).
@@ -204,6 +208,9 @@ fun CameraScreen(
                                 viewModel.focusAtDisplay(fx, fy)
                             }
                         }
+                        // After pointerInput: taps stay in display space (the ViewModel maps
+                        // them through the 180° turn for focus metering).
+                        .graphicsLayer { rotationZ = if (tcActive) 180f else 0f }
 
                 )
                 GridOverlay(state.grid)
@@ -250,13 +257,16 @@ fun CameraScreen(
                 thumbUri = thumbUri,
                 ev = state.evComp,
                 onEvChanged = viewModel::onEvCompChanged,
-                lenses = lenses,
+                lenses = viewModel.selectableLenses(lenses, state.teleconverter),
                 lens = state.lens,
                 switching = state.isSwitching,
-                lensMm = lensMm,
+                lensMm = viewModel.displayLensMm(lensMm, state.teleconverter),
                 onLensSelected = { lens ->
                     viewModel.switchLens(lens)
                 },
+                tcAvailable = tcAvailable,
+                tcMounted = state.teleconverter,
+                onToggleTc = { viewModel.setTeleconverter(!state.teleconverter) },
             )
             }
         }
@@ -367,6 +377,9 @@ private fun BottomDock(
     switching: Boolean,
     lensMm: Map<CameraLens, Int>,
     onLensSelected: (CameraLens) -> Unit,
+    tcAvailable: Boolean = false,
+    tcMounted: Boolean = false,
+    onToggleTc: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -383,7 +396,8 @@ private fun BottomDock(
     // Lens segments shrink gracefully on narrow/high-density screens so the
     // capsule + EV chip + settings always fit the row (never clipped).
     val screenWdp = LocalConfiguration.current.screenWidthDp.dp
-    val lensCount = lenses.size.coerceAtLeast(1)
+    // +1 segment for the teleconverter toggle on phones it fits (Find X9 Ultra only).
+    val lensCount = (lenses.size + if (tcAvailable) 1 else 0).coerceAtLeast(1)
     val lensSegW = ((screenWdp - 40.dp - 56.dp - 24.dp - 8.dp - 64.dp) / lensCount)
         .coerceIn(44.dp, 52.dp)
     val evChipW = (screenWdp - 40.dp - (lensSegW * lensCount + 8.dp) - 56.dp - 24.dp)
@@ -454,6 +468,9 @@ private fun BottomDock(
                 hapticsOn = hapticsOn,
                 onLensSelected = onLensSelected,
                 description = lensDesc,
+                tcAvailable = tcAvailable,
+                tcMounted = tcMounted,
+                onToggleTc = onToggleTc,
             )
             GlassIconButton(
                 onClick = onOpenSettings,
@@ -668,10 +685,17 @@ private fun LensCapsule(
     hapticsOn: Boolean,
     onLensSelected: (CameraLens) -> Unit,
     description: String,
+    /** Show a trailing "TC" segment toggling the optional teleconverter (Find X9 Ultra). */
+    tcAvailable: Boolean = false,
+    tcMounted: Boolean = false,
+    onToggleTc: () -> Unit = {},
 ) {
     val haptic = LocalHapticFeedback.current
+    val tcOnDesc = stringResource(R.string.teleconverter_on)
+    val tcOffDesc = stringResource(R.string.teleconverter_off)
     val ordered = lenses.sortedBy { l -> lensMm[l] ?: when (l) { CameraLens.MAIN -> 23; CameraLens.ULTRA_WIDE -> 15; CameraLens.TELE -> 85; CameraLens.TELE2 -> 230 } }
     val selectedIdx = ordered.indexOf(lens).coerceAtLeast(0)
+    val segCount = ordered.size + if (tcAvailable) 1 else 0
     fun mmOf(l: CameraLens): Int = lensMm[l] ?: when (l) {
         CameraLens.MAIN -> 23; CameraLens.ULTRA_WIDE -> 15; CameraLens.TELE -> 85; CameraLens.TELE2 -> 230
     }
@@ -684,7 +708,7 @@ private fun LensCapsule(
     )
     Box(
         modifier = Modifier
-            .width(segW * ordered.size + 8.dp)
+            .width(segW * segCount + 8.dp)
             .height(56.dp)
             .clip(RoundedCornerShape(50))
             .background(Color(0xFF1C1C1E).copy(alpha = 0.85f))
@@ -722,6 +746,33 @@ private fun LensCapsule(
                     Text(
                         text = "${mm}mm",
                         color = if (selected) accent else inactive,
+                        fontSize = 13.sp,
+                        style = FilmTokens.DataTextStyle,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+            if (tcAvailable) {
+                // Teleconverter toggle: mounted = accent ring + accent label; the TELE pill
+                // then reads 300mm and is the only lens offered.
+                Box(
+                    modifier = Modifier
+                        .width(segW)
+                        .height(56.dp)
+                        .padding(vertical = 4.dp)
+                        .clip(RoundedCornerShape(50))
+                        .border(1.dp, if (tcMounted) accent.copy(alpha = 0.7f) else Color.Transparent, RoundedCornerShape(50))
+                        .clickable(enabled = enabled) {
+                            if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleTc()
+                        }
+                        .semantics { contentDescription = if (tcMounted) tcOnDesc else tcOffDesc },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "TC",
+                        color = if (tcMounted) accent else inactive,
                         fontSize = 13.sp,
                         style = FilmTokens.DataTextStyle,
                         maxLines = 1,
