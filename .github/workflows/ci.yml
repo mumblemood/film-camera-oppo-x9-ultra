@@ -80,6 +80,11 @@ jobs:
           python3 bake/bake_tables.py --film kodak_vision3_200t --print kodak_2383 --out app/src/main/assets/packs/kodak_vision3_200t
           python3 bake/bake_tables.py --film kodak_vision3_500t --print kodak_2383 --out app/src/main/assets/packs/kodak_vision3_500t
           python3 bake/bake_tables.py --film kodak_verita_200d --print kodak_2383 --out app/src/main/assets/packs/kodak_verita_200d
+          python3 bake/bake_tables.py --film kodak_vision3_50d --print kodak_portra_endura --out app/src/main/assets/packs/kodak_vision3_50d__kodak_portra_endura
+          python3 bake/bake_tables.py --film kodak_vision3_250d --print kodak_portra_endura --out app/src/main/assets/packs/kodak_vision3_250d__kodak_portra_endura
+          python3 bake/bake_tables.py --film kodak_vision3_200t --print kodak_portra_endura --out app/src/main/assets/packs/kodak_vision3_200t__kodak_portra_endura
+          python3 bake/bake_tables.py --film kodak_vision3_500t --print kodak_portra_endura --out app/src/main/assets/packs/kodak_vision3_500t__kodak_portra_endura
+          python3 bake/bake_tables.py --film kodak_verita_200d --print kodak_portra_endura --out app/src/main/assets/packs/kodak_verita_200d__kodak_portra_endura
           python3 bake/validate.py --pack app/src/main/assets/packs/kodak_portra_400 --film kodak_portra_400 --print kodak_portra_endura
           python3 bake/validate.py --pack app/src/main/assets/packs/kodak_gold_200 --film kodak_gold_200 --print kodak_endura_premier
           python3 bake/validate.py --pack app/src/main/assets/packs/fujifilm_c200 --film fujifilm_c200 --print fujifilm_crystal_archive_typeii
@@ -98,6 +103,11 @@ jobs:
           python3 bake/validate.py --pack app/src/main/assets/packs/kodak_vision3_200t --film kodak_vision3_200t --print kodak_2383
           python3 bake/validate.py --pack app/src/main/assets/packs/kodak_vision3_500t --film kodak_vision3_500t --print kodak_2383
           python3 bake/validate.py --pack app/src/main/assets/packs/kodak_verita_200d --film kodak_verita_200d --print kodak_2383
+          python3 bake/validate.py --pack app/src/main/assets/packs/kodak_vision3_50d__kodak_portra_endura --film kodak_vision3_50d --print kodak_portra_endura
+          python3 bake/validate.py --pack app/src/main/assets/packs/kodak_vision3_250d__kodak_portra_endura --film kodak_vision3_250d --print kodak_portra_endura
+          python3 bake/validate.py --pack app/src/main/assets/packs/kodak_vision3_200t__kodak_portra_endura --film kodak_vision3_200t --print kodak_portra_endura
+          python3 bake/validate.py --pack app/src/main/assets/packs/kodak_vision3_500t__kodak_portra_endura --film kodak_vision3_500t --print kodak_portra_endura
+          python3 bake/validate.py --pack app/src/main/assets/packs/kodak_verita_200d__kodak_portra_endura --film kodak_verita_200d --print kodak_portra_endura
 
       - name: Verify film packs complete
         run: python3 bake/check_packs.py

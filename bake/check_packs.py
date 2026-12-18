@@ -24,9 +24,22 @@ def main() -> int:
     if not profile_ids:
         print("check_packs: no profile ids parsed from Film.kt", file=sys.stderr)
         return 1
+    # Alt-paper packs ("<film>__<paper>") for cine stocks with altPaperProfileId:
+    alt_packs = []
+    prof_starts = [(m.start(), m.group(1)) for m in re.finditer(r'profileId = "([^"]+)"', filmKt)]
+    for m in re.finditer(r'altPaperProfileId = "([^"]+)"', filmKt):
+        owner = None
+        for start, pid in prof_starts:
+            if start <= m.start():
+                owner = pid
+            else:
+                break
+        if owner:
+            alt_packs.append(f"{owner}__{m.group(1)}")
+    expected = profile_ids + alt_packs
     packs = ROOT / "app/src/main/assets/packs"
     missing = []
-    for pid in profile_ids:
+    for pid in expected:
         d = packs / pid
         for name in UNIVERSAL:
             f = d / name
@@ -41,7 +54,7 @@ def main() -> int:
         for m in missing:
             print(f"  {m}", file=sys.stderr)
         return 1
-    print(f"check_packs: all {len(profile_ids)} film packs complete")
+    print(f"check_packs: all {len(expected)} film packs complete ({len(profile_ids)} films + {len(alt_packs)} alt-paper)")
     return 0
 
 
