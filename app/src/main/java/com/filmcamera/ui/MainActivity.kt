@@ -305,6 +305,7 @@ class MainActivity : ComponentActivity() {
                                 lensMm = viewModel.lensMm.value[state.lens] ?: when (state.lens) {
                                     com.filmcamera.domain.CameraLens.ULTRA_WIDE -> 15
                                     com.filmcamera.domain.CameraLens.TELE -> 85
+                                    com.filmcamera.domain.CameraLens.TELE2 -> 230
                                     else -> 23
                                 },
                             )

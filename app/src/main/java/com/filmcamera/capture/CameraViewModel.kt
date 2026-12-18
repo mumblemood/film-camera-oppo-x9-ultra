@@ -133,8 +133,9 @@ class CameraViewModel : ViewModel() {
 
     private fun classify(mm: Int): CameraLens? = when {
         mm < 19 -> CameraLens.ULTRA_WIDE
-        mm > 34 -> CameraLens.TELE
-        mm in 15..40 -> CameraLens.MAIN
+        mm in 19..40 -> CameraLens.MAIN
+        mm in 41..150 -> CameraLens.TELE
+        mm > 150 -> CameraLens.TELE2
         else -> null
     }
 

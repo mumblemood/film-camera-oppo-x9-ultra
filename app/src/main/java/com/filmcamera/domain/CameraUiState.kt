@@ -7,8 +7,10 @@ package com.filmcamera.domain
 
 enum class FlashMode { Off, Auto, On }
 
-/** Camera lens selector (main / ultra-wide / tele). Detected from physical cameras on device. */
-enum class CameraLens { MAIN, ULTRA_WIDE, TELE }
+/** Camera lens selector (main / ultra-wide / tele / tele2). Detected from physical cameras on
+ *  device. TELE2 is a second, longer tele (e.g. a periscope lens) on phones with two tele
+ *  sensors, such as the Oppo Find X9 Ultra's 70mm 3x and 230mm 10x periscope cameras. */
+enum class CameraLens { MAIN, ULTRA_WIDE, TELE, TELE2 }
 
 /** Grid overlay type over the viewfinder. */
 enum class GridType { OFF, THIRDS, GOLDEN, GRID_4X4, CROSSHAIR }

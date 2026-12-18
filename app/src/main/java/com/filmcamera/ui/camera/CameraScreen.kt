@@ -641,10 +641,10 @@ private fun LensCapsule(
     description: String,
 ) {
     val haptic = LocalHapticFeedback.current
-    val ordered = lenses.sortedBy { l -> lensMm[l] ?: when (l) { CameraLens.MAIN -> 23; CameraLens.ULTRA_WIDE -> 15; CameraLens.TELE -> 85 } }
+    val ordered = lenses.sortedBy { l -> lensMm[l] ?: when (l) { CameraLens.MAIN -> 23; CameraLens.ULTRA_WIDE -> 15; CameraLens.TELE -> 85; CameraLens.TELE2 -> 230 } }
     val selectedIdx = ordered.indexOf(lens).coerceAtLeast(0)
     fun mmOf(l: CameraLens): Int = lensMm[l] ?: when (l) {
-        CameraLens.MAIN -> 23; CameraLens.ULTRA_WIDE -> 15; CameraLens.TELE -> 85
+        CameraLens.MAIN -> 23; CameraLens.ULTRA_WIDE -> 15; CameraLens.TELE -> 85; CameraLens.TELE2 -> 230
     }
     val segW = segWidth
     // Critically damped spring (1f) so the pill settles without overshoot oscillation.

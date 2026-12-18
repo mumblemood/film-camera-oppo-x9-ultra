@@ -15,6 +15,7 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import android.util.Size
 import android.view.Surface
 import android.graphics.SurfaceTexture
@@ -103,6 +104,9 @@ class Camera2Controller(
 
     fun discover(): List<LensInfo> {
         val out = mutableListOf<LensInfo>()
+        val diag = StringBuilder()
+        fun note(line: String) { Log.i(DIAG_TAG, line); diag.appendLine(line) }
+        note("device=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} sdk=${android.os.Build.VERSION.SDK_INT} ids=${manager.cameraIdList.joinToString()}")
         // Enumerate physical sensors per logical parent, back-facing parents first.
         // Taking only the FIRST logical camera can pick a front logical multi-camera
         // on some devices and miss every rear physical lens (only main is found).
@@ -114,6 +118,9 @@ class Camera2Controller(
             if (!caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)) continue
             val facing = ch.get(CameraCharacteristics.LENS_FACING)
             logicals += lid to (facing != CameraCharacteristics.LENS_FACING_FRONT)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                note("logical id=$lid facing=$facing physical=${runCatching { ch.physicalCameraIds.joinToString() }.getOrDefault("?")}")
+            }
         }
         val orderedParents = logicals.filter { it.second } + logicals.filter { !it.second }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
@@ -126,21 +133,25 @@ class Camera2Controller(
         for (lid in manager.cameraIdList) if (lid !in parentOf) parentOf[lid] = null
         for (id in parentOf.keys) {
             val parent = parentOf[id]
-            val ch = runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: continue
+            val ch = runCatching { manager.getCameraCharacteristics(id) }.getOrNull()
+            if (ch == null) { note("id=$id parent=$parent SKIP: no characteristics"); continue }
             val facing = ch.get(CameraCharacteristics.LENS_FACING)
+            note(describe(id, parent, ch))
             // Some HALs omit LENS_FACING for physical sensors: only skip explicit FRONT,
             // and fall back to the parent logical's facing for physical children.
-            if (facing == CameraCharacteristics.LENS_FACING_FRONT) continue
+            if (facing == CameraCharacteristics.LENS_FACING_FRONT) { note("  -> skip: front"); continue }
             if (facing == null && parent != null) {
                 val pf = runCatching {
                     manager.getCameraCharacteristics(parent).get(CameraCharacteristics.LENS_FACING)
                 }.getOrNull()
-                if (pf == CameraCharacteristics.LENS_FACING_FRONT) continue
+                if (pf == CameraCharacteristics.LENS_FACING_FRONT) { note("  -> skip: parent is front"); continue }
             }
-            val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
-            val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: continue
+            val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            if (map == null) { note("  -> skip: no stream configuration map"); continue }
+            val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+            if (focal == null) { note("  -> skip: no focal length"); continue }
             val captureSizes = runCatching { map.getOutputSizes(ImageFormat.RAW_SENSOR) }.getOrNull()?.toList()
-            if (captureSizes.isNullOrEmpty()) continue
+            if (captureSizes.isNullOrEmpty()) { note("  -> skip: HAL exposes no RAW_SENSOR output for this sensor"); continue }
             val captureSize = captureSizes.maxByOrNull { it.width * it.height } ?: continue
             val pixelArray = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
                 ?.let { Rect(0, 0, it.width, it.height) }
@@ -156,7 +167,7 @@ class Camera2Controller(
             val yuvAll = runCatching { map.getOutputSizes(ImageFormat.YUV_420_888) }.getOrNull()?.toList().orEmpty()
             val jpegAll = runCatching { map.getOutputSizes(ImageFormat.JPEG) }.getOrNull()?.toList().orEmpty()
             val allPreview = (texAll + yuvAll + jpegAll).distinctBy { it.width to it.height }
-            if (allPreview.isEmpty()) continue
+            if (allPreview.isEmpty()) { note("  -> skip: no preview sizes"); continue }
             fun aspectOk(s: Size): Boolean {
                 val a = s.width.toFloat() / s.height.coerceAtLeast(1)
                 return abs(a - sensorAspect) / sensorAspect < 0.06f
@@ -167,7 +178,9 @@ class Camera2Controller(
             val textureCandidates = texAll.filter { aspectOk(it) }
                 .sortedByDescending { it.width * it.height }
                 .ifEmpty { texAll }
-            val previewSize = candidates.minByOrNull { abs(it.width * it.height - 1_920_000) } ?: continue
+            val previewSize = candidates.minByOrNull { abs(it.width * it.height - 1_920_000) }
+            if (previewSize == null) { note("  -> skip: no preview candidate"); continue }
+            note("  -> USABLE eq=${effFocal.roundToInt()}mm raw=${captureSize.width}x${captureSize.height} preview=$previewSize")
             val aeRangeArr = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
             val aeRange = if (aeRangeArr != null) aeRangeArr.lower..aeRangeArr.upper else -12..12
             val aeStep = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble()?.toFloat() ?: 0.5f
@@ -190,7 +203,43 @@ class Camera2Controller(
                 characteristics = ch,
             )
         }
+        note("usable lenses: ${out.joinToString { "${it.cameraId}=${it.mm}mm" }.ifEmpty { "none" }}")
+        writeDiagnostics(diag.toString())
         return out
+    }
+
+    /** One logcat/diagnostics line per sensor: everything needed to tell whether the
+     *  HAL gives a third-party app RAW on it (hardware level, RAW capability, RAW sizes). */
+    private fun describe(id: String, parent: String?, ch: CameraCharacteristics): String {
+        val level = when (ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
+            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
+            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
+            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
+            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
+            null -> "null"
+            else -> "other"
+        }
+        val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+        val rawCap = caps?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true
+        val logicalCap = caps?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true
+        val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.joinToString()
+        val phys = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val pixels = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+        val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val raw = runCatching { map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.joinToString() }.getOrNull()
+        return "id=$id parent=$parent facing=${ch.get(CameraCharacteristics.LENS_FACING)} level=$level " +
+            "capRAW=$rawCap capLogical=$logicalCap focal=[$focal] sensorMm=$phys pixelArray=$pixels " +
+            "RAW_SENSOR=[${raw ?: "none"}]"
+    }
+
+    /** Also kept on disk (Android/data/com.filmcamera/files/lens_diagnostics.txt) so a
+     *  device report can be pulled without adb/logcat. */
+    private fun writeDiagnostics(text: String) {
+        runCatching {
+            val dir = context.getExternalFilesDir(null) ?: context.filesDir
+            File(dir, "lens_diagnostics.txt").writeText(text)
+        }.onFailure { Log.w(DIAG_TAG, "could not write lens_diagnostics.txt", it) }
     }
 
     fun setPreviewSurface(surface: Surface) {
@@ -488,3 +537,5 @@ class Camera2Controller(
         runCatching { thread.quitSafely() }
     }
 }
+
+private const val DIAG_TAG = "FilmCamDiscover"
