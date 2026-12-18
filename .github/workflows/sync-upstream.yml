@@ -1,7 +1,7 @@
 name: Sync upstream
 
 # Keeps this Find X9 Ultra port in step with the original app
-# (ngocthanhgl/film-camera): merges upstream master into main once a day,
+# (ngocthanhgl/film-camera): merges upstream master into master once a day,
 # then starts CI so a fresh debug APK is published as a prerelease.
 # If the merge conflicts, or upstream changed workflow files (which the
 # default token may not push), it opens an issue instead of pushing.
@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: master
           fetch-depth: 0
 
       - name: Merge upstream master
@@ -48,14 +48,14 @@ jobs:
           if ! git merge --no-edit -m "Merge upstream ngocthanhgl/film-camera" upstream/master; then
             git merge --abort || true
             echo "result=conflict" >> "$GITHUB_OUTPUT"
-          elif ! git push origin HEAD:main; then
+          elif ! git push origin HEAD:master; then
             echo "result=pushfail" >> "$GITHUB_OUTPUT"
           else
             echo "result=merged" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           {
-            echo "The daily upstream sync could not update main automatically (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
+            echo "The daily upstream sync could not update master automatically (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
             echo
             echo "Reason: $(grep result= "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2) (conflict = merge conflict with the port changes; pushfail = usually upstream changed a workflow file, which the Actions token may not push)."
             echo
@@ -74,4 +74,4 @@ jobs:
         if: steps.merge.outputs.result == 'merged'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run ci.yml --ref main
+        run: gh workflow run ci.yml --ref master
