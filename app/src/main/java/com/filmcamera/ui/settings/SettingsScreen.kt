@@ -115,8 +115,12 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
                 IosToggleRow(
                     label = "Keep RAW (DNG)", checked = keepDng, accent = accent,
                     reduceMotion = reduceMotion, hapticsOn = Prefs.haptics, onTick = { tick() },
-                ) { keepDng = it; Prefs.keepDng = it }
-                IosFooter("Lets you re-develop photos on another film later")
+                ) {
+                    keepDng = it
+                    Prefs.keepDng = it
+                    com.filmcamera.diagnostics.CrashReporter.diag(context, "settings: keepRaw=$it")
+                }
+                IosFooter("Turn on before shooting to re-develop photos on another film later")
                 IosSeparator()
                 IosToggleRow(
                     label = "Export RAW next to photo", checked = exportDng, accent = accent,

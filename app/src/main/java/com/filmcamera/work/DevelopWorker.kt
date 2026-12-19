@@ -98,7 +98,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         // capture-time choice for NEW shots, and deleting the only copy as a
         // side effect of re-developing an old photo destroyed re-developability.
         val effectiveKeep = keepDng || isRedevelop
-        CrashReporter.diag(applicationContext, "worker: start job=$jobKey film=$filmId frame=$frame redevelop=$isRedevelop")
+        CrashReporter.diag(applicationContext, "worker: start job=$jobKey film=$filmId frame=$frame redevelop=$isRedevelop keepRaw=$keepDng")
 
         fun recordFailure(reason: String) {
             runCatching {

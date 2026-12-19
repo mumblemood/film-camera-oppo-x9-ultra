@@ -46,6 +46,7 @@
     <string name="compare_hold">Hold to compare</string>
     <string name="redevelop_as">Re-develop</string>
     <string name="redevelop_unavailable">Original RAW not kept for this photo.</string>
+    <string name="redevelop_need_keep_raw">Enable Keep RAW (DNG) in Settings first to re-develop photos.</string>
     <string name="redevelop_exposure">Exposure</string>
     <string name="redevelop_ev_reset">Reset exposure</string>
     <string name="settings_title">Settings</string>

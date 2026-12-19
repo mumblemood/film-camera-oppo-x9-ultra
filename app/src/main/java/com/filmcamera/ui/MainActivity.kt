@@ -460,6 +460,11 @@ class MainActivity : ComponentActivity() {
                     lifecycleScope.launch {
                         val state = viewModel.uiState.value
                         val frame = Prefs.nextFrame(applicationContext)
+                        // Snapshot the capture-time Keep RAW choice once; this value is
+                        // carried in the job's WorkData so a later toggle never changes
+                        // what an already-queued shot does.
+                        val keepRaw = runCatching { Prefs.keepDng }.getOrDefault(false)
+                        CrashReporter.diag(applicationContext, "capture: frame=$frame keepRaw=$keepRaw")
                         try {
                             val rotation = lastSnapOrientation
                             val raw = DngCapture.takeRaw(
@@ -484,7 +489,7 @@ class MainActivity : ComponentActivity() {
                             // (DngCapture may have advanced past an occupied frame).
                             if (raw.frame != frame) Prefs.setNextFrame(applicationContext, raw.frame + 1)
                             DevelopWorker.enqueue(
-                                applicationContext, raw.file, state.film, raw.frame, Prefs.gamut, Prefs.keepDng,
+                                applicationContext, raw.file, state.film, raw.frame, Prefs.gamut, keepRaw,
                                 queueCount = developing.size + 1,
                                 appliedBiasEv = state.appliedAeBiasEv,
                                 exportDng = Prefs.exportDng,
@@ -513,7 +518,7 @@ class MainActivity : ComponentActivity() {
                     CrashReporter.diag(applicationContext, "redevelop: enter film=${film.profileId} dng=$dngPath")
                     if (!java.io.File(dngPath).exists()) {
                         // JPEG-only photo (Keep RAW was off): no DNG to re-develop from.
-                        Toast.makeText(applicationContext, getString(R.string.redevelop_unavailable), Toast.LENGTH_SHORT).show()
+                        Toast.makeText(applicationContext, getString(R.string.redevelop_need_keep_raw), Toast.LENGTH_LONG).show()
                         return
                     }
                     val frame = Prefs.nextFrame(applicationContext)

@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.filmcamera.domain.Exposure
 import org.json.JSONObject
+import java.io.File
 
 /** App settings + roll bookkeeping (spec §11.4 S5, §10 keep-DNG, §11.4 frame numbers). */
 object Prefs {
@@ -25,7 +26,9 @@ object Prefs {
         // ClassCastException on the startup path.
         var keepDng: Boolean
             get() = runCatching { sp.getBoolean("keep_dng", false) }.getOrDefault(false)
-            set(v) = sp.edit().putBoolean("keep_dng", v).apply()
+            // commit(): the choice must be on disk before the next shutter press, not
+            // only in this process's memory.
+            set(v) { sp.edit().putBoolean("keep_dng", v).commit() }
         var gamut: Int  // 0=sRGB, 1=Display P3
             get() = runCatching { sp.getInt("gamut", 0) }.getOrDefault(0).coerceIn(0, 1)
             set(v) = sp.edit().putInt("gamut", v.coerceIn(0, 1)).apply()
@@ -148,31 +151,67 @@ object Prefs {
         prefsCached.nextFrame = value.coerceAtLeast(1)
     }
 
-    /** mediaStore uri string -> kept DNG path (enables Viewer re-develop, spec §11.4 S4). */
-    @Synchronized
-    fun putDngForUri(context: Context, uri: String, dngPath: String) {
-        val sp = prefs(context)
-        val map = runCatching { JSONObject(sp.getString("dng_map", "{}") ?: "{}") }.getOrDefault(JSONObject())
-        map.put(uri, dngPath)
-        // commit(): a mapping lost to a kill before apply() flushed silently disabled
-        // re-develop for that photo forever.
-        sp.edit().putString("dng_map", map.toString()).commit()
+    /**
+     * mediaStore uri string -> kept DNG path (enables Viewer re-develop, spec §11.4 S4).
+     *
+     * Backed by a plain JSON file in app storage rather than a SharedPreferences
+     * entry: the develop worker writes the mapping from its WorkManager execution
+     * context, and SharedPreferences caches its whole XML in memory per process, so a
+     * new entry could stay invisible to the Viewer until the app was restarted (new
+     * photo "not keeping RAW" until reopen). Reading a file that is replaced
+     * atomically via rename is always fresh, whichever context/process wrote it.
+     * The legacy "dng_map" SharedPreferences entry is still read as a fallback for
+     * photos developed before this change.
+     */
+    private const val DNG_INDEX_FILE = "dng_index.json"
+    private const val LEGACY_DNG_MAP_KEY = "dng_map"
+
+    private fun dngIndexFile(context: Context): File =
+        File(context.applicationContext.filesDir, DNG_INDEX_FILE)
+
+    private fun readDngIndex(context: Context): JSONObject {
+        val f = dngIndexFile(context)
+        val fromFile = runCatching {
+            if (f.exists() && f.length() > 0) JSONObject(f.readText()) else null
+        }.getOrNull()
+        if (fromFile != null) return fromFile
+        // Legacy map from builds that stored the index in SharedPreferences.
+        return runCatching {
+            JSONObject(prefs(context).getString(LEGACY_DNG_MAP_KEY, "{}") ?: "{}")
+        }.getOrNull() ?: JSONObject()
     }
 
+    private fun writeDngIndex(context: Context, map: JSONObject) {
+        val f = dngIndexFile(context)
+        val tmp = File(f.parentFile, "$DNG_INDEX_FILE.tmp")
+        tmp.writeText(map.toString())
+        if (!tmp.renameTo(f)) {
+            // renameTo does not replace an existing target on every filesystem.
+            f.writeText(map.toString())
+            tmp.delete()
+        }
+    }
+
+    @Synchronized
+    fun putDngForUri(context: Context, uri: String, dngPath: String) {
+        val map = readDngIndex(context)
+        map.put(uri, dngPath)
+        writeDngIndex(context, map)
+    }
+
+    @Synchronized
     fun dngForUri(context: Context, uri: String): String? {
-        val sp = prefs(context)
-        val map = runCatching { JSONObject(sp.getString("dng_map", "{}") ?: "{}") }.getOrNull() ?: return null
+        val map = readDngIndex(context)
         return map.optString(uri).takeIf { it.isNotEmpty() }
     }
 
     /** Forget a uri's DNG mapping (photo deleted) so the map cannot grow without bound. */
     @Synchronized
     fun removeDngForUri(context: Context, uri: String) {
-        val sp = prefs(context)
-        val map = runCatching { JSONObject(sp.getString("dng_map", "{}") ?: "{}") }.getOrNull() ?: return
+        val map = readDngIndex(context)
         if (!map.has(uri)) return
         map.remove(uri)
-        sp.edit().putString("dng_map", map.toString()).commit()
+        writeDngIndex(context, map)
     }
 
     /** A failed develop job, persisted so Roll can offer Retry after the worker dies. */

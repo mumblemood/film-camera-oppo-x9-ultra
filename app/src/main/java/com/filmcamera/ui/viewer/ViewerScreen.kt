@@ -5,6 +5,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
+import android.provider.MediaStore
+import android.widget.Toast
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.filmcamera.diagnostics.CrashReporter
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -176,6 +180,33 @@ private fun parseMeta(context: android.content.Context, uri: Uri): PhotoMeta {
 }
 
 /**
+ * Resolve the kept DNG for a photo. Primary source is the DNG index file; if the
+ * index entry is missing (lost mapping, older build), fall back to the DNG store
+ * itself: capture JPEGs are named FC_<Film>_<frame>.jpg and their DNG lives at
+ * files/dng/<film>/frame_<frame>.dng. Frame numbers come from one global counter,
+ * so they are unique across film folders. A hit heals the index.
+ */
+private fun resolveKeptDng(context: android.content.Context, uri: Uri): String? {
+    val key = uri.toString()
+    Prefs.dngForUri(context, key)?.let { if (File(it).exists()) return it }
+    val displayName = runCatching {
+        context.contentResolver.query(
+            uri, arrayOf(MediaStore.Images.Media.DISPLAY_NAME), null, null, null,
+        )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    }.getOrNull() ?: return null
+    val frame = Regex("_(\\d+)\\.jpe?g$", RegexOption.IGNORE_CASE)
+        .find(displayName)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: return null
+    val wanted = "frame_" + "%04d".format(Locale.US, frame) + ".dng"
+    val hit = File(context.filesDir, "dng").listFiles()?.asSequence()
+        ?.filter { it.isDirectory }
+        ?.mapNotNull { dir -> dir.listFiles()?.firstOrNull { it.isFile && it.name == wanted } }
+        ?.firstOrNull { it.exists() }
+        ?: return null
+    runCatching { Prefs.putDngForUri(context, key, hit.absolutePath) }
+    return hit.absolutePath
+}
+
+/**
  * Photo detail — edge-to-edge image, iOS glass toolbar, paged swiping, hold-to-compare.
  * uris: full roll order (newest first); initialIndex selects the opened photo.
  */
@@ -201,10 +232,12 @@ fun ViewerScreen(
     val pagerState = rememberPagerState(initialPage = initialIndex.coerceIn(0, (uris.size - 1).coerceAtLeast(0))) { pages.size }
     val currentUri = pages.getOrNull(pagerState.currentPage.coerceIn(0, (pages.size - 1).coerceAtLeast(0))) ?: return
     // Re-develop/compare need the kept DNG to actually exist (Keep RAW off at shoot
-    // time deletes it) — grey those actions out for JPEG-only photos.
-    val keptDngPath = remember(currentUri) {
-        Prefs.dngForUri(context, currentUri.toString())?.takeIf { File(it).exists() }
-    }
+    // time deletes it) — grey those actions out for JPEG-only photos. Resolved fresh
+    // (index file + DNG-store fallback) and rechecked on resume, so a RAW kept by
+    // the latest shot is immediately re-developable without restarting the app.
+    var dngRecheck by remember { mutableIntStateOf(0) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { dngRecheck++ }
+    val keptDngPath = remember(currentUri, dngRecheck) { resolveKeptDng(context, currentUri) }
     val currentMeta by produceState<PhotoMeta?>(initialValue = null, currentUri) {
         value = withContext(Dispatchers.IO) { parseMeta(context, currentUri) }
     }
@@ -393,11 +426,17 @@ fun ViewerScreen(
             ViewerToolButton(
                 glyph = ToolbarGlyph.REDEVELOP, caption = stringResource(R.string.redevelop_as),
                 tint = Color.White, modifier = Modifier.weight(1f),
-                enabled = keptDngPath != null && currentMeta != null && !showInfo,
+                enabled = !showInfo,
             ) {
-                showRedevelop = true
-                showInfo = false
-                showDeleteConfirm = false
+                if (keptDngPath == null) {
+                    // JPEG-only photo (Keep RAW was off at capture): stay pressable and
+                    // tell the user how to make shots re-developable instead of doing nothing.
+                    Toast.makeText(context, R.string.redevelop_need_keep_raw, Toast.LENGTH_LONG).show()
+                } else {
+                    showRedevelop = true
+                    showInfo = false
+                    showDeleteConfirm = false
+                }
             }
             ViewerToolButton(
                 glyph = ToolbarGlyph.DELETE, caption = stringResource(R.string.delete),
