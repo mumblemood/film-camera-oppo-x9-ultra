@@ -154,6 +154,7 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
                         tick()
                     }
                 }
+                IosFooter("The chosen volume key takes a photo while the camera screen is open, without changing the volume.")
             }
 
             IosGroup(stringResource(R.string.viewfinder_section), displayFont) {

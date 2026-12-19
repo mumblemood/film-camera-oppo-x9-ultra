@@ -62,7 +62,9 @@ object Prefs {
             get() = runCatching { sp.getBoolean("save_state", true) }.getOrDefault(true)
             set(v) = sp.edit().putBoolean("save_state", v).apply()
         var shutterVolumeKey: String
-            get() = runCatching { sp.getString("shutter_volume_key", "OFF") }.getOrNull() ?: "OFF"
+            // Volume up is the shutter by default, like the iPhone camera; users who
+            // explicitly picked Off keep that persisted choice.
+            get() = runCatching { sp.getString("shutter_volume_key", "VOLUME_UP") }.getOrNull() ?: "VOLUME_UP"
             set(v) = sp.edit().putString("shutter_volume_key", v).apply()
         var sessionEv: Float
             get() = runCatching { sp.getFloat("session_ev", 0f) }.getOrDefault(0f)

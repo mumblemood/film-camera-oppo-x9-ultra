@@ -147,6 +147,7 @@ fun CameraScreen(
     developingCount: Int = 0,
     developProgress: Float? = null,
     thumbUri: Uri? = null,
+    shutterPulse: Int = 0,
 ) {
     var showInfo by remember { mutableStateOf(false) }
     androidx.activity.compose.BackHandler(enabled = showInfo) { showInfo = false }
@@ -178,7 +179,6 @@ fun CameraScreen(
             }
         }
     }
-    var blinkTick by remember { mutableIntStateOf(0) }
     val blinkAlpha = remember { Animatable(0f) }
     // Auto-clear the reticle shortly after focus locks/fails (iOS-like fade-out).
     LaunchedEffect(state.focusState, state.focusPoint) {
@@ -187,8 +187,10 @@ fun CameraScreen(
             viewModel.clearFocusIndicator()
         }
     }
-    LaunchedEffect(blinkTick) {
-        if (blinkTick > 0) {
+    // Pulse comes from MainActivity.shoot(), so every capture path (screen shutter,
+    // volume shutter key, hardware camera key) gets the same viewfinder blink.
+    LaunchedEffect(shutterPulse) {
+        if (shutterPulse > 0) {
             blinkAlpha.snapTo(0f)
             blinkAlpha.animateTo(1f, tween(35))
             delay(45)
@@ -321,7 +323,7 @@ fun CameraScreen(
             BottomDock(
                 film = state.film,
                 onFilmSelected = viewModel::onFilmSelected,
-                onShutter = { blinkTick++; onShutter() },
+                onShutter = onShutter,
                 onOpenRoll = onOpenRoll,
                 onOpenSettings = onOpenSettings,
                 onShowInfo = { showInfo = true },

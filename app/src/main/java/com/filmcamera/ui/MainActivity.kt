@@ -132,37 +132,50 @@ class MainActivity : ComponentActivity() {
     private var isOnCameraDest: Boolean = true
 
     /**
-     * Hardware shutter keys: KEYCODE_CAMERA (e.g. Sony camera button) always shoots
-     * (half-press KEYCODE_FOCUS focuses center) on the camera screen; the volume key
-     * shoots only when Settings -> Shutter button selects it. Everything else falls
-     * through to normal system behavior (volume unchanged when not selected).
+     * Hardware shutter keys. KEYCODE_CAMERA (e.g. Sony camera button) always shoots
+     * (half-press KEYCODE_FOCUS focuses center) on the camera screen; a volume key
+     * shoots when Settings -> Shutter button selects it (Volume up by default).
+     * The configured key is consumed on both DOWN and UP (and repeats) so the
+     * system volume panel never appears; every other key falls through to normal
+     * system behaviour.
      */
-    private fun handleShutterKey(keyCode: Int, repeatCount: Int): Boolean {
-        if (repeatCount != 0 || !isOnCameraDest) return false
+    private fun handleShutterKey(event: KeyEvent): Boolean {
+        if (!isOnCameraDest) return false
+        if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
         // During onboarding (before the SideEffect below runs) no action is bound:
         // don't consume the key, let it fall through to normal volume behaviour.
         if (volumeShutterAction == null && cameraKeyFocusAction == null) return false
-        return when (keyCode) {
+        val firstPress = event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0
+        return when (event.keyCode) {
             KeyEvent.KEYCODE_CAMERA -> {
-                volumeShutterAction?.invoke()
+                if (firstPress) volumeShutterAction?.invoke()
                 true
             }
             KeyEvent.KEYCODE_FOCUS -> {
-                cameraKeyFocusAction?.invoke()
+                if (firstPress) cameraKeyFocusAction?.invoke()
                 true
             }
             KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN -> {
                 Prefs.init(applicationContext)
-                val pref = runCatching { Prefs.shutterVolumeKey }.getOrDefault("OFF")
+                val pref = runCatching { Prefs.shutterVolumeKey }.getOrDefault("VOLUME_UP")
                 val want = when (pref) {
                     "VOLUME_UP" -> KeyEvent.KEYCODE_VOLUME_UP
                     "VOLUME_DOWN" -> KeyEvent.KEYCODE_VOLUME_DOWN
                     else -> 0
                 }
-                if (want != 0 && keyCode == want) {
+                if (want == 0 || event.keyCode != want) return false
+                if (firstPress) {
+                    CrashReporter.diag(
+                        applicationContext,
+                        "key: volume shutter " +
+                            (if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) "up" else "down") +
+                            " -> shoot",
+                    )
                     volumeShutterAction?.invoke()
-                    true
-                } else false
+                }
+                // Consume the UP as well: leaving it to the system can surface the
+                // volume panel on some OEM builds right after the shot.
+                true
             }
             else -> false
         }
@@ -172,20 +185,20 @@ class MainActivity : ComponentActivity() {
     // in the androidx.core group); suppressing locally is the standard workaround.
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && handleShutterKey(event.keyCode, event.repeatCount)) {
-            return true
-        }
+        if (handleShutterKey(event)) return true
         return super.dispatchKeyEvent(event)
     }
 
     @SuppressLint("RestrictedApi")
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (event != null && event.action == KeyEvent.ACTION_DOWN &&
-            handleShutterKey(keyCode, event.repeatCount)
-        ) {
-            return true
-        }
+        if (event != null && handleShutterKey(event)) return true
         return super.onKeyDown(keyCode, event)
+    }
+
+    @SuppressLint("RestrictedApi")
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (event != null && handleShutterKey(event)) return true
+        return super.onKeyUp(keyCode, event)
     }
 
     override fun onDestroy() {
@@ -308,6 +321,9 @@ class MainActivity : ComponentActivity() {
                     }.getOrDefault(false)
                 }
                 var thumbUri by remember { mutableStateOf<Uri?>(null) }
+                // Incremented for every accepted capture (screen shutter, volume or
+                // hardware camera key) so the viewfinder blink confirms all of them.
+                var shutterPulse by remember { mutableIntStateOf(0) }
                 var failedJobs by remember {
                     mutableStateOf(runCatching { Prefs.failedJobs(applicationContext) }.getOrDefault(emptyList()))
                 }
@@ -440,6 +456,7 @@ class MainActivity : ComponentActivity() {
                     // Single capture slot: a second tap/key while a capture is in flight
                     // must not allocate a frame or race the ImageReader listener.
                     if (!viewModel.tryStartCapture()) return
+                    shutterPulse++
                     lifecycleScope.launch {
                         val state = viewModel.uiState.value
                         val frame = Prefs.nextFrame(applicationContext)
@@ -600,6 +617,7 @@ class MainActivity : ComponentActivity() {
                                 developingCount = developing.size,
                                 developProgress = latestProgress,
                                 thumbUri = thumbUri,
+                                shutterPulse = shutterPulse,
                             )
                             Dest.Roll -> RollScreen(
                                 onBack = { dest = Dest.Camera },
