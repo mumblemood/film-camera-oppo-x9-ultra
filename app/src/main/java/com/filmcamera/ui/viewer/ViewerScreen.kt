@@ -886,20 +886,28 @@ private fun RedevelopSheet(
                     onDismiss()
                 },
         )
-        Column(
+        // Sheet card: the blocking clickable sits on this fixed (non-scrolling)
+        // wrapper sized to the visible card, while the inner Column owns the
+        // scroll. All controls hit-test normally, and every touch inside the
+        // card is consumed here — never reaching the scrim behind it.
+        Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .heightIn(max = maxHeight * 0.94f)
-                .verticalScroll(rememberScrollState())
                 .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
                 .background(Color(0xFF1C1C1E))
                 .clickable(
                     indication = null,
                     interactionSource = remember { MutableInteractionSource() },
-                ) {}
-                .padding(horizontal = 20.dp),
+                ) {},
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp),
+            ) {
             Box(
                 Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp, bottom = 2.dp)
                     .size(width = 36.dp, height = 4.dp)
@@ -1236,6 +1244,7 @@ private fun RedevelopSheet(
                 }
             }
             Box(modifier = Modifier.padding(bottom = bottomSystemInset() + 12.dp))
+            }
         }
     }
 }
