@@ -16,7 +16,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -30,7 +29,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.size
@@ -54,7 +52,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -1303,79 +1300,16 @@ private fun RedevelopRangeSlider(
     hapticsOn: Boolean,
     description: String,
 ) {
-    val haptic = LocalHapticFeedback.current
-    val currentValue by rememberUpdatedState(value)
-    val currentOnValue by rememberUpdatedState(onValue)
-    val range = (max - min).takeIf { it > 0f } ?: 1f
-    fun applyFraction(f: Float) {
-        val step = kotlin.math.round(f.coerceIn(0f, 1f) * totalSteps).toInt()
-        val v = min + range * step / totalSteps
-        if (v != currentValue) {
-            currentOnValue(v)
-            if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        }
-    }
-    fun applyStep(delta: Int) {
-        val frac = ((currentValue - min) / range).coerceIn(0f, 1f)
-        val step = kotlin.math.round(frac * totalSteps).toInt() + delta
-        val v = min + range * step.coerceIn(0, totalSteps) / totalSteps
-        if (v != currentValue) {
-            currentOnValue(v)
-            if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        }
-    }
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .semantics {
-                contentDescription = description
-                customActions = listOf(
-                    androidx.compose.ui.semantics.CustomAccessibilityAction("Increase") { applyStep(1); true },
-                    androidx.compose.ui.semantics.CustomAccessibilityAction("Decrease") { applyStep(-1); true },
-                )
-            },
-    ) {
-        val fraction = ((value - min) / range).coerceIn(0f, 1f)
-        Box(
-            Modifier.align(Alignment.CenterStart)
-                .fillMaxWidth().height(4.dp)
-                .background(Color(0xFF39393D), RoundedCornerShape(50)),
-        )
-        Box(
-            Modifier.align(Alignment.CenterStart)
-                .width(maxWidth * fraction)
-                .height(4.dp)
-                .background(accent, RoundedCornerShape(50)),
-        )
-        Box(
-            Modifier.align(Alignment.CenterStart)
-                .offset(x = maxWidth * fraction - 13.dp)
-                .size(26.dp)
-                .shadow(4.dp, androidx.compose.foundation.shape.CircleShape)
-                .background(Color.White, androidx.compose.foundation.shape.CircleShape),
-        )
-        Box(
-            Modifier.matchParentSize()
-                .pointerInput(Unit) {
-                    fun setFromX(xPx: Float) {
-                        applyFraction(xPx / size.width.coerceAtLeast(1))
-                    }
-                    detectHorizontalDragGestures(
-                        onDragStart = { setFromX(it.x) },
-                        onHorizontalDrag = { change, _ ->
-                            change.consume()
-                            setFromX(change.position.x)
-                        },
-                    )
-                }
-                .pointerInput(Unit) {
-                    detectTapGestures { offset ->
-                        applyFraction(offset.x / size.width.coerceAtLeast(1))
-                    }
-                },
-        )
-    }
+    AppleSlider(
+        value = value,
+        valueRange = min..max,
+        onValue = onValue,
+        accent = accent,
+        hapticsOn = hapticsOn,
+        description = description,
+        steps = totalSteps,
+        reduceMotion = rememberReduceMotionFromSettings(),
+    )
 }
 
 /** Unipolar 0..2x scale slider (0.1 steps) for halation/grain amounts in the re-develop sheet. */
@@ -1387,87 +1321,21 @@ private fun RedevelopScaleSlider(
     hapticsOn: Boolean,
     description: String,
 ) {
-    val haptic = LocalHapticFeedback.current
-    // pointerInput(Unit) never relaunches: always read the latest value/callback,
-    // or returning a slider to its initial value compares against the stale
-    // first-composition value and never fires.
-    val currentValue by rememberUpdatedState(value)
-    val currentOnValue by rememberUpdatedState(onValue)
-
-    fun applySteps(steps: Int) {
-        val clamped = steps.coerceIn(0, 20)
-        val newValue = clamped / 10f
-        if (newValue != currentValue) {
-            currentOnValue(newValue)
-            if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        }
-    }
-
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .semantics {
-                contentDescription = description
-                customActions = listOf(
-                    androidx.compose.ui.semantics.CustomAccessibilityAction("Increase") {
-                        applySteps(kotlin.math.round(value * 10).toInt() + 1); true
-                    },
-                    androidx.compose.ui.semantics.CustomAccessibilityAction("Decrease") {
-                        applySteps(kotlin.math.round(value * 10).toInt() - 1); true
-                    },
-                )
-            },
-    ) {
-        val fraction = (value / 2f).coerceIn(0f, 1f)
-        Box(
-            Modifier.align(Alignment.CenterStart)
-                .fillMaxWidth().height(4.dp)
-                .background(Color(0xFF39393D), RoundedCornerShape(50)),
-        )
-        Box(
-            Modifier.align(Alignment.CenterStart)
-                .width(maxWidth * fraction)
-                .height(4.dp)
-                .background(accent, RoundedCornerShape(50)),
-        )
-        Box(
-            Modifier.align(Alignment.CenterStart)
-                .offset(x = maxWidth * fraction - 13.dp)
-                .size(26.dp)
-                .shadow(4.dp, androidx.compose.foundation.shape.CircleShape)
-                .background(Color.White, androidx.compose.foundation.shape.CircleShape),
-        )
-        Box(
-            Modifier.matchParentSize()
-                .pointerInput(Unit) {
-                    fun setFromX(xPx: Float) {
-                        val f = (xPx / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        applySteps(kotlin.math.round(f * 20f).toInt())
-                    }
-                    detectHorizontalDragGestures(
-                        onDragStart = { setFromX(it.x) },
-                        onHorizontalDrag = { change, _ ->
-                            change.consume()
-                            setFromX(change.position.x)
-                        },
-                    )
-                }
-                .pointerInput(Unit) {
-                    detectTapGestures { offset ->
-                        val f = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        applySteps(kotlin.math.round(f * 20f).toInt())
-                    }
-                },
-        )
-    }
+    AppleSlider(
+        value = value,
+        valueRange = 0f..2f,
+        onValue = onValue,
+        accent = accent,
+        hapticsOn = hapticsOn,
+        description = description,
+        steps = 20,
+        reduceMotion = rememberReduceMotionFromSettings(),
+    )
 }
 
 /**
- * Apple-style bipolar EV slider for the re-develop sheet: 4dp track (#39393D like the
- * iOS toggle off-track), accent fill from centre zero to the thumb, white 26dp thumb with
- * soft shadow. Range ±2 EV in 1/3-stop steps (same language as the camera EV chip);
- * drag or tap to position, step haptics, TalkBack custom increase/decrease actions.
+ * Apple-style bipolar EV slider for the re-develop sheet: ±2 EV in 1/3-stop
+ * steps, accent fill from centre zero to the thumb, centre notch, 28dp thumb.
  */
 @Composable
 private fun RedevelopEvSlider(
@@ -1477,94 +1345,15 @@ private fun RedevelopEvSlider(
     hapticsOn: Boolean,
     description: String,
 ) {
-    val haptic = LocalHapticFeedback.current
-    val currentValue by rememberUpdatedState(value)
-    val currentOnValue by rememberUpdatedState(onValue)
-
-    fun applySteps(steps: Int) {
-        val clamped = steps.coerceIn(-6, 6)
-        val newValue = clamped / 3f
-        val cur = currentValue
-        if (newValue != cur) {
-            currentOnValue(newValue)
-            if (hapticsOn) {
-                val crossedZero = (cur > 0f && newValue <= 0f) || (cur < 0f && newValue >= 0f)
-                haptic.performHapticFeedback(
-                    if (crossedZero) HapticFeedbackType.Confirm else HapticFeedbackType.TextHandleMove
-                )
-            }
-        }
-    }
-
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .semantics {
-                contentDescription = description
-                customActions = listOf(
-                    androidx.compose.ui.semantics.CustomAccessibilityAction("Increase exposure") {
-                        applySteps(kotlin.math.round(value * 3).toInt() + 1); true
-                    },
-                    androidx.compose.ui.semantics.CustomAccessibilityAction("Decrease exposure") {
-                        applySteps(kotlin.math.round(value * 3).toInt() - 1); true
-                    },
-                )
-            },
-    ) {
-        val fraction = ((value + 2f) / 4f).coerceIn(0f, 1f)
-        // Track
-        Box(
-            Modifier.align(Alignment.CenterStart)
-                .fillMaxWidth().height(4.dp)
-                .background(Color(0xFF39393D), RoundedCornerShape(50)),
-        )
-        // Accent fill from centre zero to the thumb (bipolar, like a balance control)
-        val fillStart = minOf(fraction, 0.5f)
-        Box(
-            Modifier.align(Alignment.CenterStart)
-                .offset(x = maxWidth * fillStart)
-                .width(maxWidth * kotlin.math.abs(fraction - 0.5f))
-                .height(4.dp)
-                .background(accent, RoundedCornerShape(50)),
-        )
-        // Centre-zero notch
-        Box(
-            Modifier.align(Alignment.CenterStart)
-                .offset(x = maxWidth * 0.5f - 1.dp)
-                .width(2.dp).height(10.dp)
-                .background(Color.White.copy(alpha = 0.55f), RoundedCornerShape(50)),
-        )
-        // Thumb
-        Box(
-            Modifier.align(Alignment.CenterStart)
-                .offset(x = maxWidth * fraction - 13.dp)
-                .size(26.dp)
-                .shadow(4.dp, androidx.compose.foundation.shape.CircleShape)
-                .background(Color.White, androidx.compose.foundation.shape.CircleShape),
-        )
-        // Gesture surface: drag or tap anywhere on the track (position = value)
-        Box(
-            Modifier.matchParentSize()
-                .pointerInput(Unit) {
-                    fun setFromX(xPx: Float) {
-                        val f = (xPx / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        applySteps(kotlin.math.round(((f * 4f) - 2f) * 3f).toInt())
-                    }
-                    detectHorizontalDragGestures(
-                        onDragStart = { setFromX(it.x) },
-                        onHorizontalDrag = { change, _ ->
-                            change.consume()
-                            setFromX(change.position.x)
-                        },
-                    )
-                }
-                .pointerInput(Unit) {
-                    detectTapGestures { offset ->
-                        val f = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        applySteps(kotlin.math.round(((f * 4f) - 2f) * 3f).toInt())
-                    }
-                },
-        )
-    }
+    AppleSlider(
+        value = value,
+        valueRange = -2f..2f,
+        onValue = onValue,
+        accent = accent,
+        hapticsOn = hapticsOn,
+        description = description,
+        steps = 12,
+        bipolar = true,
+        reduceMotion = rememberReduceMotionFromSettings(),
+    )
 }
