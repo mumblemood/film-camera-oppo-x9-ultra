@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import com.filmcamera.diagnostics.CrashReporter
 import android.os.Bundle
 import android.provider.Settings
 import android.view.OrientationEventListener
@@ -196,6 +197,47 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Prefs.init(this)
+        CrashReporter.install(this)
+        // No adb on the user's device: surface the previous run's crash (if any)
+        // with a Share action so a native/JVM crash can be reported directly.
+        CrashReporter.pending(this)?.let { report ->
+            runCatching {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Crash report (previous run)")
+                    .setMessage(report.take(12000))
+                    .setPositiveButton("Share") { _, _ ->
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "FilmCamera crash report")
+                            putExtra(Intent.EXTRA_TEXT, report)
+                        }
+                        runCatching { startActivity(Intent.createChooser(send, "Share crash report")) }
+                    }
+                    .setNegativeButton("Dismiss") { _, _ -> CrashReporter.clear(this) }
+                    .setCancelable(false)
+                    .show()
+            }
+        }
+        // Silent re-develop no-op from the previous run: show its breadcrumbs.
+        CrashReporter.pendingAnomaly(this)?.let { log ->
+            runCatching {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Re-develop diagnostics (previous run)")
+                    .setMessage(log.take(12000))
+                    .setPositiveButton("Share") { _, _ ->
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "FilmCamera develop diagnostics")
+                            putExtra(Intent.EXTRA_TEXT, log)
+                        }
+                        runCatching { startActivity(Intent.createChooser(send, "Share diagnostics")) }
+                        CrashReporter.clearDiag(this)
+                    }
+                    .setNegativeButton("Dismiss") { _, _ -> CrashReporter.clearDiag(this) }
+                    .setCancelable(false)
+                    .show()
+            }
+        }
         if (android.os.Build.VERSION.SDK_INT >= 28) {
             window.attributes.layoutInDisplayCutoutMode =
                 if (android.os.Build.VERSION.SDK_INT >= 31)
@@ -451,6 +493,7 @@ class MainActivity : ComponentActivity() {
 
                 fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, tweaks: RedevelopTweaks = RedevelopTweaks()) {
                     try {
+                    CrashReporter.diag(applicationContext, "redevelop: enter film=${film.profileId} dng=$dngPath")
                     if (!java.io.File(dngPath).exists()) {
                         // JPEG-only photo (Keep RAW was off): no DNG to re-develop from.
                         Toast.makeText(applicationContext, getString(R.string.redevelop_unavailable), Toast.LENGTH_SHORT).show()
@@ -474,6 +517,7 @@ class MainActivity : ComponentActivity() {
                                 if (sidecarJson.has("rotation")) sidecarJson.optInt("rotation", 0) else 0,
                             )
                     }
+                    CrashReporter.diag(applicationContext, "redevelop: enqueue frame=$frame bias=$bias rot=$rotationCw")
                     DevelopWorker.enqueue(
                         applicationContext, java.io.File(dngPath), film, frame, gamutInt, true,
                         queueCount = developing.size + 1,
@@ -520,11 +564,13 @@ class MainActivity : ComponentActivity() {
                     // Land on Roll so the pending tile (ring + frame + re-develop glyph)
                     // is the visible indicator that background developing is running.
                     dest = Dest.Roll
+                    CrashReporter.diag(applicationContext, "redevelop: enqueued -> Roll")
                     } catch (e: Throwable) {
                         // Never die silently on the main thread: a throw here previously
                         // killed the process and relaunched straight back to the Viewer
                         // (saveable dest), looking like "develop does nothing".
                         android.util.Log.e("Redevelop", "redevelop() failed before enqueue", e)
+                        CrashReporter.diag(applicationContext, "redevelop: FAILED ${e.javaClass.simpleName}: ${e.message}")
                         Toast.makeText(
                             applicationContext,
                             "Re-develop failed: ${e.javaClass.simpleName}: ${e.message}",

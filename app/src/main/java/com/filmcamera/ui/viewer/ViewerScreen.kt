@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
+import com.filmcamera.diagnostics.CrashReporter
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.unit.sp
 import androidx.compose.animation.core.animateFloatAsState
@@ -871,11 +873,19 @@ private fun RedevelopSheet(
             if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
     }
-    BoxWithConstraints(
-        modifier = Modifier.fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.45f))
-            .clickable { onDismiss() },
-    ) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val ctx = LocalContext.current
+        // Scrim is a sibling *behind* the sheet, not a clickable parent: taps on
+        // the scrollable sheet (the wave controls at the bottom, the Develop
+        // button) can never fall through to it and silently dismiss the sheet.
+        Box(
+            modifier = Modifier.matchParentSize()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .clickable {
+                    CrashReporter.diag(ctx, "sheet: scrim tap -> dismiss")
+                    onDismiss()
+                },
+        )
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -1083,7 +1093,10 @@ private fun RedevelopSheet(
                             accent = Color(selected.accentArgb),
                             reduceMotion = rememberReduceMotionFromSettings(),
                             description = "Paper",
-                        ) { paperIndex = it }
+                        ) {
+                            CrashReporter.diag(ctx, "sheet: paper segment $it")
+                            paperIndex = it
+                        }
                         Spacer(Modifier.height(16.dp))
                     }
                     RedevelopLabelRow("Print exposure", when {
@@ -1161,7 +1174,10 @@ private fun RedevelopSheet(
                     accent = Color(selected.accentArgb),
                     reduceMotion = rememberReduceMotionFromSettings(),
                     description = "Diffusion filter type",
-                ) { diffusionFamily = it.coerceIn(0, 3) }
+                ) {
+                    CrashReporter.diag(ctx, "sheet: diffusion segment $it")
+                    diffusionFamily = it.coerceIn(0, 3)
+                }
                 RedevelopLabelRow("Diffusion size", "%.2f×".format(diffusionSize))
                 RedevelopRangeSlider(diffusionSize, 0.25f, 3f, 55, { diffusionSize = it }, Color(selected.accentArgb), Prefs.haptics, "Diffusion size ${"%.2f".format(diffusionSize)}")
                 RedevelopLabelRow("Diffusion warmth", "%+.1f".format(diffusionWarmth))
@@ -1172,6 +1188,7 @@ private fun RedevelopSheet(
                         .fillMaxWidth()
                         .height(52.dp)
                         .clickable {
+                            CrashReporter.diag(ctx, "sheet: Develop tap")
                             onDevelop(
                                 selected, ev, gamutIndex,
                                 if (rotationIndex == 0) -1 else (rotationIndex - 1) * 90,

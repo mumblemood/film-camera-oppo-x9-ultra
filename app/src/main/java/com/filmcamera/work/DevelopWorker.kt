@@ -11,6 +11,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.filmcamera.data.Prefs
+import com.filmcamera.diagnostics.CrashReporter
 import com.filmcamera.domain.Exposure
 import com.filmcamera.domain.Film
 import com.filmcamera.engine.DevelopRequest
@@ -97,6 +98,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         // capture-time choice for NEW shots, and deleting the only copy as a
         // side effect of re-developing an old photo destroyed re-developability.
         val effectiveKeep = keepDng || isRedevelop
+        CrashReporter.diag(applicationContext, "worker: start job=$jobKey film=$filmId frame=$frame redevelop=$isRedevelop")
 
         fun recordFailure(reason: String) {
             runCatching {
@@ -153,6 +155,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
             }.onFailure { Log.w(LOG_TAG, "could not record failed job", it) }
         }
         fun fail(reason: String): Result {
+            CrashReporter.diag(applicationContext, "worker: FAIL job=$jobKey -> $reason")
             recordFailure(reason)
             return Result.failure(err(reason))
         }
@@ -183,6 +186,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 setProgress(workDataOf(KEY_PROGRESS to 0f))
                 val result = coroutineScope {
                     val job = async(Dispatchers.Default) {
+                        CrashReporter.diag(applicationContext, "worker: engine start job=$jobKey")
                         engine.develop(
                             DevelopRequest(
                                 dngFile = dng,
@@ -235,6 +239,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                     }
                     job.await()
                 }
+                CrashReporter.diag(applicationContext, "worker: engine done job=$jobKey")
                 // JPEG name follows the DNG actually captured (frame_####.dng) so JPEG and RAW
                 // always share a base name; a re-develop gets the fresh frame allocated for it.
                 val frameFromFile = Regex("frame_(\\d+)\\.dng$").find(dngPath)?.groupValues?.get(1)?.toIntOrNull()
@@ -282,6 +287,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                     dng.delete()
                     File(dngPath.replace(".dng", ".json")).delete()
                 }
+                CrashReporter.diag(applicationContext, "worker: OK job=$jobKey uri=$uri")
                 Result.success(
                     workDataOf(
                         KEY_URI to uri.toString(),
