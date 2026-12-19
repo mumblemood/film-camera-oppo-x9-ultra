@@ -47,6 +47,9 @@ object Prefs {
         var onboardingSeen: Boolean
             get() = runCatching { sp.getBoolean("onboarding_seen", false) }.getOrDefault(false)
             set(v) = sp.edit().putBoolean("onboarding_seen", v).apply()
+        var cameraHintSeen: Boolean
+            get() = runCatching { sp.getBoolean("camera_hint_seen", false) }.getOrDefault(false)
+            set(v) = sp.edit().putBoolean("camera_hint_seen", v).apply()
         var nextFrame: Int
             get() = runCatching { sp.getInt("next_frame", 1) }.getOrDefault(1).coerceAtLeast(1)
             // commit(): a frame number must be durable before the next shot. With apply() a
@@ -99,6 +102,9 @@ object Prefs {
     var onboardingSeen: Boolean
         get() = prefsCached.onboardingSeen
         set(v) { prefsCached.onboardingSeen = v }
+    var cameraHintSeen: Boolean
+        get() = prefsCached.cameraHintSeen
+        set(v) { prefsCached.cameraHintSeen = v }
 
     var saveState: Boolean
         get() = prefsCached.saveState
