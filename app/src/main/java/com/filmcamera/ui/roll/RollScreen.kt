@@ -5,8 +5,11 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.MediaStore
 import android.util.Size
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.Canvas
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -22,19 +25,24 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.staggeredgrid.LazyStaggeredGridState
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
+import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
 import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,10 +57,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.filmcamera.R
+import com.filmcamera.data.Prefs
 import com.filmcamera.domain.Film
 import com.filmcamera.ui.IosTopBar
 import com.filmcamera.ui.Muted55
@@ -62,6 +72,7 @@ import com.filmcamera.ui.theme.FilmTokens
 import com.filmcamera.ui.theme.bottomSystemInset
 import com.filmcamera.ui.theme.topSystemInset
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -170,7 +181,19 @@ fun loadThumbnail(uri: Uri, w: Int = 480, h: Int = 480): Bitmap? {
     val context = LocalContext.current
     val state by produceState<Bitmap?>(initialValue = null, uri, w, h) {
         value = withContext(Dispatchers.IO) {
-            runCatching { context.contentResolver.loadThumbnail(uri, Size(w, h), null) }.getOrNull()
+            runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    context.contentResolver.loadThumbnail(uri, Size(w, h), null)
+                } else {
+                    // Pre-29 fallback: sampled decode of the full image.
+                    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+                    var sample = 1
+                    while (bounds.outWidth / sample > w * 2 || bounds.outHeight / sample > h * 2) sample *= 2
+                    val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                    context.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, opts) }
+                }
+            }.getOrNull()
         }
     }
     return state
@@ -185,10 +208,15 @@ fun RollScreen(
     onOpenViewer: (List<Uri>, Int) -> Unit,
     onShoot: () -> Unit,
     pendingJobs: List<PendingJobUi> = emptyList(),
+    gridState: LazyStaggeredGridState = rememberLazyStaggeredGridState(),
+    failedJobs: List<Prefs.FailedJob> = emptyList(),
+    onRetryFailed: (Prefs.FailedJob) -> Unit = {},
+    onDismissFailed: (Prefs.FailedJob) -> Unit = {},
 ) {
     val developingCount = pendingJobs.size
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     val accent = lastFilmAccent()
     var reloadTick by remember { mutableStateOf(0) }
     var prevDeveloping by remember { mutableStateOf(0) }
@@ -198,11 +226,21 @@ fun RollScreen(
         if (prevDeveloping > 0 && developingCount < prevDeveloping) reloadTick++
         prevDeveloping = developingCount
     }
-    val photos by produceState(initialValue = emptyList(), reloadTick) {
+    // Photos deleted in another app while Roll was open must not linger as ghosts.
+    var resumedOnce by remember { mutableStateOf(false) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (resumedOnce) reloadTick++ else resumedOnce = true
+    }
+    // null = first load in flight (distinct from a genuinely empty roll).
+    val photosState by produceState<List<PhotoItem>?>(initialValue = null, reloadTick) {
         value = withContext(Dispatchers.IO) { queryPhotos(context) }
     }
+    val photos = photosState.orEmpty()
     var selected by remember { mutableStateOf<Set<Uri>>(emptySet()) }
-    val backDesc = stringResource(R.string.roll_title)
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    // System back clears selection first; only a second back leaves the roll.
+    BackHandler(enabled = selected.isNotEmpty()) { selected = emptySet() }
+    val backDesc = stringResource(R.string.back_action)
     val backToCameraDesc = stringResource(R.string.back_to_camera)
     val shareDesc = stringResource(R.string.share)
     val deleteDesc = stringResource(R.string.delete)
@@ -218,7 +256,11 @@ fun RollScreen(
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (photos.isEmpty() && developingCount == 0) {
+            if (photosState == null && developingCount == 0 && failedJobs.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = accent, modifier = Modifier.size(34.dp))
+                }
+            } else if (photos.isEmpty() && developingCount == 0 && failedJobs.isEmpty()) {
                 Column(
                     modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
                     verticalArrangement = Arrangement.Center,
@@ -241,11 +283,46 @@ fun RollScreen(
                 val allUris = photos.map { it.uri }
                 LazyVerticalStaggeredGrid(
                     columns = StaggeredGridCells.Fixed(2),
+                    state = gridState,
                     modifier = Modifier.fillMaxSize(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalItemSpacing = 14.dp,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(
+                        start = 14.dp, end = 14.dp, top = 4.dp,
+                        bottom = if (selected.isNotEmpty()) 88.dp else 4.dp,
+                    ),
                 ) {
+                    if (failedJobs.isNotEmpty()) {
+                        // Failed develops keep their tile with Retry/Dismiss — a failure
+                        // must never look like a finished job.
+                        itemsIndexed(failedJobs, key = { _, job -> job.jobKey }) { _, job ->
+                            Column(
+                                modifier = Modifier.aspectRatio(0.75f)
+                                    .clip(androidx.compose.foundation.shape.RoundedCornerShape(6.dp))
+                                    .background(FilmTokens.SurfaceHigh)
+                                    .padding(12.dp)
+                                    .semantics { contentDescription = "Failed to develop photo ${job.frame}: ${job.error}" },
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Text("Failed", color = FilmTokens.Error, style = FilmTokens.BodyStyle, maxLines = 1)
+                                Text(
+                                    job.error, color = Muted55, fontSize = 11.sp, maxLines = 2,
+                                    modifier = Modifier.padding(top = 4.dp),
+                                )
+                                Row(modifier = Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                                    Text(
+                                        "Retry", color = accent, style = FilmTokens.BodyStyle,
+                                        modifier = Modifier.clickable { onRetryFailed(job) }.padding(8.dp),
+                                    )
+                                    Text(
+                                        "Dismiss", color = Muted55, style = FilmTokens.BodyStyle,
+                                        modifier = Modifier.clickable { onDismissFailed(job) }.padding(8.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
                     if (pendingJobs.isNotEmpty()) {
                         // One tile per queued/running job (oldest first), each with its own
                         // progress: the running job shows real progress, queued jobs sit at 0.
@@ -300,13 +377,16 @@ fun RollScreen(
                                             }
                                         },
                                         onLongClick = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            if (runCatching { Prefs.haptics }.getOrDefault(true)) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            }
                                             selected = selected + photo.uri
                                         },
                                     )
                                     .semantics {
                                         contentDescription = "Photo ${index + 1}, ${photo.filmLabel ?: "Film Camera"}" +
                                             if (photo.focalMm > 0) ", ${photo.focalMm}mm" else ""
+                                        this.selected = isSel
                                     },
                             ) {
                                 if (bmp != null) {
@@ -363,6 +443,33 @@ fun RollScreen(
                 }
             }
 
+            if (showDeleteConfirm) {
+                AlertDialog(
+                    onDismissRequest = { showDeleteConfirm = false },
+                    title = { Text(stringResource(R.string.delete)) },
+                    text = { Text("Delete ${selected.size} photo${if (selected.size == 1) "" else "s"}? The original RAWs are kept.") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            showDeleteConfirm = false
+                            val toDelete = selected
+                            selected = emptySet()
+                            scope.launch(Dispatchers.IO) {
+                                toDelete.forEach {
+                                    context.contentResolver.delete(it, null, null)
+                                    com.filmcamera.work.ClearCopy.deleteFor(context, it)
+                                }
+                                reloadTick++
+                            }
+                        }) { Text(stringResource(R.string.delete), color = FilmTokens.Error) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showDeleteConfirm = false }) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                    },
+                )
+            }
+
             if (selected.isNotEmpty()) {
                 Row(
                     modifier = Modifier
@@ -382,9 +489,8 @@ fun RollScreen(
                         }
                         context.startActivity(Intent.createChooser(intent, null))
                     }
-                    SelectionAction(stringResource(R.string.delete), FilmTokens.Error, Modifier.weight(1f)) {
-                        selected.forEach { context.contentResolver.delete(it, null); com.filmcamera.work.ClearCopy.deleteFor(context, it) }
-                        selected = emptySet(); reloadTick++
+                    SelectionAction("${stringResource(R.string.delete)} (${selected.size})", FilmTokens.Error, Modifier.weight(1f)) {
+                        showDeleteConfirm = true
                     }
                 }
             } else {

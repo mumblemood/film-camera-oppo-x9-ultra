@@ -1,10 +1,12 @@
 name: Sync upstream
 
 # Keeps this Find X9 Ultra port in step with the original app
-# (ngocthanhgl/film-camera): merges upstream master into master once a day,
-# then starts CI so a fresh debug APK is published as a prerelease.
+# (ngocthanhgl/film-camera): once a day it merges the newest STABLE upstream
+# release (tags like v1.0.10; -beta/-rc tags are ignored) into master, then
+# starts CI so a fresh debug APK is published as a prerelease.
 # If the merge conflicts, or upstream changed workflow files (which the
-# default token may not push), it opens an issue instead of pushing.
+# default token may not push), it opens an issue assigned to the repo owner.
+# That needs Issues to be enabled in the repo settings; without them the run fails.
 
 on:
   schedule:
@@ -29,46 +31,65 @@ jobs:
           ref: master
           fetch-depth: 0
 
-      - name: Merge upstream master
+      - name: Merge latest stable upstream release
         id: merge
         env:
           GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          set -u
+          set -euo pipefail
+          UPSTREAM=https://github.com/ngocthanhgl/film-camera.git
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/ngocthanhgl/film-camera.git
-          git fetch --no-tags upstream master
-          if git merge-base --is-ancestor upstream/master HEAD; then
-            echo "Already up to date with upstream."
+          TAGS=$(git ls-remote --tags --refs "$UPSTREAM" | sed 's|.*refs/tags/||')
+          TAG=$(grep -E '^v[0-9]+(\.[0-9]+)+$' <<<"$TAGS" | sort -V | tail -n1 || true)
+          if [ -z "$TAG" ]; then echo "::error::No stable upstream tag found"; exit 1; fi
+          git fetch --no-tags "$UPSTREAM" "refs/tags/$TAG"
+          NEW=$(git rev-parse 'FETCH_HEAD^{commit}')
+          if git merge-base --is-ancestor "$NEW" HEAD; then
+            echo "Already up to date with upstream $TAG."
             echo "result=uptodate" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          NEW=$(git log --oneline HEAD..upstream/master)
-          if ! git merge --no-edit -m "Merge upstream ngocthanhgl/film-camera" upstream/master; then
+          COMMITS=$(git log --oneline -n 100 "HEAD..$NEW")
+          FILES=""
+          if ! git merge --no-edit -m "Merge upstream ngocthanhgl/film-camera $TAG" "$NEW"; then
+            FILES=$(git diff --name-only --diff-filter=U)
             git merge --abort || true
-            echo "result=conflict" >> "$GITHUB_OUTPUT"
+            RESULT=conflict
           elif ! git push origin HEAD:master; then
-            echo "result=pushfail" >> "$GITHUB_OUTPUT"
+            RESULT=pushfail
           else
             echo "result=merged" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "result=$RESULT" >> "$GITHUB_OUTPUT"
+          TITLE="Upstream $TAG needs a manual merge"
           {
-            echo "The daily upstream sync could not update master automatically (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
+            echo "The daily sync could not merge upstream $TAG into master ([run]($RUN_URL))."
             echo
-            echo "Reason: $(grep result= "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2) (conflict = merge conflict with the port changes; pushfail = usually upstream changed a workflow file, which the Actions token may not push)."
+            echo "Reason: $RESULT (conflict = merge conflict with the port changes; pushfail = usually upstream changed a workflow file, which the Actions token may not push)."
+            if [ -n "$FILES" ]; then
+              echo
+              echo "Conflicting files:"
+              echo '```'
+              echo "$FILES"
+              echo '```'
+            fi
             echo
-            echo "New upstream commits:"
+            echo "New upstream commits (at most 100 shown):"
             echo '```'
-            echo "$NEW"
+            echo "$COMMITS"
             echo '```'
-          } > /tmp/body.md
-          if [ -z "$(gh issue list --state open --label upstream-sync --json number --jq '.[].number')" ]; then
-            gh label create upstream-sync --color FBCA04 2>/dev/null || true
-            gh issue create --title "Upstream sync needs manual merge" --label upstream-sync --body-file /tmp/body.md
+          } > "$RUNNER_TEMP/body.md"
+          # One issue per release; any failure to report fails the run visibly.
+          OPEN=$(gh issue list --state open --limit 200 --json title --jq '.[].title')
+          if grep -Fxq "$TITLE" <<<"$OPEN"; then
+            echo "::warning::$TITLE (issue already open)"
+          else
+            gh issue create --title "$TITLE" --assignee "$OWNER" --body-file "$RUNNER_TEMP/body.md"
           fi
-          exit 1
 
       - name: Build new debug APK
         if: steps.merge.outputs.result == 'merged'

@@ -106,10 +106,12 @@ void blurPlaneInPlace(std::vector<float>& plane, int w, int h, float sigma) {
 
 void applyGrain(Image3& cmy, float pixelSizeUm, const Pack& pack,
                 const std::vector<float>& densityCurves,
-                const std::vector<float>& layers, bool positive, float grainScale) {
+                const std::vector<float>& layers, bool positive, float grainScale, float grainSize) {
   const float* F = pack.f;
   if (F[53] < 0.5f) return;  // grain.active
-  if (grainScale <= 0.f) return;  // amount slider at zero: no grain
+  if (!(grainScale > 0.f)) return;  // amount slider at zero (or NaN): no grain
+  if (!(grainSize > 0.f)) grainSize = 1.f;
+  const float grainAreaScale = grainSize * grainSize;
   const int w = cmy.w, h = cmy.h;
   const size_t npix = (size_t)w * h;
   const float densityMin[3] = {F[62], F[63], F[64]};
@@ -130,7 +132,7 @@ void applyGrain(Image3& cmy, float pixelSizeUm, const Pack& pack,
     Image3 out(w, h);
     for (int c = 0; c < 3; ++c) {
       float dmax = densityMaxCurve[c] + densityMin[c];
-      float nPpp = pixelArea / (F[55] * F[56 + c]) / grainScale;
+      float nPpp = pixelArea / (F[55] * F[56 + c] * grainAreaScale) / grainScale;
       std::vector<float> dens(npix), grainPlane(npix);
       parallelBlocks(h, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y)
@@ -161,6 +163,7 @@ void applyGrain(Image3& cmy, float pixelSizeUm, const Pack& pack,
 
   // Sublayer path: apply_grain_to_density_layers
   const int nPts = pack.nLayersPts;
+  if (nPts <= 0 || layers.size() < (size_t)nPts * 9) return;  // corrupt/short pack: no grain, never OOB
   float maxLayers[3][3] = {};  // [sublayer][channel]
   for (int c = 0; c < 3; ++c)
     for (int sl = 0; sl < 3; ++sl) {
@@ -192,7 +195,7 @@ void applyGrain(Image3& cmy, float pixelSizeUm, const Pack& pack,
       float frac = maxTotal[c] > 0 ? maxLayers[sl][c] / maxTotal[c] : 0.f;
       float dminLayer = frac * densityMin[c];
       float dmaxLayer = maxLayers[sl][c] + dminLayer;
-      float areaLayer = F[55] * F[56 + c] * F[59 + sl];
+      float areaLayer = F[55] * F[56 + c] * F[59 + sl] * grainAreaScale;
       float nPpp = areaLayer > 0 ? pixelArea * frac / areaLayer / grainScale : 0.f;
       if (nPpp <= 0.f || dmaxLayer <= 0.f) continue;
       // layer density plane = interp(density_cmy + dminLayer mapped through curves)

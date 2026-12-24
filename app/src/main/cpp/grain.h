@@ -14,6 +14,6 @@ namespace fc {
 // cmy: interleaved density image, modified in place.
 void applyGrain(Image3& cmy, float pixelSizeUm, const Pack& pack,
                 const std::vector<float>& densityCurves /*n x4*/,
-                const std::vector<float>& layers /*n x9*/, bool positive, float grainScale);
+                const std::vector<float>& layers /*n x9*/, bool positive, float grainScale, float grainSize = 1.f);
 
 }  // namespace fc

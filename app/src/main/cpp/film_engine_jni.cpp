@@ -4,6 +4,8 @@
 #include <jni.h>
 #include <android/log.h>
 
+#include <cmath>
+#include <new>
 #include <string>
 
 #include "engine.h"
@@ -28,7 +30,15 @@ Java_com_filmcamera_engine_NativeFilmEngine_nativeDevelop(
     jstring profileId, jstring paperProfileId,
     jfloat filmEv, jfloat appliedAeBiasEv, jfloat kDevice,
     jint gamut, jboolean png16, jstring assetsDir, jint rotationDegrees, jfloat sceneEv,
-    jfloat halationScale, jfloat grainScale, jfloat bloomScale, jfloat caScale) {
+    jfloat halationScale, jfloat grainScale, jfloat bloomScale, jfloat caScale,
+    jboolean autoPrintExposure, jfloat printExposureCompensationEv,
+    jfloat scatterScale, jfloat halationSize, jfloat boostScale, jfloat grainSize,
+    jfloat dirAmount, jfloat dirSpread, jfloat unsharpScale, jboolean bwCorrection,
+    jfloat printGamma, jfloat printGammaR, jfloat printGammaG, jfloat printGammaB,
+    jfloat lensBlurUm, jfloat scannerBlurUm, jfloat viewGlare,
+    jfloat preflashExposure, jfloat preflashM, jfloat preflashY,
+    jfloat filtrationM, jfloat filtrationY,
+    jfloat diffusionStrength, jint diffusionFamily, jfloat diffusionSize, jfloat diffusionWarmth) {
   (void)paperProfileId;  // pack selection is by film profile dir; paper encoded in pack choice
   if (!dngPath || !outputPath || !profileId || !assetsDir) return -2;
   if (png16) {
@@ -44,23 +54,61 @@ Java_com_filmcamera_engine_NativeFilmEngine_nativeDevelop(
     if (env->ExceptionCheck()) { env->ExceptionClear(); progressMid = nullptr; }
   }
   fc::EngineParams params;
-  params.filmEv = filmEv;
-  params.appliedAeBiasEv = appliedAeBiasEv;
-  params.kDevice = kDevice;
+  auto fin = [](float v, float fallback) { return std::isfinite(v) ? v : fallback; };
+  params.filmEv = fin(filmEv, 0.f);
+  params.appliedAeBiasEv = fin(appliedAeBiasEv, -0.3f);
+  params.kDevice = fin(kDevice, 1.f);
+  if (params.kDevice <= 0.f) params.kDevice = 1.f;
   params.gamut = gamut;
   params.rotationDegrees = rotationDegrees;
-  params.sceneEv = sceneEv;
-  params.halationScale = halationScale;
-  params.grainScale = grainScale;
-  params.bloomScale = bloomScale;
-  params.caScale = caScale;
+  params.sceneEv = fin(sceneEv, 0.f);
+  params.halationScale = fin(halationScale, 1.f);
+  params.grainScale = fin(grainScale, 1.f);
+  params.bloomScale = fin(bloomScale, 0.f);
+  params.caScale = fin(caScale, 0.f);
+  params.autoPrintExposure = autoPrintExposure != JNI_FALSE;
+  params.printExposureCompensationEv = fin(printExposureCompensationEv, 0.f);
+  params.scatterScale = fin(scatterScale, 1.f);
+  params.halationSize = fin(halationSize, 1.f);
+  params.boostScale = fin(boostScale, 1.f);
+  params.grainSize = fin(grainSize, 1.f);
+  params.dirAmount = fin(dirAmount, 1.f);
+  params.dirSpread = fin(dirSpread, 1.f);
+  params.unsharpScale = fin(unsharpScale, 1.f);
+  params.bwCorrection = bwCorrection != JNI_FALSE;
+  params.printGamma = fin(printGamma, 1.f);
+  params.printGammaR = fin(printGammaR, 1.f);
+  params.printGammaG = fin(printGammaG, 1.f);
+  params.printGammaB = fin(printGammaB, 1.f);
+  params.lensBlurUm = fin(lensBlurUm, 0.f);
+  params.scannerBlurUm = fin(scannerBlurUm, 0.f);
+  params.viewGlare = fin(viewGlare, 0.f);
+  params.preflashExposure = fin(preflashExposure, 0.f);
+  params.preflashM = fin(preflashM, 0.f);
+  params.preflashY = fin(preflashY, 0.f);
+  params.filtrationM = fin(filtrationM, 0.f);
+  params.filtrationY = fin(filtrationY, 0.f);
+  params.diffusionStrength = fin(diffusionStrength, 0.f);
+  params.diffusionFamily = diffusionFamily;
+  params.diffusionSize = fin(diffusionSize, 1.f);
+  params.diffusionWarmth = fin(diffusionWarmth, 0.f);
   auto cb = [&](float f) {
     if (progressMid) {
       env->CallVoidMethod(thiz, progressMid, (jfloat)f);
       if (env->ExceptionCheck()) env->ExceptionClear();
     }
   };
-  int rc = fc::developFilm(jstr(env, dngPath), jstr(env, outputPath), packDir, params, cb);
+  int rc;
+  try {
+    rc = fc::developFilm(jstr(env, dngPath), jstr(env, outputPath), packDir, params, cb);
+  } catch (const std::bad_alloc&) {
+    LOGE("developFilm bad_alloc pack=%s", packDir.c_str());
+    return -5;
+  } catch (...) {
+    // Never let a C++ exception cross JNI (it terminates the process).
+    LOGE("developFilm unknown exception pack=%s", packDir.c_str());
+    return -4;
+  }
   if (rc != 0) LOGE("developFilm rc=%d pack=%s", rc, packDir.c_str());
   return rc;
 }

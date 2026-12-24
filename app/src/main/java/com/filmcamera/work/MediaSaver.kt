@@ -23,6 +23,34 @@ import java.util.Locale
  */
 object MediaSaver {
 
+    /**
+     * Delete any existing MediaStore row with this display name (in the same relative
+     * path when we can filter by it). Retried/rerun jobs publish under deterministic
+     * names; without this the provider auto-renames the copy to "… (1)" and the
+     * JPEG↔RAW name pairing breaks, or the insert fails outright on strict OEMs.
+     */
+    private fun deleteExisting(context: Context, collection: Uri, displayName: String, relativePath: String) {
+        runCatching {
+            val projection = arrayOf(MediaStore.MediaColumns._ID)
+            val (selection, args) = if (Build.VERSION.SDK_INT >= 29) {
+                (MediaStore.MediaColumns.DISPLAY_NAME + "=? AND " + MediaStore.MediaColumns.RELATIVE_PATH + "=?") to
+                    arrayOf(displayName, relativePath)
+            } else {
+                (MediaStore.MediaColumns.DISPLAY_NAME + "=?") to arrayOf(displayName)
+            }
+            context.contentResolver.query(collection, projection, selection, args, null)?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val ids = mutableListOf<Long>()
+                while (c.moveToNext()) ids += c.getLong(idCol)
+                ids.forEach { id ->
+                    runCatching {
+                        context.contentResolver.delete(Uri.withAppendedPath(collection, id.toString()), null, null)
+                    }
+                }
+            }
+        }
+    }
+
     data class RgbImage(val w: Int, val h: Int, val rgb: ByteArray)
 
     fun readRgbFile(file: File): RgbImage {
@@ -65,49 +93,74 @@ object MediaSaver {
         }
         val errors = mutableListOf<String>()
         // A) MediaStore Files -> DCIM/FilmCamera
+        var pendingUri: Uri? = null
         try {
+            val relPath = Environment.DIRECTORY_DCIM + "/FilmCamera"
+            deleteExisting(context, MediaStore.Files.getContentUri("external"), displayName, relPath)
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/FilmCamera")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
                 if (Build.VERSION.SDK_INT >= 29) put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val uri = context.contentResolver.insert(MediaStore.Files.getContentUri("external"), values)
                 ?: error("Files insert returned null")
+            pendingUri = uri
             context.contentResolver.openOutputStream(uri, "w")?.use { out ->
                 src.inputStream().use { it.copyTo(out) }
             } ?: error("Files openOutputStream null")
             if (Build.VERSION.SDK_INT >= 29) {
                 values.clear(); values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                context.contentResolver.update(uri, values, null, null)
+                val rows = context.contentResolver.update(uri, values, null, null)
+                check(rows > 0) { "Files pending-clear updated 0 rows" }
             }
             return "files:$uri"
-        } catch (e: Exception) { errors += "files:${e.javaClass.simpleName}:${e.message}" }
+        } catch (e: Exception) {
+            errors += "files:${e.javaClass.simpleName}:${e.message}"
+            pendingUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+        }
         // B) MediaStore Downloads -> Download/FilmCamera (API 29+ only)
         if (Build.VERSION.SDK_INT >= 29) try {
+            val relPath = Environment.DIRECTORY_DOWNLOADS + "/FilmCamera"
+            deleteExisting(context, MediaStore.Downloads.EXTERNAL_CONTENT_URI, displayName, relPath)
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FilmCamera")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
                 if (Build.VERSION.SDK_INT >= 29) put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: error("Downloads insert returned null")
+            pendingUri = uri
             context.contentResolver.openOutputStream(uri, "w")?.use { out ->
                 src.inputStream().use { it.copyTo(out) }
             } ?: error("Downloads openOutputStream null")
             if (Build.VERSION.SDK_INT >= 29) {
                 values.clear(); values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                context.contentResolver.update(uri, values, null, null)
+                val rows = context.contentResolver.update(uri, values, null, null)
+                check(rows > 0) { "Downloads pending-clear updated 0 rows" }
             }
             return "downloads:$uri"
-        } catch (e: Exception) { errors += "downloads:${e.javaClass.simpleName}:${e.message}" }
+        } catch (e: Exception) {
+            errors += "downloads:${e.javaClass.simpleName}:${e.message}"
+            pendingUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+        }
         // C) Direct file path (may be blocked by scoped storage on modern Android; last resort)
         try {
             val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), "FilmCamera")
             dir.mkdirs()
             val dest = File(dir, displayName)
-            src.copyTo(dest, overwrite = true)
+            val tmpDest = File(dir, "$displayName.tmp")
+            try {
+                src.copyTo(tmpDest, overwrite = true)
+                if (!tmpDest.renameTo(dest)) {
+                    src.copyTo(dest, overwrite = true)
+                    tmpDest.delete()
+                }
+            } catch (e: Exception) {
+                tmpDest.delete()
+                throw e
+            }
             return "direct:${dest.absolutePath}"
         } catch (e: Exception) { errors += "direct:${e.javaClass.simpleName}:${e.message}" }
         error("RAW export failed all strategies: " + errors.joinToString(" | "))
@@ -140,10 +193,13 @@ object MediaSaver {
         // external tooling. File-based ExifInterface.saveAttributes() is reliable.
         val staged = File(context.cacheDir, "exif_${System.nanoTime()}.jpg")
         try {
-            staged.outputStream().use { out ->
-                check(bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)) { "JPEG encode failed" }
+            try {
+                staged.outputStream().use { out ->
+                    check(bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)) { "JPEG encode failed" }
+                }
+            } finally {
+                bmp.recycle()
             }
-            bmp.recycle()
             val stamp = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(epochMs))
             val exif = ExifInterface(staged.absolutePath)
             // Provenance string is parsed by RollScreen/ViewerScreen: film · engine · pack.
@@ -176,6 +232,11 @@ object MediaSaver {
                 put(MediaStore.Images.Media.DATE_TAKEN, epochMs)
                 if (Build.VERSION.SDK_INT >= 29) put(MediaStore.Images.Media.IS_PENDING, 1)
             }
+            // Idempotent reruns: drop a previous copy under the same deterministic name
+            // (a job killed after publishing but before recording success re-runs).
+            deleteExisting(
+                context, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, displayName, relativePath,
+            )
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: error("MediaStore insert failed")
             try {
@@ -193,7 +254,11 @@ object MediaSaver {
             if (Build.VERSION.SDK_INT >= 29) {
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                context.contentResolver.update(uri, values, null, null)
+                val rows = context.contentResolver.update(uri, values, null, null)
+                if (rows <= 0) {
+                    runCatching { context.contentResolver.delete(uri, null, null) }
+                    error("JPEG pending-clear updated 0 rows")
+                }
             }
             return uri
         } finally {

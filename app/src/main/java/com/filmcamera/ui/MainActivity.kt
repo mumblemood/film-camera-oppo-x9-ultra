@@ -1,9 +1,11 @@
 package com.filmcamera.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import com.filmcamera.diagnostics.CrashReporter
 import android.os.Bundle
 import android.provider.Settings
 import android.view.OrientationEventListener
@@ -19,8 +21,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
+import androidx.compose.foundation.lazy.staggeredgrid.LazyStaggeredGridState
+import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +43,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -51,8 +60,10 @@ import com.filmcamera.ui.roll.RollScreen
 import com.filmcamera.ui.roll.queryPhotos
 import com.filmcamera.ui.settings.SettingsScreen
 import com.filmcamera.ui.theme.FilmCameraTheme
+import com.filmcamera.ui.viewer.RedevelopTweaks
 import com.filmcamera.ui.viewer.ViewerScreen
 import com.filmcamera.work.DevelopWorker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -64,6 +75,29 @@ private sealed interface Dest {
     data object Settings : Dest
     data class Viewer(val uris: List<Uri>, val index: Int) : Dest
 }
+
+/** Saveable form of [Dest]: "camera" | "roll" | "settings" | ["viewer", index, uri...]. */
+private val DestSaver = listSaver<Dest, String>(
+    save = { dest ->
+        when (dest) {
+            Dest.Camera -> listOf("camera")
+            Dest.Roll -> listOf("roll")
+            Dest.Settings -> listOf("settings")
+            is Dest.Viewer -> listOf("viewer", dest.index.toString()) + dest.uris.map { it.toString() }
+        }
+    },
+    restore = { saved ->
+        when (saved.firstOrNull()) {
+            "roll" -> Dest.Roll
+            "settings" -> Dest.Settings
+            "viewer" -> Dest.Viewer(
+                uris = saved.drop(2).map { Uri.parse(it) },
+                index = saved.getOrNull(1)?.toIntOrNull() ?: 0,
+            )
+            else -> Dest.Camera
+        }
+    },
+)
 
 /**
  * Entry + navigation. Edge-to-edge over the punch-hole cutout (manifest +
@@ -98,58 +132,125 @@ class MainActivity : ComponentActivity() {
     private var isOnCameraDest: Boolean = true
 
     /**
-     * Hardware shutter keys: KEYCODE_CAMERA (e.g. Sony camera button) always shoots
-     * (half-press KEYCODE_FOCUS focuses center) on the camera screen; the volume key
-     * shoots only when Settings -> Shutter button selects it. Everything else falls
-     * through to normal system behavior (volume unchanged when not selected).
+     * Hardware shutter keys. KEYCODE_CAMERA (e.g. Sony camera button) always shoots
+     * (half-press KEYCODE_FOCUS focuses center) on the camera screen; a volume key
+     * shoots when Settings -> Shutter button selects it (Volume up by default).
+     * The configured key is consumed on both DOWN and UP (and repeats) so the
+     * system volume panel never appears; every other key falls through to normal
+     * system behaviour.
      */
-    private fun handleShutterKey(keyCode: Int, repeatCount: Int): Boolean {
-        if (repeatCount != 0 || !isOnCameraDest) return false
-        return when (keyCode) {
+    private fun handleShutterKey(event: KeyEvent): Boolean {
+        if (!isOnCameraDest) return false
+        if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
+        // During onboarding (before the SideEffect below runs) no action is bound:
+        // don't consume the key, let it fall through to normal volume behaviour.
+        if (volumeShutterAction == null && cameraKeyFocusAction == null) return false
+        val firstPress = event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0
+        return when (event.keyCode) {
             KeyEvent.KEYCODE_CAMERA -> {
-                volumeShutterAction?.invoke()
+                if (firstPress) volumeShutterAction?.invoke()
                 true
             }
             KeyEvent.KEYCODE_FOCUS -> {
-                cameraKeyFocusAction?.invoke()
+                if (firstPress) cameraKeyFocusAction?.invoke()
                 true
             }
             KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN -> {
                 Prefs.init(applicationContext)
-                val pref = runCatching { Prefs.shutterVolumeKey }.getOrDefault("OFF")
+                val pref = runCatching { Prefs.shutterVolumeKey }.getOrDefault("VOLUME_UP")
                 val want = when (pref) {
                     "VOLUME_UP" -> KeyEvent.KEYCODE_VOLUME_UP
                     "VOLUME_DOWN" -> KeyEvent.KEYCODE_VOLUME_DOWN
                     else -> 0
                 }
-                if (want != 0 && keyCode == want) {
+                if (want == 0 || event.keyCode != want) return false
+                if (firstPress) {
+                    CrashReporter.diag(
+                        applicationContext,
+                        "key: volume shutter " +
+                            (if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) "up" else "down") +
+                            " -> shoot",
+                    )
                     volumeShutterAction?.invoke()
-                    true
-                } else false
+                }
+                // Consume the UP as well: leaving it to the system can surface the
+                // volume panel on some OEM builds right after the shot.
+                true
             }
             else -> false
         }
     }
 
+    // super.* calls below trip RestrictedApi lint (ComponentActivity methods are
+    // in the androidx.core group); suppressing locally is the standard workaround.
+    @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && handleShutterKey(event.keyCode, event.repeatCount)) {
-            return true
-        }
+        if (handleShutterKey(event)) return true
         return super.dispatchKeyEvent(event)
     }
 
+    @SuppressLint("RestrictedApi")
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (event != null && event.action == KeyEvent.ACTION_DOWN &&
-            handleShutterKey(keyCode, event.repeatCount)
-        ) {
-            return true
-        }
+        if (event != null && handleShutterKey(event)) return true
         return super.onKeyDown(keyCode, event)
+    }
+
+    @SuppressLint("RestrictedApi")
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (event != null && handleShutterKey(event)) return true
+        return super.onKeyUp(keyCode, event)
+    }
+
+    override fun onDestroy() {
+        orientationListener?.disable()
+        orientationListener = null
+        super.onDestroy()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Prefs.init(this)
+        CrashReporter.install(this)
+        // No adb on the user's device: surface the previous run's crash (if any)
+        // with a Share action so a native/JVM crash can be reported directly.
+        CrashReporter.pending(this)?.let { report ->
+            runCatching {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Crash report (previous run)")
+                    .setMessage(report.take(12000))
+                    .setPositiveButton("Share") { _, _ ->
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "FilmCamera crash report")
+                            putExtra(Intent.EXTRA_TEXT, report)
+                        }
+                        runCatching { startActivity(Intent.createChooser(send, "Share crash report")) }
+                    }
+                    .setNegativeButton("Dismiss") { _, _ -> CrashReporter.clear(this) }
+                    .setCancelable(false)
+                    .show()
+            }
+        }
+        // Silent re-develop no-op from the previous run: show its breadcrumbs.
+        CrashReporter.pendingAnomaly(this)?.let { log ->
+            runCatching {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("Re-develop diagnostics (previous run)")
+                    .setMessage(log.take(12000))
+                    .setPositiveButton("Share") { _, _ ->
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "FilmCamera develop diagnostics")
+                            putExtra(Intent.EXTRA_TEXT, log)
+                        }
+                        runCatching { startActivity(Intent.createChooser(send, "Share diagnostics")) }
+                        CrashReporter.clearDiag(this)
+                    }
+                    .setNegativeButton("Dismiss") { _, _ -> CrashReporter.clearDiag(this) }
+                    .setCancelable(false)
+                    .show()
+            }
+        }
         if (android.os.Build.VERSION.SDK_INT >= 28) {
             window.attributes.layoutInDisplayCutoutMode =
                 if (android.os.Build.VERSION.SDK_INT >= 31)
@@ -191,6 +292,18 @@ class MainActivity : ComponentActivity() {
                         permissionDenied = true
                     }
                 }
+                // Develop runs foreground-promoted; without this the notification is
+                // suppressed on API 33+ (the FGS itself still works, silently).
+                val notifLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestPermission()
+                ) { /* result only affects notification visibility */ }
+                // Permission can be revoked while backgrounded without process death:
+                // recheck on resume instead of trusting the composition-time snapshot.
+                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                    granted = ContextCompat.checkSelfPermission(
+                        this@MainActivity, Manifest.permission.CAMERA,
+                    ) == PackageManager.PERMISSION_GRANTED
+                }
 
                 val viewModel: CameraViewModel = viewModel()
                 LaunchedEffect(Unit) {
@@ -198,8 +311,22 @@ class MainActivity : ComponentActivity() {
                 }
                 val lifecycleOwner = LocalLifecycleOwner.current
                 val uiState by viewModel.uiState.collectAsState()
-                var dest by remember { mutableStateOf<Dest>(Dest.Camera) }
+                var dest by rememberSaveable(stateSaver = DestSaver) { mutableStateOf<Dest>(Dest.Camera) }
+                // Hoisted so Roll scroll survives navigation round-trips (the screen
+                // composition is disposed by AnimatedContent on every visit).
+                val rollGridState = rememberLazyStaggeredGridState()
+                val reduceMotion = remember {
+                    runCatching {
+                        Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+                    }.getOrDefault(false)
+                }
                 var thumbUri by remember { mutableStateOf<Uri?>(null) }
+                // Incremented for every accepted capture (screen shutter, volume or
+                // hardware camera key) so the viewfinder blink confirms all of them.
+                var shutterPulse by remember { mutableIntStateOf(0) }
+                var failedJobs by remember {
+                    mutableStateOf(runCatching { Prefs.failedJobs(applicationContext) }.getOrDefault(emptyList()))
+                }
                 val workInfos by remember {
                     WorkManager.getInstance(applicationContext).getWorkInfosByTagFlow(DevelopWorker.TAG)
                 }.collectAsState(initial = emptyList())
@@ -249,10 +376,48 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(workInfos) {
-                    // Refresh thumbnail when the latest job finishes.
-                    if (workInfos.any { it.state == WorkInfo.State.SUCCEEDED }) {
+                var succeededCount by remember { mutableIntStateOf(0) }
+                var seenFailedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+                var failedSeenInit by remember { mutableStateOf(false) }
+                LaunchedEffect(dest) {
+                    // Returning to Camera: refresh the dock thumbnail (the newest
+                    // photo may have been deleted from Roll/Viewer meanwhile).
+                    if (dest == Dest.Camera) {
                         thumbUri = withContext(Dispatchers.IO) { queryPhotos(applicationContext).firstOrNull()?.uri }
+                    }
+                }
+
+                LaunchedEffect(workInfos) {
+                    // Surface failures that happen before doWork can record them
+                    // (system-cancelled/pre-start failures leave no FailedJob record):
+                    // toast the recorded error once per new failed job.
+                    val failedNow = workInfos.filter {
+                        it.state == WorkInfo.State.FAILED || it.state == WorkInfo.State.CANCELLED
+                    }
+                    if (!failedSeenInit) {
+                        seenFailedIds = failedNow.map { it.id.toString() }.toSet()
+                        failedSeenInit = true
+                    } else {
+                        val fresh = failedNow.filter { it.id.toString() !in seenFailedIds }
+                        if (fresh.isNotEmpty()) {
+                            seenFailedIds = seenFailedIds + fresh.map { it.id.toString() }
+                            fresh.forEach { info ->
+                                val reason = info.outputData.getString(DevelopWorker.KEY_ERROR)
+                                    ?: if (info.state == WorkInfo.State.CANCELLED) "cancelled before starting" else "unknown error"
+                                Toast.makeText(applicationContext, "Develop failed: $reason", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                    // Refresh thumbnail only when the number of succeeded jobs actually
+                    // increases (any historical success used to retrigger a full scan on
+                    // every progress emission).
+                    val succeeded = workInfos.count { it.state == WorkInfo.State.SUCCEEDED }
+                    if (succeeded > succeededCount) {
+                        succeededCount = succeeded
+                        thumbUri = withContext(Dispatchers.IO) { queryPhotos(applicationContext).firstOrNull()?.uri }
+                    }
+                    failedJobs = withContext(Dispatchers.IO) {
+                        runCatching { Prefs.failedJobs(applicationContext) }.getOrDefault(emptyList())
                     }
                 }
 
@@ -280,14 +445,26 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     runCatching { viewModel.setGrid(GridType.valueOf(Prefs.grid)) }
                     launch { viewModel.start(applicationContext) }
-                    thumbUri = withContext(Dispatchers.IO) { queryPhotos(applicationContext).firstOrNull()?.uri }
+                    if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                        ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
                 }
 
                 fun shoot() {
+                    // Single capture slot: a second tap/key while a capture is in flight
+                    // must not allocate a frame or race the ImageReader listener.
+                    if (!viewModel.tryStartCapture()) return
+                    shutterPulse++
                     lifecycleScope.launch {
                         val state = viewModel.uiState.value
                         val frame = Prefs.nextFrame(applicationContext)
-                        viewModel.markCaptureStarted()
+                        // Snapshot the capture-time Keep RAW choice once; this value is
+                        // carried in the job's WorkData so a later toggle never changes
+                        // what an already-queued shot does.
+                        val keepRaw = runCatching { Prefs.keepDng }.getOrDefault(false)
+                        CrashReporter.diag(applicationContext, "capture: frame=$frame keepRaw=$keepRaw")
                         try {
                             val rotation = lastSnapOrientation
                             val tcActive = viewModel.teleconverterActive()
@@ -307,8 +484,11 @@ class MainActivity : ComponentActivity() {
                                 opticRotation = if (tcActive) com.filmcamera.domain.Teleconverter.OPTIC_ROTATION_DEG else 0,
                                 lensModel = if (tcActive) viewModel.lensMm.value[state.lens]?.let { "${viewModel.captureLensMm()}mm Hasselblad Teleconverter (${it}mm x4.28)" } else null,
                             )
+                            // Keep the counter in step with the file actually written
+                            // (DngCapture may have advanced past an occupied frame).
+                            if (raw.frame != frame) Prefs.setNextFrame(applicationContext, raw.frame + 1)
                             DevelopWorker.enqueue(
-                                applicationContext, raw.file, state.film, raw.frame, Prefs.gamut, Prefs.keepDng,
+                                applicationContext, raw.file, state.film, raw.frame, Prefs.gamut, keepRaw,
                                 queueCount = developing.size + 1,
                                 appliedBiasEv = state.appliedAeBiasEv,
                                 exportDng = Prefs.exportDng,
@@ -317,6 +497,8 @@ class MainActivity : ComponentActivity() {
                                     .let { if (tcActive) com.filmcamera.domain.Teleconverter.correctedRotationCw(it) else it },
                                 sceneEv = state.evComp,  // wheel EV keys auto print-exposure compensation in the engine
                             )
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             Toast.makeText(applicationContext, getString(R.string.capture_failed), Toast.LENGTH_SHORT).show()
                         } finally {
@@ -331,30 +513,32 @@ class MainActivity : ComponentActivity() {
                     cameraKeyFocusAction = { viewModel.focusAtDisplay(0.5f, 0.5f) }
                 }
 
-                fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, halationScale: Float = 1f, grainScale: Float = 1f, bloomScale: Float = 0f, caScale: Float = 0f) {
+                fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, tweaks: RedevelopTweaks = RedevelopTweaks()) {
+                    try {
+                    CrashReporter.diag(applicationContext, "redevelop: enter film=${film.profileId} dng=$dngPath")
                     if (!java.io.File(dngPath).exists()) {
                         // JPEG-only photo (Keep RAW was off): no DNG to re-develop from.
-                        Toast.makeText(applicationContext, getString(R.string.redevelop_unavailable), Toast.LENGTH_SHORT).show()
+                        Toast.makeText(applicationContext, getString(R.string.redevelop_need_keep_raw), Toast.LENGTH_LONG).show()
                         return
                     }
                     val frame = Prefs.nextFrame(applicationContext)
-                    // Bias recorded in the capture sidecar next to the DNG (fallback: default bias).
-                    val bias = runCatching {
-                        val sidecar = java.io.File(dngPath.replace(".dng", ".json"))
-                        org.json.JSONObject(sidecar.readText()).optDouble("appliedAeBiasEv", Exposure.AE_BIAS_EV.toDouble()).toFloat()
-                    }.getOrDefault(Exposure.AE_BIAS_EV)
-                    // Wheel EV recorded at capture keys print compensation again; the
-                    // sheet's rescue EV (extraEv) deliberately stays outside it.
-                    val capturedSceneEv = runCatching {
-                        val sidecar = java.io.File(dngPath.replace(".dng", ".json"))
-                        org.json.JSONObject(sidecar.readText()).optDouble("evCompensationEv", 0.0).toFloat()
-                    }.getOrDefault(0f)
-                    val rotationCw = if (rotationOverride >= 0) rotationOverride else runCatching {
-                        val sidecar = java.io.File(dngPath.replace(".dng", ".json"))
-                        DngCapture.sidecarRotationCw(org.json.JSONObject(sidecar.readText()))
-                    }.getOrDefault(-1)
+                    // One sidecar parse for all recorded values. Parse failure / missing
+                    // rotation fields fall back to -1 (use the DNG's own orientation tag)
+                    // instead of assuming a 90° sensor; bias/scene are finite-clamped.
+                    val sidecarJson = runCatching {
+                        org.json.JSONObject(java.io.File(dngPath.replace(".dng", ".json")).readText())
+                    }.getOrNull()
+                    val bias = sidecarJson?.optDouble("appliedAeBiasEv", Exposure.AE_BIAS_EV.toDouble())?.toFloat()
+                        ?.takeIf { it.isFinite() }?.coerceIn(-4f, 4f) ?: Exposure.AE_BIAS_EV
+                    val capturedSceneEv = sidecarJson?.optDouble("evCompensationEv", 0.0)?.toFloat()
+                        ?.takeIf { it.isFinite() }?.coerceIn(-4f, 4f) ?: 0f
+                    val rotationCw = if (rotationOverride >= 0) rotationOverride else {
+                        if (sidecarJson == null || !sidecarJson.has("sensorRotation")) -1
+                        else DngCapture.sidecarRotationCw(sidecarJson)  // incl. teleconverter 180°
+                    }
+                    CrashReporter.diag(applicationContext, "redevelop: enqueue frame=$frame bias=$bias rot=$rotationCw")
                     DevelopWorker.enqueue(
-                        applicationContext, java.io.File(dngPath), film, frame, gamutInt, Prefs.keepDng,
+                        applicationContext, java.io.File(dngPath), film, frame, gamutInt, true,
                         queueCount = developing.size + 1,
                         appliedBiasEv = bias,
                         exportDng = Prefs.exportDng,
@@ -364,20 +548,66 @@ class MainActivity : ComponentActivity() {
                             extraEv.coerceIn(Exposure.EV_COMP_MIN, Exposure.EV_COMP_MAX),
                         isRedevelop = true,
                         sceneEv = capturedSceneEv,
-                        halationScale = halationScale,
-                        grainScale = grainScale,
-                        bloomScale = bloomScale,
-                        caScale = caScale,
+                        halationScale = tweaks.halationScale,
+                        grainScale = tweaks.grainScale,
+                        bloomScale = tweaks.bloomScale,
+                        caScale = tweaks.caScale,
+                        printExposureCompensationEv = tweaks.printExposureCompensationEv,
+                        autoPrintExposure = tweaks.autoPrintExposure,
+                        scatterScale = tweaks.scatterScale,
+                        halationSize = tweaks.halationSize,
+                        boostScale = tweaks.boostScale,
+                        grainSize = tweaks.grainSize,
+                        dirAmount = tweaks.dirAmount,
+                        dirSpread = tweaks.dirSpread,
+                        unsharpScale = tweaks.unsharpScale,
+                        bwCorrection = tweaks.bwCorrection,
+                        printGamma = tweaks.printGamma,
+                        printGammaR = tweaks.printGammaR,
+                        printGammaG = tweaks.printGammaG,
+                        printGammaB = tweaks.printGammaB,
+                        lensBlurUm = tweaks.lensBlurUm,
+                        scannerBlurUm = tweaks.scannerBlurUm,
+                        viewGlare = tweaks.viewGlare,
+                        preflashExposure = tweaks.preflashExposure,
+                        preflashM = tweaks.preflashM,
+                        preflashY = tweaks.preflashY,
+                        filtrationM = tweaks.filtrationM,
+                        filtrationY = tweaks.filtrationY,
+                        diffusionStrength = tweaks.diffusionStrength,
+                        diffusionFamily = tweaks.diffusionFamily,
+                        diffusionSize = tweaks.diffusionSize,
+                        diffusionWarmth = tweaks.diffusionWarmth,
+                        paperProfileId = tweaks.paperProfileId,
                     )
                     // Land on Roll so the pending tile (ring + frame + re-develop glyph)
                     // is the visible indicator that background developing is running.
                     dest = Dest.Roll
+                    CrashReporter.diag(applicationContext, "redevelop: enqueued -> Roll")
+                    } catch (e: Throwable) {
+                        // Never die silently on the main thread: a throw here previously
+                        // killed the process and relaunched straight back to the Viewer
+                        // (saveable dest), looking like "develop does nothing".
+                        android.util.Log.e("Redevelop", "redevelop() failed before enqueue", e)
+                        CrashReporter.diag(applicationContext, "redevelop: FAILED ${e.javaClass.simpleName}: ${e.message}")
+                        Toast.makeText(
+                            applicationContext,
+                            "Re-develop failed: ${e.javaClass.simpleName}: ${e.message}",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
                 }
 
                 SharedTransitionLayout {
                     AnimatedContent(
                         targetState = dest,
-                        transitionSpec = { (fadeIn(androidx.compose.animation.core.spring(0.75f, 320f)) + androidx.compose.animation.scaleIn(androidx.compose.animation.core.spring(0.75f, 320f), initialScale = 0.96f)) togetherWith fadeOut(tween(180)) },
+                        transitionSpec = {
+                            if (reduceMotion) {
+                                fadeIn(tween(120)) togetherWith fadeOut(tween(120))
+                            } else {
+                                (fadeIn(androidx.compose.animation.core.spring(0.75f, 320f)) + androidx.compose.animation.scaleIn(androidx.compose.animation.core.spring(0.75f, 320f), initialScale = 0.96f)) togetherWith fadeOut(tween(180))
+                            }
+                        },
                         label = "nav",
                     ) { d ->
                         when (d) {
@@ -389,20 +619,80 @@ class MainActivity : ComponentActivity() {
                                 developingCount = developing.size,
                                 developProgress = latestProgress,
                                 thumbUri = thumbUri,
+                                shutterPulse = shutterPulse,
                             )
                             Dest.Roll -> RollScreen(
                                 onBack = { dest = Dest.Camera },
                                 onOpenViewer = { uris, idx -> dest = Dest.Viewer(uris, idx) },
                                 onShoot = { dest = Dest.Camera },
                                 pendingJobs = pendingJobs,
+                                gridState = rollGridState,
+                                failedJobs = failedJobs,
+                                onRetryFailed = { failed ->
+                                    val film = com.filmcamera.domain.Film.entries.firstOrNull { it.profileId == failed.filmProfileId }
+                                    val dngFile = java.io.File(failed.dngPath)
+                                    if (film != null && dngFile.exists()) {
+                                        Prefs.removeFailedJob(applicationContext, failed.jobKey)
+                                        failedJobs = failedJobs.filter { it.jobKey != failed.jobKey }
+                                        DevelopWorker.enqueue(
+                                            applicationContext, dngFile, film, failed.frame, failed.gamut,
+                                            failed.keepDng,
+                                            queueCount = developing.size + 1,
+                                            appliedBiasEv = failed.appliedBiasEv,
+                                            exportDng = failed.exportDng,
+                                            filmEv = failed.filmEv,
+                                            rotationCw = failed.rotationCw,
+                                            isRedevelop = failed.isRedevelop,
+                                            sceneEv = failed.sceneEv,
+                                            halationScale = failed.halationScale,
+                                            grainScale = failed.grainScale,
+                                            bloomScale = failed.bloomScale,
+                                            caScale = failed.caScale,
+                                            printExposureCompensationEv = failed.printExposureCompensationEv,
+                                            autoPrintExposure = failed.autoPrintExposure,
+                                            scatterScale = failed.scatterScale,
+                                            halationSize = failed.halationSize,
+                                            boostScale = failed.boostScale,
+                                            grainSize = failed.grainSize,
+                                            dirAmount = failed.dirAmount,
+                                            dirSpread = failed.dirSpread,
+                                            unsharpScale = failed.unsharpScale,
+                                            bwCorrection = failed.bwCorrection,
+                                            printGamma = failed.printGamma,
+                                            printGammaR = failed.printGammaR,
+                                            printGammaG = failed.printGammaG,
+                                            printGammaB = failed.printGammaB,
+                                            lensBlurUm = failed.lensBlurUm,
+                                            scannerBlurUm = failed.scannerBlurUm,
+                                            viewGlare = failed.viewGlare,
+                                            preflashExposure = failed.preflashExposure,
+                                            preflashM = failed.preflashM,
+                                            preflashY = failed.preflashY,
+                                            filtrationM = failed.filtrationM,
+                                            filtrationY = failed.filtrationY,
+                                            diffusionStrength = failed.diffusionStrength,
+                                            diffusionFamily = failed.diffusionFamily,
+                                            diffusionSize = failed.diffusionSize,
+                                            diffusionWarmth = failed.diffusionWarmth,
+                                            paperProfileId = failed.paperProfileId,
+                                        )
+                                    } else {
+                                        Prefs.removeFailedJob(applicationContext, failed.jobKey)
+                                        failedJobs = failedJobs.filter { it.jobKey != failed.jobKey }
+                                    }
+                                },
+                                onDismissFailed = { failed ->
+                                    Prefs.removeFailedJob(applicationContext, failed.jobKey)
+                                    failedJobs = failedJobs.filter { it.jobKey != failed.jobKey }
+                                },
                             )
                             Dest.Settings -> SettingsScreen(onBack = { dest = Dest.Camera }, onGridChanged = viewModel::setGrid)
                             is Dest.Viewer -> ViewerScreen(
                                 uris = d.uris,
                                 initialIndex = d.index,
                                 onBack = { dest = Dest.Roll },
-                                onRedevelop = { film, dng, ev, gamutInt, rotationOverride, halationScale, grainScale, bloomScale, caScale ->
-                                    redevelop(film, dng, ev, gamutInt, rotationOverride, halationScale, grainScale, bloomScale, caScale)
+                                onRedevelop = { film, dng, ev, gamutInt, rotationOverride, tweaks ->
+                                    redevelop(film, dng, ev, gamutInt, rotationOverride, tweaks)
                                 },
                             )
                         }
