@@ -15,17 +15,19 @@ object FrameFit {
     const val PADDING_DP = 96f
 
     data class Size(val width: Float, val height: Float) {
-        val aspect: Float get() = if (height == 0f) 0f else width / height
+        val aspect: Float get() = if (!height.isFinite() || height <= 0f) 0f else width / height
     }
+
+    private fun usable(w: Float, h: Float) = w.isFinite() && h.isFinite() && w > 0f && h > 0f
 
     /**
      * @param screenWidthPx full width available to the frame column.
      * @param availableHeightPx height available ABOVE the bottom dock (i.e. screen - bottomArea already subtracted by caller is NOT assumed; see overload).
+     * Degenerate sizes (tiny split-screen windows) return a zero Size instead of
+     * throwing: this runs during composition, where an exception is a crash.
      */
     fun frameSize(screenWidthPx: Float, availableHeightPx: Float): Size {
-        require(screenWidthPx > 0f && availableHeightPx > 0f) {
-            "screen size must be positive: ${screenWidthPx}x${availableHeightPx}"
-        }
+        if (!usable(screenWidthPx, availableHeightPx)) return Size(0f, 0f)
         val height = minOf(screenWidthPx * 1.5f, availableHeightPx)
         return Size(width = height / 1.5f, height = height)
     }
@@ -35,18 +37,27 @@ object FrameFit {
         frameSize(screenWidthPx, screenHeightPx - bottomAreaPx)
 
     /**
-     * Full-sensor frame (owner decision 2026-12-13: no crop). Sensor is 4:3;
-     * in portrait display that is a 3:4 (w/h=0.75) frame, in landscape 4:3 (w/h=1.333).
+     * Full-sensor frame (owner decision 2026-12-13: no crop). [sensorAspect] is the
+     * sensor readout w/h (default 4:3); portrait frame w/h is its reciprocal.
      * Fits within screen width and available height above the bottom dock.
+     * Degenerate sizes return Size(0,0) instead of throwing (composition-safe).
      */
-    fun frameSizeFullSensor(screenWidthPx: Float, availableHeightPx: Float, portrait: Boolean): Size {
-        require(screenWidthPx > 0f && availableHeightPx > 0f)
+    fun frameSizeFullSensor(
+        screenWidthPx: Float,
+        availableHeightPx: Float,
+        portrait: Boolean,
+        sensorAspect: Float = 4f / 3f,
+    ): Size {
+        if (!usable(screenWidthPx, availableHeightPx)) return Size(0f, 0f)
+        val asp = if (sensorAspect.isFinite() && sensorAspect > 0f) sensorAspect else 4f / 3f
+        val portraitAsp = if (asp >= 1f) 1f / asp else asp
+        val landscapeAsp = if (asp >= 1f) asp else 1f / asp
         return if (portrait) {
-            val h = minOf(screenWidthPx / 0.75f, availableHeightPx)
-            Size(width = h * 0.75f, height = h)
+            val h = minOf(screenWidthPx / portraitAsp, availableHeightPx)
+            Size(width = h * portraitAsp, height = h)
         } else {
-            val w = minOf(screenWidthPx, availableHeightPx * (4f / 3f))
-            Size(width = w, height = w * 0.75f)
+            val w = minOf(screenWidthPx, availableHeightPx * landscapeAsp)
+            Size(width = w, height = w / landscapeAsp)
         }
     }
 }

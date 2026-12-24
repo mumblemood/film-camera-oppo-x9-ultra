@@ -1,15 +1,17 @@
 package com.filmcamera.work
 
 import android.content.Context
+import android.content.pm.ServiceInfo
+import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.Data
-import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.filmcamera.data.Prefs
+import com.filmcamera.diagnostics.CrashReporter
 import com.filmcamera.domain.Exposure
 import com.filmcamera.domain.Film
 import com.filmcamera.engine.DevelopRequest
@@ -17,32 +19,40 @@ import com.filmcamera.engine.EngineNotBakedException
 import com.filmcamera.engine.EngineParams
 import com.filmcamera.engine.NativeFilmEngine
 import com.filmcamera.engine.OutputGamut
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
  * Background develop job (spec §5/§11.5/§12): DNG -> native film engine ->
- * JPEG in MediaStore. Serial unique-work chain (one at a time), foreground
- * notification while backgrounded, real progress from native stages.
- * On failure the DNG is preserved for Retry (§11.5).
+ * JPEG in MediaStore.
+ *
+ * Jobs are INDEPENDENT works serialised by a process-wide gate below: one
+ * develop at a time, but a failed job never cancels the jobs queued behind
+ * it (the old APPEND_OR_REPLACE chain did exactly that). Failures are real
+ * WorkManager failures AND persisted to Prefs.failedJobs so Roll can offer
+ * Retry; the DNG is always preserved on failure.
  */
 class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
     override suspend fun getForegroundInfo(): ForegroundInfo {
         val count = inputData.getInt(KEY_QUEUE_COUNT, 1)
-        return ForegroundInfo(NOTIFICATION_ID, DevelopNotification.build(applicationContext, count))
+        return ForegroundInfo(
+            NOTIFICATION_ID,
+            DevelopNotification.build(applicationContext, count),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
     }
 
     override suspend fun doWork(): Result {
         val dngPath = inputData.getString(KEY_DNG_PATH) ?: return Result.failure(err("missing dng path"))
         val filmId = inputData.getString(KEY_FILM_PROFILE) ?: return Result.failure(err("missing film"))
-        val film = Film.entries.firstOrNull { it.profileId == filmId }
-            ?: return Result.failure(err("unknown film $filmId"))
         val frame = inputData.getInt(KEY_FRAME, 1)
         val gamutInt = inputData.getInt(KEY_GAMUT, 0)
         val keepDng = inputData.getBoolean(KEY_KEEP_DNG, true)
@@ -56,113 +66,281 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         val grainScale = inputData.getFloat(KEY_GRAIN, 1f)
         val bloomScale = inputData.getFloat(KEY_BLOOM, 0f)
         val caScale = inputData.getFloat(KEY_CA, 0f)
+        val printExposureCompensationEv = inputData.getFloat(KEY_PRINT_EXP_EV, 0f)
+        val autoPrintExposure = inputData.getBoolean(KEY_AUTO_PRINT, true)
+        val scatterScale = inputData.getFloat(KEY_SCATTER, 1f)
+        val halationSize = inputData.getFloat(KEY_HALATION_SIZE, 1f)
+        val boostScale = inputData.getFloat(KEY_BOOST, 1f)
+        val grainSize = inputData.getFloat(KEY_GRAIN_SIZE, 1f)
+        val dirAmount = inputData.getFloat(KEY_DIR_AMOUNT, 1f)
+        val dirSpread = inputData.getFloat(KEY_DIR_SPREAD, 1f)
+        val unsharpScale = inputData.getFloat(KEY_UNSHARP, 1f)
+        val bwCorrection = inputData.getBoolean(KEY_BW_CORRECTION, true)
+        val printGamma = inputData.getFloat(KEY_PRINT_GAMMA, 1f)
+        val printGammaR = inputData.getFloat(KEY_PRINT_GAMMA_R, 1f)
+        val printGammaG = inputData.getFloat(KEY_PRINT_GAMMA_G, 1f)
+        val printGammaB = inputData.getFloat(KEY_PRINT_GAMMA_B, 1f)
+        val lensBlurUm = inputData.getFloat(KEY_LENS_BLUR, 0f)
+        val scannerBlurUm = inputData.getFloat(KEY_SCANNER_BLUR, 0f)
+        val viewGlare = inputData.getFloat(KEY_VIEW_GLARE, 0f)
+        val preflashExposure = inputData.getFloat(KEY_PREFLASH, 0f)
+        val preflashM = inputData.getFloat(KEY_PREFLASH_M, 0f)
+        val preflashY = inputData.getFloat(KEY_PREFLASH_Y, 0f)
+        val filtrationM = inputData.getFloat(KEY_FILT_M, 0f)
+        val filtrationY = inputData.getFloat(KEY_FILT_Y, 0f)
+        val diffusionStrength = inputData.getFloat(KEY_DIFFUSION_STRENGTH, 0f)
+        val diffusionFamily = inputData.getInt(KEY_DIFFUSION_FAMILY, 0)
+        val diffusionSize = inputData.getFloat(KEY_DIFFUSION_SIZE, 1f)
+        val diffusionWarmth = inputData.getFloat(KEY_DIFFUSION_WARMTH, 0f)
+        val paperProfileId = inputData.getString(KEY_PAPER_PROFILE) ?: ""
+        val jobKey = inputData.getString(KEY_JOB_KEY) ?: "$dngPath|$frame|${System.nanoTime()}"
+        // A re-develop NEVER deletes its source RAW: the Keep-RAW toggle is a
+        // capture-time choice for NEW shots, and deleting the only copy as a
+        // side effect of re-developing an old photo destroyed re-developability.
+        val effectiveKeep = keepDng || isRedevelop
+        CrashReporter.diag(applicationContext, "worker: start job=$jobKey film=$filmId frame=$frame redevelop=$isRedevelop keepRaw=$keepDng")
+
+        fun recordFailure(reason: String) {
+            runCatching {
+                Prefs.init(applicationContext)
+                Prefs.addFailedJob(
+                    applicationContext,
+                    Prefs.FailedJob(
+                        jobKey = jobKey,
+                        dngPath = dngPath,
+                        filmProfileId = filmId,
+                        frame = frame,
+                        error = reason,
+                        gamut = gamutInt,
+                        keepDng = keepDng,
+                        appliedBiasEv = appliedBias,
+                        exportDng = exportDng,
+                        filmEv = filmEv,
+                        rotationCw = rotationCw,
+                        isRedevelop = isRedevelop,
+                        sceneEv = sceneEv,
+                        halationScale = halationScale,
+                        grainScale = grainScale,
+                        bloomScale = bloomScale,
+                        caScale = caScale,
+                        printExposureCompensationEv = printExposureCompensationEv,
+                        autoPrintExposure = autoPrintExposure,
+                        scatterScale = scatterScale,
+                        halationSize = halationSize,
+                        boostScale = boostScale,
+                        grainSize = grainSize,
+                        dirAmount = dirAmount,
+                        dirSpread = dirSpread,
+                        unsharpScale = unsharpScale,
+                        bwCorrection = bwCorrection,
+                        printGamma = printGamma,
+                        printGammaR = printGammaR,
+                        printGammaG = printGammaG,
+                        printGammaB = printGammaB,
+                        lensBlurUm = lensBlurUm,
+                        scannerBlurUm = scannerBlurUm,
+                        viewGlare = viewGlare,
+                        preflashExposure = preflashExposure,
+                        preflashM = preflashM,
+                        preflashY = preflashY,
+                        filtrationM = filtrationM,
+                        filtrationY = filtrationY,
+                        diffusionStrength = diffusionStrength,
+                        diffusionFamily = diffusionFamily,
+                        diffusionSize = diffusionSize,
+                        diffusionWarmth = diffusionWarmth,
+                        paperProfileId = paperProfileId,
+                    ),
+                )
+            }.onFailure { Log.w(LOG_TAG, "could not record failed job", it) }
+        }
+        fun fail(reason: String): Result {
+            CrashReporter.diag(applicationContext, "worker: FAIL job=$jobKey -> $reason")
+            recordFailure(reason)
+            return Result.failure(err(reason))
+        }
+
+        val film = Film.entries.firstOrNull { it.profileId == filmId }
+            ?: return fail("unknown film $filmId")
         val dng = File(dngPath).takeIf { it.exists() }
-            ?: return Result.failure(err("dng missing (never delete on failure)"))
+            ?: return fail("dng missing (never delete on failure)")
         val tmpRgb = File(applicationContext.cacheDir, "dev_${film.profileId}_$frame.rgb")
+        val debugJson = File(tmpRgb.absolutePath + ".debug.json")
         val engine = NativeFilmEngine(applicationContext)
 
-        return try {
-            setProgress(workDataOf(KEY_PROGRESS to 0f))
-            val result = coroutineScope {
-                val job = async(Dispatchers.Default) {
-                    engine.develop(
-                        DevelopRequest(
-                            dngFile = dng,
-                            params = EngineParams(
-                                film = film,
-                                filmEv = filmEv,
-                                gamut = if (gamutInt == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB,
-                                rotationDegrees = rotationCw,
-                                halationScale = halationScale,
-                                grainScale = grainScale,
-                                bloomScale = bloomScale,
-                                caScale = caScale,
-                            ),
-                            appliedAeBiasEv = appliedBias,
-                            sceneEvCompensationEv = sceneEv,
-                            outputFile = tmpRgb,
+        // Promote to foreground BEFORE acquiring the serial gate: expedited jobs
+        // must call setForegroundAsync promptly (system FGS-start timeout ~5s),
+        // while a predecessor develop can hold the gate for tens of seconds.
+        // Promoting inside the lock let queued jobs die silently on timeout.
+        try {
+            setForegroundAsync(getForegroundInfo())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "foreground promotion unavailable", e)
+        }
+
+        // Serialise develops within this process without chain dependencies.
+        return serialGate.withLock {
+            try {
+                setProgress(workDataOf(KEY_PROGRESS to 0f))
+                val result = coroutineScope {
+                    val job = async(Dispatchers.Default) {
+                        CrashReporter.diag(applicationContext, "worker: engine start job=$jobKey")
+                        engine.develop(
+                            DevelopRequest(
+                                dngFile = dng,
+                                params = EngineParams(
+                                    film = film,
+                                    filmEv = filmEv,
+                                    gamut = if (gamutInt == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB,
+                                    rotationDegrees = rotationCw,
+                                    halationScale = halationScale,
+                                    grainScale = grainScale,
+                                    bloomScale = bloomScale,
+                                    caScale = caScale,
+                                    printExposureCompensationEv = printExposureCompensationEv,
+                                    autoPrintExposure = autoPrintExposure,
+                                    scatterScale = scatterScale,
+                                    halationSize = halationSize,
+                                    boostScale = boostScale,
+                                    grainSize = grainSize,
+                                    dirAmount = dirAmount,
+                                    dirSpread = dirSpread,
+                                    unsharpScale = unsharpScale,
+                                    bwCorrection = bwCorrection,
+                                    printGamma = printGamma,
+                                    printGammaR = printGammaR,
+                                    printGammaG = printGammaG,
+                                    printGammaB = printGammaB,
+                                    lensBlurUm = lensBlurUm,
+                                    scannerBlurUm = scannerBlurUm,
+                                    viewGlare = viewGlare,
+                                    preflashExposure = preflashExposure,
+                                    preflashM = preflashM,
+                                    preflashY = preflashY,
+                                    filtrationM = filtrationM,
+                                    filtrationY = filtrationY,
+                                    diffusionStrength = diffusionStrength,
+                                    diffusionFamily = diffusionFamily,
+                                    diffusionSize = diffusionSize,
+                                    diffusionWarmth = diffusionWarmth,
+                                    paperProfileIdOverride = paperProfileId.takeIf { it.isNotBlank() },
+                                ),
+                                appliedAeBiasEv = appliedBias,
+                                sceneEvCompensationEv = sceneEv,
+                                outputFile = tmpRgb,
+                            )
                         )
+                    }
+                    while (job.isActive) {
+                        setProgress(workDataOf(KEY_PROGRESS to engine.progress.value))
+                        delay(200)
+                    }
+                    job.await()
+                }
+                CrashReporter.diag(applicationContext, "worker: engine done job=$jobKey")
+                // JPEG name follows the DNG actually captured (frame_####.dng) so JPEG and RAW
+                // always share a base name; a re-develop gets the fresh frame allocated for it.
+                val frameFromFile = Regex("frame_(\\d+)\\.dng$").find(dngPath)?.groupValues?.get(1)?.toIntOrNull()
+                val frameNo = if (isRedevelop) frame else (frameFromFile ?: frame)
+                val base = "FC_${film.label.replace(" ", "")}_" + "%04d".format(java.util.Locale.US, frameNo)
+                val displayName = "$base.jpg"
+                val sidecar = runCatching { org.json.JSONObject(File(dngPath.replace(".dng", ".json")).readText()) }.getOrNull()
+
+                // RAW exports BEFORE publishing the JPEG: a failed export fails the job
+                // with nothing published and the private DNG still intact, so Retry is
+                // safe (MediaSaver dedups by name on rerun). Missing optional sources
+                // (best-effort sidecar/debug) skip; existing sources MUST copy.
+                val exportNotes = mutableListOf<String>()
+                if (exportDng) {
+                    val jobs = listOf(
+                        dng to "$base.dng",
+                        File(dngPath.replace(".dng", ".json")) to "$base.json",
+                        debugJson to "$base.debug.json",
+                    )
+                    for ((srcFile, name) in jobs) {
+                        if (!srcFile.exists()) continue
+                        exportNotes += MediaSaver.saveRawCopy(applicationContext, srcFile, name)
+                    }
+                }
+
+                val uri = withContext(Dispatchers.IO) {
+                    MediaSaver.saveJpeg(
+                        applicationContext, tmpRgb, displayName, film.label,
+                        result.engineVersion, result.dataPackHash, dng.lastModified().let { if (it > 0) it else System.currentTimeMillis() },
+                        lensMm = sidecar?.optInt("lensMm", 0) ?: 0,
+                        zoomRatio = (sidecar?.optDouble("zoomRatio", 1.0)?.toFloat() ?: 1f)
+                            .takeIf { it.isFinite() && it > 0f && it < 100f } ?: 1f,
+                        evCompensationEv = sceneEv,
+                        lensModel = sidecar?.optString("lensModel", "")?.takeIf { it.isNotEmpty() },
                     )
                 }
-                while (job.isActive) {
-                    setProgress(workDataOf(KEY_PROGRESS to engine.progress.value))
-                    delay(200)
-                }
-                job.await()
-            }
-            // JPEG name follows the DNG actually captured (frame_####.dng) so JPEG and RAW
-            // always share a base name; a re-develop gets the fresh frame allocated for it.
-            val frameFromFile = Regex("frame_(\\d+)\\.dng$").find(dngPath)?.groupValues?.get(1)?.toIntOrNull()
-            val frameNo = if (isRedevelop) frame else (frameFromFile ?: frame)
-            val base = "FC_${film.label.replace(" ", "")}_" + "%04d".format(java.util.Locale.US, frameNo)
-            val displayName = "$base.jpg"
-            val sidecar = runCatching { org.json.JSONObject(File(dngPath.replace(".dng", ".json")).readText()) }.getOrNull()
-            val uri = withContext(Dispatchers.IO) {
-                MediaSaver.saveJpeg(
-                    applicationContext, tmpRgb, displayName, film.label,
-                    result.engineVersion, result.dataPackHash, dng.lastModified().let { if (it > 0) it else System.currentTimeMillis() },
+                Prefs.init(applicationContext)
+                // Only photos shot with Keep RAW register a DNG for re-develop/compare.
+                // (Previously the map was written even when !keepDng deleted the file below,
+                // leaving a dangling path that enabled Re-develop on un-developable photos.)
+                if (effectiveKeep) Prefs.putDngForUri(applicationContext, uri.toString(), dngPath)
+                runCatching { Prefs.removeFailedJob(applicationContext, jobKey) }
+                // Fork: also save a clear (no-film) version for hold-to-compare in the Viewer.
+                // Must run before the DNG is deleted below (Keep RAW off). Failure never
+                // affects the film photo.
+                ClearCopy.developAndSave(
+                    applicationContext, dng, base,
+                    gamut = if (gamutInt == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB,
+                    appliedAeBiasEv = appliedBias,
+                    rotationCw = rotationCw,
+                    rescueEv = filmEv - Exposure.DEFAULT_DEVELOP_EV,
+                    epochMs = dng.lastModified().let { if (it > 0) it else System.currentTimeMillis() },
                     lensMm = sidecar?.optInt("lensMm", 0) ?: 0,
-                    zoomRatio = sidecar?.optDouble("zoomRatio", 1.0)?.toFloat() ?: 1f,
-                    evCompensationEv = sceneEv,
+                    zoomRatio = (sidecar?.optDouble("zoomRatio", 1.0)?.toFloat() ?: 1f)
+                        .takeIf { it.isFinite() && it > 0f && it < 100f } ?: 1f,
                     lensModel = sidecar?.optString("lensModel", "")?.takeIf { it.isNotEmpty() },
-                )
-            }
-            Prefs.init(applicationContext)
-            // Only photos shot with Keep RAW register a DNG for re-develop/compare.
-            // (Previously the map was written even when !keepDng deleted the file below,
-            // leaving a dangling path that enabled Re-develop on un-developable photos.)
-            if (keepDng) Prefs.putDngForUri(applicationContext, uri.toString(), dngPath)
-            // Fork: also save a clear (no-film) version for hold-to-compare in the Viewer.
-            // Must run before the DNG is deleted below (Keep RAW off). Failure never
-            // affects the film photo.
-            ClearCopy.developAndSave(
-                applicationContext, dng, base,
-                gamut = if (gamutInt == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB,
-                appliedAeBiasEv = appliedBias,
-                rotationCw = rotationCw,
-                rescueEv = filmEv - Exposure.DEFAULT_DEVELOP_EV,
-                epochMs = dng.lastModified().let { if (it > 0) it else System.currentTimeMillis() },
-                lensMm = sidecar?.optInt("lensMm", 0) ?: 0,
-                zoomRatio = sidecar?.optDouble("zoomRatio", 1.0)?.toFloat() ?: 1f,
-                lensModel = sidecar?.optString("lensModel", "")?.takeIf { it.isNotEmpty() },
-                engineVersion = result.engineVersion,
-            )?.let { ClearCopy.link(applicationContext, uri, it) }
-            if (exportDng) {
-                val jobs = listOf(
-                    dng to "$base.dng",
-                    File(dngPath.replace(".dng", ".json")) to "$base.json",
-                    File(tmpRgb.absolutePath + ".debug.json") to "$base.debug.json",
-                )
-                for ((srcFile, name) in jobs) {
-                    if (!srcFile.exists()) continue
-                    runCatching { MediaSaver.saveRawCopy(applicationContext, srcFile, name) }
+                    engineVersion = result.engineVersion,
+                )?.let { ClearCopy.link(applicationContext, uri, it) }
+                tmpRgb.delete()
+                debugJson.delete()
+                if (!effectiveKeep) {
+                    dng.delete()
+                    File(dngPath.replace(".dng", ".json")).delete()
                 }
-            }
-            tmpRgb.delete()
-            if (!keepDng) {
-                dng.delete()
-                File(dngPath.replace(".dng", ".json")).delete()
-            }
-            Result.success(
-                workDataOf(
-                    KEY_URI to uri.toString(),
-                    KEY_ENGINE to result.engineVersion,
-                    KEY_PACK_HASH to result.dataPackHash,
-                    KEY_FRAME to frameNo,
+                CrashReporter.diag(applicationContext, "worker: OK job=$jobKey uri=$uri")
+                Result.success(
+                    workDataOf(
+                        KEY_URI to uri.toString(),
+                        KEY_ENGINE to result.engineVersion,
+                        KEY_PACK_HASH to result.dataPackHash,
+                        KEY_FRAME to frameNo,
+                        KEY_EXPORT_INFO to exportNotes.joinToString(" | "),
+                    )
                 )
-            )
-        } catch (e: EngineNotBakedException) {
-            tmpRgb.delete()
-            Result.failure(err(e.message ?: "engine not baked"))
-        } catch (e: Exception) {
-            tmpRgb.delete()
-            Result.failure(err(e.message ?: e.javaClass.simpleName))
+            } catch (e: CancellationException) {
+                tmpRgb.delete(); debugJson.delete()
+                throw e
+            } catch (e: EngineNotBakedException) {
+                tmpRgb.delete(); debugJson.delete()
+                fail(e.message ?: "engine not baked")
+            } catch (e: Exception) {
+                tmpRgb.delete(); debugJson.delete()
+                fail(e.message ?: e.javaClass.simpleName)
+            } catch (e: Throwable) {
+                // Errors (LinkageError from a native signature mismatch, OOM, ...)
+                // are not Exceptions: without this catch they escape doWork with
+                // no failure recorded — the job just vanishes from Roll.
+                tmpRgb.delete(); debugJson.delete()
+                Log.e(LOG_TAG, "develop died with ${e.javaClass.simpleName}", e)
+                fail(e.message ?: e.javaClass.simpleName)
+            }
         }
     }
 
     private fun err(reason: String) = workDataOf(KEY_ERROR to reason)
 
     companion object {
+        private const val LOG_TAG = "DevelopWorker"
+        /** Process-wide develop serialisation (replaces the old unique-work chain). */
+        private val serialGate = Mutex()
+
         const val KEY_DNG_PATH = "dng_path"
         const val KEY_FILM_PROFILE = "film_profile"
         const val KEY_QUEUE_COUNT = "queue_count"
@@ -184,7 +362,37 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         const val KEY_GRAIN = "grain_scale"
         const val KEY_BLOOM = "bloom_scale"
         const val KEY_CA = "ca_scale"
+        const val KEY_PRINT_EXP_EV = "print_exp_ev"
+        const val KEY_AUTO_PRINT = "auto_print"
+        const val KEY_SCATTER = "scatter_scale"
+        const val KEY_HALATION_SIZE = "halation_size"
+        const val KEY_BOOST = "boost_scale"
+        const val KEY_GRAIN_SIZE = "grain_size"
+        const val KEY_DIR_AMOUNT = "dir_amount"
+        const val KEY_DIR_SPREAD = "dir_spread"
+        const val KEY_UNSHARP = "unsharp_scale"
+        const val KEY_BW_CORRECTION = "bw_correction"
+        const val KEY_PRINT_GAMMA = "print_gamma"
+        const val KEY_PRINT_GAMMA_R = "print_gamma_r"
+        const val KEY_PRINT_GAMMA_G = "print_gamma_g"
+        const val KEY_PRINT_GAMMA_B = "print_gamma_b"
+        const val KEY_LENS_BLUR = "lens_blur_um"
+        const val KEY_SCANNER_BLUR = "scanner_blur_um"
+        const val KEY_VIEW_GLARE = "view_glare"
+        const val KEY_PREFLASH = "preflash_exposure"
+        const val KEY_PREFLASH_M = "preflash_m"
+        const val KEY_PREFLASH_Y = "preflash_y"
+        const val KEY_FILT_M = "filtration_m"
+        const val KEY_FILT_Y = "filtration_y"
+        const val KEY_DIFFUSION_STRENGTH = "diffusion_strength"
+        const val KEY_DIFFUSION_FAMILY = "diffusion_family"
+        const val KEY_DIFFUSION_SIZE = "diffusion_size"
+        const val KEY_DIFFUSION_WARMTH = "diffusion_warmth"
+        const val KEY_PAPER_PROFILE = "paper_profile"
+        const val KEY_JOB_KEY = "job_key"
+        const val KEY_EXPORT_INFO = "export_info"
         const val NOTIFICATION_ID = 1001
+        /** Legacy name kept for compatibility; jobs are no longer a chained unique-work. */
         const val UNIQUE_NAME = "develop-serial"
         const val TAG = "develop"
         const val TAG_REDEVELOP = "redevelop"
@@ -197,7 +405,8 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 ?.removePrefix("frame:")
                 ?.toIntOrNull()
 
-        fun enqueue(context: Context, dng: File, film: Film, frame: Int, gamut: Int, keepDng: Boolean, queueCount: Int = 1, appliedBiasEv: Float = Exposure.AE_BIAS_EV, exportDng: Boolean = false, filmEv: Float = 0f, rotationCw: Int = -1, isRedevelop: Boolean = false, sceneEv: Float = 0f, halationScale: Float = 1f, grainScale: Float = 1f, bloomScale: Float = 0f, caScale: Float = 0f) {
+        fun enqueue(context: Context, dng: File, film: Film, frame: Int, gamut: Int, keepDng: Boolean, queueCount: Int = 1, appliedBiasEv: Float = Exposure.AE_BIAS_EV, exportDng: Boolean = false, filmEv: Float = 0f, rotationCw: Int = -1, isRedevelop: Boolean = false, sceneEv: Float = 0f, halationScale: Float = 1f, grainScale: Float = 1f, bloomScale: Float = 0f, caScale: Float = 0f, printExposureCompensationEv: Float = 0f, autoPrintExposure: Boolean = true, scatterScale: Float = 1f, halationSize: Float = 1f, boostScale: Float = 1f, grainSize: Float = 1f, dirAmount: Float = 1f, dirSpread: Float = 1f, unsharpScale: Float = 1f, bwCorrection: Boolean = true, printGamma: Float = 1f, printGammaR: Float = 1f, printGammaG: Float = 1f, printGammaB: Float = 1f, lensBlurUm: Float = 0f, scannerBlurUm: Float = 0f, viewGlare: Float = 0f, preflashExposure: Float = 0f, preflashM: Float = 0f, preflashY: Float = 0f, filtrationM: Float = 0f, filtrationY: Float = 0f, diffusionStrength: Float = 0f, diffusionFamily: Int = 0, diffusionSize: Float = 1f, diffusionWarmth: Float = 0f, paperProfileId: String = "") {
+            val jobKey = "${dng.absolutePath}|$frame|${System.nanoTime()}"
             val data = workDataOf(
                 KEY_DNG_PATH to dng.absolutePath,
                 KEY_FILM_PROFILE to film.profileId,
@@ -215,6 +424,34 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 KEY_GRAIN to grainScale,
                 KEY_BLOOM to bloomScale,
                 KEY_CA to caScale,
+                KEY_PRINT_EXP_EV to printExposureCompensationEv,
+                KEY_AUTO_PRINT to autoPrintExposure,
+                KEY_SCATTER to scatterScale,
+                KEY_HALATION_SIZE to halationSize,
+                KEY_BOOST to boostScale,
+                KEY_GRAIN_SIZE to grainSize,
+                KEY_DIR_AMOUNT to dirAmount,
+                KEY_DIR_SPREAD to dirSpread,
+                KEY_UNSHARP to unsharpScale,
+                KEY_BW_CORRECTION to bwCorrection,
+                KEY_PRINT_GAMMA to printGamma,
+                KEY_PRINT_GAMMA_R to printGammaR,
+                KEY_PRINT_GAMMA_G to printGammaG,
+                KEY_PRINT_GAMMA_B to printGammaB,
+                KEY_LENS_BLUR to lensBlurUm,
+                KEY_SCANNER_BLUR to scannerBlurUm,
+                KEY_VIEW_GLARE to viewGlare,
+                KEY_PREFLASH to preflashExposure,
+                KEY_PREFLASH_M to preflashM,
+                KEY_PREFLASH_Y to preflashY,
+                KEY_FILT_M to filtrationM,
+                KEY_FILT_Y to filtrationY,
+                KEY_DIFFUSION_STRENGTH to diffusionStrength,
+                KEY_DIFFUSION_FAMILY to diffusionFamily,
+                KEY_DIFFUSION_SIZE to diffusionSize,
+                KEY_DIFFUSION_WARMTH to diffusionWarmth,
+                KEY_PAPER_PROFILE to paperProfileId,
+                KEY_JOB_KEY to jobKey,
             )
             val req = OneTimeWorkRequestBuilder<DevelopWorker>()
                 .setInputData(data)
@@ -224,9 +461,27 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 .addTag(frameTag(frame))
                 .apply { if (isRedevelop) addTag(TAG_REDEVELOP) }
                 .build()
-            // Serial chain: one develop at a time (§11.5), never blocks the shutter.
-            WorkManager.getInstance(context)
-                .enqueueUniqueWork(UNIQUE_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, req)
+            // Independent request (NOT a unique-work chain): execution is serialised by
+            // serialGate in the worker, so one failure cannot cascade-cancel the queue.
+            // Deliberately NOT expedited: expedited jobs are promoted via
+            // getForegroundInfo() BEFORE doWork runs, and a failure there (FGS type/
+            // quota/start restrictions) kills the job before any of our code can
+            // record it — develop silently vanished on device. Plain enqueue +
+            // best-effort setForegroundAsync inside doWork (caught) is the safe path.
+            val op = WorkManager.getInstance(context).enqueue(req)
+            op.result.addListener(
+                {
+                    runCatching { op.result.get() }.onFailure { e ->
+                        Log.e(LOG_TAG, "develop enqueue failed", e)
+                        runCatching {
+                            android.widget.Toast.makeText(
+                                context, "Develop failed to start: ${e.message}", android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                },
+                androidx.core.content.ContextCompat.getMainExecutor(context),
+            )
         }
     }
 }

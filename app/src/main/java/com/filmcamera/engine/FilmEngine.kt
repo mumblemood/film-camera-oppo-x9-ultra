@@ -1,5 +1,6 @@
 package com.filmcamera.engine
 
+import com.filmcamera.domain.Exposure
 import com.filmcamera.domain.Film
 import com.filmcamera.domain.FilmPath
 import java.io.File
@@ -24,9 +25,6 @@ data class EngineParams(
     /** Path N only: auto print exposure ON mimics lab printer (§8.1). Inert on Path P. */
     val autoPrintExposure: Boolean = true,
     val printExposureCompensationEv: Float = 0f,
-    /** Frame-max for highlight boost. Reference boost is image-global (§8.3/ADR-001);
-     *  computed by caller from scene-linear frame, never baked into tables. */
-    val highlightBoostFrameMax: Float? = null,
     val gamut: OutputGamut = OutputGamut.SRGB,
     /** Clockwise display rotation to apply (0/90/180/270), or -1 to use the DNG tag. Auto from orientation sensors. */
     val rotationDegrees: Int = -1,
@@ -38,14 +36,60 @@ data class EngineParams(
     val bloomScale: Float = 0f,
     /** Lateral chromatic aberration strength (0 = off, default; re-develop option). */
     val caScale: Float = 0f,
+    // --- Upstream-parity re-develop controls (all default = stock behaviour) ---
+    /** In-emulsion scatter multiplier (split from halation; 1 = pack). */
+    val scatterScale: Float = 1f,
+    /** Spatial scale for scatter+halation sigmas (1 = pack). */
+    val halationSize: Float = 1f,
+    /** Highlight-boost amount multiplier (1 = pack boost). */
+    val boostScale: Float = 1f,
+    /** Grain particle size multiplier (1 = pack; scales particle area by size^2). */
+    val grainSize: Float = 1f,
+    /** DIR coupler correction amount 0..1 (1 = pack; clamped natively). */
+    val dirAmount: Float = 1f,
+    /** DIR inhibitor diffusion size multiplier (1 = pack). */
+    val dirSpread: Float = 1f,
+    /** Scanner unsharp amount multiplier (1 = pack). */
+    val unsharpScale: Float = 1f,
+    /** Scanner B/W point correction on/off (on = stock behaviour). */
+    val bwCorrection: Boolean = true,
+    /** Print curve gamma (Path N; 1 = pack curves). */
+    val printGamma: Float = 1f,
+    val printGammaR: Float = 1f,
+    val printGammaG: Float = 1f,
+    val printGammaB: Float = 1f,
+    /** Camera lens blur sigma in µm (0 = off). */
+    val lensBlurUm: Float = 0f,
+    /** Scanner lens blur sigma in µm (0 = off). */
+    val scannerBlurUm: Float = 0f,
+    /** Viewing glare fraction added from a blurred copy (Path N; 0 = off). */
+    val viewGlare: Float = 0f,
+    /** Paper preflash exposure (linear, relative mid-grey ≈1; 0 = off; Path N). */
+    val preflashExposure: Float = 0f,
+    /** Preflash filtration shifts in CC units (Path N). */
+    val preflashM: Float = 0f,
+    val preflashY: Float = 0f,
+    /** Enlarger filtration shifts in CC units (Path N; approximate per-channel exposure). */
+    val filtrationM: Float = 0f,
+    val filtrationY: Float = 0f,
+    /** Camera diffusion filter strength 0..1 (0 = off). */
+    val diffusionStrength: Float = 0f,
+    /** Diffusion family: 0=Black Pro-Mist, 1=Pro-Mist, 2=Glimmerglass, 3=CineBloom. */
+    val diffusionFamily: Int = 0,
+    /** Diffusion halo spatial scale multiplier. */
+    val diffusionSize: Float = 1f,
+    /** Diffusion halo warmth -1.5..1.5 (+ warm outer halo, - cool). */
+    val diffusionWarmth: Float = 0f,
+    /** Print paper override (pack selection); null = film's target paper. */
+    val paperProfileIdOverride: String? = null,
 )
 
 data class DevelopRequest(
     /** Kept DNG (capture/develop contract, §5) — never deleted on failure (§11.5). */
     val dngFile: File,
     val params: EngineParams,
-    /** Capture AE bias actually applied (§6.3); develop restores ×2^(+appliedBias) (§7.9). Default −0.7 EV. */
-    val appliedAeBiasEv: Float = -0.7f,
+    /** Capture AE bias actually applied (§6.3); develop restores ×2^(−appliedBias) (§7.9). */
+    val appliedAeBiasEv: Float = Exposure.AE_BIAS_EV,
     /** Per-device constant (§7.9/M8). 1.0 until calibrated — flagged in XMP until then. */
     val kDevice: Float = 1.0f,
     /**
@@ -61,7 +105,7 @@ data class DevelopRequest(
 )
 
 data class DevelopResult(
-    /** MediaStore uri string of the written final image. */
+    /** Temp RGB file path written by the engine (worker saves it to MediaStore). */
     val uriString: String,
     val engineVersion: String,
     val dataPackHash: String,

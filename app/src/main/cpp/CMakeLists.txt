@@ -15,4 +15,6 @@ add_library(filmcamera_engine SHARED
 
 find_library(log-lib log)
 target_link_libraries(filmcamera_engine ${log-lib} z)
-target_compile_options(filmcamera_engine PRIVATE -O3 -ffast-math)
+# NOTE: no -ffast-math. It enables -ffinite-math-only, which lets the compiler
+# fold std::isfinite() checks away — pack.cpp's NaN-row filter depends on them.
+target_compile_options(filmcamera_engine PRIVATE -O3 -fno-math-errno -fno-trapping-math)

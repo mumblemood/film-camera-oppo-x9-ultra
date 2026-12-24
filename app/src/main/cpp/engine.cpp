@@ -69,11 +69,11 @@ void sampleLut(Image3& img, const std::vector<float>& table, int res,
   parallelRows(img.h, fn, &ctx);
 }
 
-void interpCurvesInPlace(Image3& img, const std::vector<float>& curves /*n x4*/) {
+void interpCurvesInPlace(Image3& img, const std::vector<float>& curves /*n x4*/, const float* gammaCh = nullptr) {
   int n = (int)(curves.size() / 4);
   if (n <= 0) return;
   auto fn = [](int y0, int y1, void* v) {
-    struct C { Image3* img; const std::vector<float>* curves; int n; };
+    struct C { Image3* img; const std::vector<float>* curves; int n; const float* gamma; };
     auto* ctx = (C*)v;
     const float* cu = ctx->curves->data();
     int nn = ctx->n;
@@ -81,7 +81,8 @@ void interpCurvesInPlace(Image3& img, const std::vector<float>& curves /*n x4*/)
       for (int x = 0; x < ctx->img->w; ++x) {
         size_t i = ((size_t)y * ctx->img->w + x) * 3;
         for (int c = 0; c < 3; ++c) {
-          float xv = ctx->img->px[i + c];
+          // Print-gamma morph: D'(x) = D(gamma*x) per channel (sigma/mu scaling equivalence).
+          float xv = ctx->img->px[i + c] * (ctx->gamma ? ctx->gamma[c] : 1.f);
           if (xv <= cu[0]) { ctx->img->px[i + c] = cu[1 + c]; continue; }
           if (xv >= cu[(size_t)(nn - 1) * 4]) { ctx->img->px[i + c] = cu[(size_t)(nn - 1) * 4 + 1 + c]; continue; }
           int lo = 0, hi = nn - 1;
@@ -93,13 +94,13 @@ void interpCurvesInPlace(Image3& img, const std::vector<float>& curves /*n x4*/)
         }
       }
   };
-  struct Ctx { Image3* img; const std::vector<float>* curves; int n; };
-  Ctx ctx{&img, &curves, n};
+  struct Ctx { Image3* img; const std::vector<float>* curves; int n; const float* gamma; };
+  Ctx ctx{&img, &curves, n, gammaCh};
   parallelRows(img.h, fn, &ctx);
 }
 
-void boostHighlights(Image3& img, float boostEv, float boostRange, float protectEv) {
-  if (boostEv <= 0.f) return;
+void boostHighlights(Image3& img, float boostEv, float boostRange, float protectEv, float amountScale = 1.f) {
+  if (boostEv <= 0.f || amountScale <= 0.f) return;
   float maxRaw = 0.f;
   for (float v : img.px) maxRaw = std::max(maxRaw, v);
   if (maxRaw == 0.f) return;
@@ -109,7 +110,7 @@ void boostHighlights(Image3& img, float boostEv, float boostRange, float protect
   float x0 = rawX0 / maxRaw;
   float denom = std::exp(a * (1.f - x0)) - a * (1.f - x0) - 1.f;
   if (denom <= 0.f) return;
-  float k = (std::pow(2.f, boostEv) - 1.f) / denom;
+  float k = (std::pow(2.f, boostEv) - 1.f) / denom * amountScale;
   float scale = k * maxRaw;
   float invMax = 1.f / maxRaw;
   parallelBlocks(img.h, [&](int y0, int y1) {
@@ -124,11 +125,11 @@ void boostHighlights(Image3& img, float boostEv, float boostRange, float protect
   });
 }
 
-void applyHalation(Image3& img, float pixelSizeUm, const Pack& p, float halationScale) {
+void applyHalation(Image3& img, float pixelSizeUm, const Pack& p, float halationScale, float scatterScale, float halationSize, float boostScale) {
   const float* F = p.f;
   if (F[27] < 0.5f) return;  // hal_active
-  boostHighlights(img, F[28], F[29], F[30]);
-  float sAmount = F[31] * halationScale, sScale = F[32];
+  boostHighlights(img, F[28], F[29], F[30], boostScale);
+  float sAmount = F[31] * scatterScale, sScale = F[32] * halationSize;
   float wS[3] = {F[39], F[40], F[41]};
   float sigmaCore[3], lambdaTail[3];
   for (int c = 0; c < 3; ++c) {
@@ -151,7 +152,7 @@ void applyHalation(Image3& img, float pixelSizeUm, const Pack& p, float halation
   }
   float hAmount = F[42], hScale = F[43];
   float aTot[3] = {F[44] * hAmount * halationScale, F[45] * hAmount * halationScale, F[46] * hAmount * halationScale};
-  float sigmaH[3] = {F[47] * hScale / pixelSizeUm, F[48] * hScale / pixelSizeUm, F[49] * hScale / pixelSizeUm};
+  float sigmaH[3] = {F[47] * hScale * halationSize / pixelSizeUm, F[48] * hScale * halationSize / pixelSizeUm, F[49] * hScale * halationSize / pixelSizeUm};
   int nB = (int)std::round(F[50]);
   float rho = F[51];
   bool anyH = (aTot[0] > 0 || aTot[1] > 0 || aTot[2] > 0);
@@ -230,7 +231,12 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
   if (!neutral && !loadPack(packDir, pack)) return -1;
 
   LinearImage lin = developDngToLinear(dngPath, prm.rotationDegrees);
-  if (!lin.ok) return -4;
+  if (!lin.ok) {
+    // Surface the DNG-level reason (unsupported compression/bits, bad tags) in logcat
+    // instead of discarding it behind a bare rc=-4.
+    std::fprintf(stderr, "filmcamera_engine: DNG develop failed: %s\n", lin.error.c_str());
+    return -4;
+  }
   if (!lin.debugJson.empty()) {
     std::ofstream dbg(outPath + ".debug.json");
     dbg << lin.debugJson;
@@ -283,6 +289,47 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
     for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) img.px[i] *= exposureScale;
   });
 
+  // Camera lens blur (scene-linear, before filming): gaussian sigma from µm.
+  if (prm.lensBlurUm > 0.f) {
+    float sigPx = prm.lensBlurUm / pixelSizeUm;
+    if (sigPx > 0.05f) {
+      Image3 blurred(img.w, img.h);
+      float sig[3] = {sigPx, sigPx, sigPx};
+      gaussianFilter(img, blurred, sig);
+      img.px.swap(blurred.px);
+    }
+  }
+  // Camera diffusion filter (re-develop option): energy-conserving halo —
+  // a fraction of the image is replaced by a wide gaussian halo, tinted by
+  // family/warmth. Approximation of the upstream PSF families (see VERIFY).
+  if (prm.diffusionStrength > 0.f) {
+    float famSigmaUm = 10.f, famStrength = 0.35f, famWarm = 0.1f;
+    switch (prm.diffusionFamily) {
+      case 1: famSigmaUm = 20.f; famStrength = 0.30f; famWarm = 0.25f; break;   // Pro-Mist
+      case 2: famSigmaUm = 6.f;  famStrength = 0.20f; famWarm = -0.1f; break;   // Glimmerglass
+      case 3: famSigmaUm = 45.f; famStrength = 0.45f; famWarm = 0.15f; break;   // CineBloom
+      default: break;                                                            // Black Pro-Mist
+    }
+    float sAmt = std::clamp(prm.diffusionStrength * famStrength, 0.f, 0.85f);
+    float sigPx = famSigmaUm * std::max(prm.diffusionSize, 0.05f) / pixelSizeUm;
+    if (sAmt > 0.f && sigPx > 0.05f) {
+      Image3 halo(img.w, img.h);
+      float sig[3] = {sigPx, sigPx, sigPx};
+      gaussianFilter(img, halo, sig);
+      float wEff = famWarm + prm.diffusionWarmth;
+      float tint[3] = {1.f + 0.25f * wEff, 1.f + 0.05f * wEff, 1.f - 0.30f * wEff};
+      float tintMean = (tint[0] + tint[1] + tint[2]) / 3.f;
+      if (tintMean > 0.f) for (float& t : tint) t /= tintMean;
+      parallelBlocks(img.h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y)
+          for (int x = 0; x < img.w; ++x) {
+            size_t i = ((size_t)y * img.w + x) * 3;
+            for (int c = 0; c < 3; ++c) img.px[i + c] = (1.f - sAmt) * img.px[i + c] + sAmt * halo.px[i + c] * tint[c];
+          }
+      });
+    }
+  }
+
   if (!neutral) {
   // LUT-A: log10 axes -> linear layer raw
   float logLo[3] = {pack.f[0], pack.f[0], pack.f[0]};
@@ -307,7 +354,7 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
   progress(0.25f);
 
   // Halation (linear layer raw; includes boost when configured)
-  applyHalation(img, pixelSizeUm, pack, prm.halationScale);
+  applyHalation(img, pixelSizeUm, pack, prm.halationScale, prm.scatterScale, prm.halationSize, prm.boostScale);
   // Highlight bloom (re-develop option, off by default): soft-knee bright pass,
   // strongly blurred, added back scaled — glow around highlights on top of halation.
   if (prm.bloomScale > 0.f) {
@@ -368,8 +415,9 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
       for (int c = 0; c < 3; ++c) dmaxF[c] = std::max(dmaxF[c], pack.filmCurves[(size_t)i * 4 + 1 + c]);
     // corr = silver @ M (donor rows -> receiver cols)
     struct DirCtx { Image3* silver; Image3* corr; float M[9]; bool positive; float dmax[3]; };
+    float dirAmt = std::clamp(prm.dirAmount, 0.f, 1.f);
     DirCtx dctx{&dFinal, &corr,
-                {pack.f[14], pack.f[15], pack.f[16], pack.f[17], pack.f[18], pack.f[19], pack.f[20], pack.f[21], pack.f[22]},
+                {pack.f[14] * dirAmt, pack.f[15] * dirAmt, pack.f[16] * dirAmt, pack.f[17] * dirAmt, pack.f[18] * dirAmt, pack.f[19] * dirAmt, pack.f[20] * dirAmt, pack.f[21] * dirAmt, pack.f[22] * dirAmt},
                 pack.positive, {dmaxF[0], dmaxF[1], dmaxF[2]}};
     parallelRows(img.h, [](int y0, int y1, void* v) {
       auto* ctx = (DirCtx*)v;
@@ -389,9 +437,9 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
         }
     }, &dctx);
     // Spatial inhibitor diffusion (reference formula), skipped when diffusion_size == 0 (lut pointwise path)
-    float diffPx = pack.f[24] / pixelSizeUm;
+    float diffPx = pack.f[24] * prm.dirSpread / pixelSizeUm;
     if (diffPx > 0.f) {
-      float tailPx = pack.f[25] / pixelSizeUm;
+      float tailPx = pack.f[25] * prm.dirSpread / pixelSizeUm;
       float tw = pack.f[26];
       Image3 gBlur(img.w, img.h), eBlur(img.w, img.h);
       float sigG[3] = {diffPx, diffPx, diffPx};
@@ -413,7 +461,7 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
   progress(0.55f);
 
   // Grain (density domain, in place)
-  applyGrain(img, pixelSizeUm, pack, pack.filmCurves, pack.filmLayers, pack.positive, prm.grainScale);
+  applyGrain(img, pixelSizeUm, pack, pack.filmCurves, pack.filmLayers, pack.positive, prm.grainScale, prm.grainSize);
   stageMean("grain", img);
   progress(0.65f);
 
@@ -431,14 +479,41 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
     // this compensation (they are not part of sceneEv), so they still brighten/darken.
     float factor = prm.autoPrintExposure ? printFactorAt(pack, prm.sceneEv) : 1.f;
     float mul = factor * std::pow(2.f, prm.printExposureCompensationEv);
+    // Enlarger filtration (M/Y CC shifts) + preflash, applied in LINEAR print
+    // exposure exactly where the reference applies them (after the mid-grey
+    // factor, raw += preflash). Filtration constants are the standard
+    // ~0.006 density/CC integrated approximation (pack carries no spectral
+    // sensitivity integrals); preflash reference level is mid-grey raw ≈ 1
+    // in these normalised units. Both documented approximations (VERIFY).
+    const float filtM = std::pow(10.f, -prm.filtrationM * 0.006f);
+    const float filtY = std::pow(10.f, -prm.filtrationY * 0.006f);
+    const float preTint[3] = {
+        1.f,
+        std::pow(10.f, -prm.preflashM * 0.006f),
+        std::pow(10.f, -prm.preflashY * 0.006f),
+    };
+    const float preAmt = std::max(prm.preflashExposure, 0.f);
     parallelBlocks(img.h, [&](int y0, int y1) {
-      const size_t rowElems = (size_t)img.w * 3;
-      for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) {
-        float raw = std::pow(10.f, img.px[i]) * mul;
-        img.px[i] = std::log10(std::max(raw, 0.f) + 1e-10f);
-      }
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < img.w; ++x) {
+          size_t i = ((size_t)y * img.w + x) * 3;
+          for (int c = 0; c < 3; ++c) {
+            float raw = std::pow(10.f, img.px[i + c]) * mul;
+            if (c == 1) raw *= filtM;
+            else if (c == 2) raw *= filtY;
+            if (preAmt > 0.f) raw += preAmt * preTint[c];
+            img.px[i + c] = std::log10(std::max(raw, 0.f) + 1e-10f);
+          }
+        }
     });
-    interpCurvesInPlace(img, pack.paperCurves);
+    {
+      float gam[3] = {
+          std::max(prm.printGamma * prm.printGammaR, 0.05f),
+          std::max(prm.printGamma * prm.printGammaG, 0.05f),
+          std::max(prm.printGamma * prm.printGammaB, 0.05f),
+      };
+      interpCurvesInPlace(img, pack.paperCurves, (gam[0] == 1.f && gam[1] == 1.f && gam[2] == 1.f) ? nullptr : gam);
+    }
     float plo[3] = {pack.f[8], pack.f[9], pack.f[10]};
     float phi[3] = {pack.f[11], pack.f[12], pack.f[13]};
     sampleLut(img, pack.lutC, (int)pack.resBC, plo, phi);  // -> linear ProPhoto
@@ -450,7 +525,7 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
   progress(0.80f);
 
   // B/W correction scalar (stock-constant m/q from bake; Y from linear ProPhoto)
-  if (pack.f[72] > 0.5f) {
+  if (pack.f[72] > 0.5f && prm.bwCorrection) {
     Mat3 pp2xyz = proPhotoToXyz();
     float wy0 = pp2xyz[1][0], wy1 = pp2xyz[1][1], wy2 = pp2xyz[1][2];
     float m = pack.f[73], q = pack.f[74];
@@ -474,11 +549,34 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
     });
   }
 
+  // Scanner lens blur (post-print optics of the scanner), then unsharp.
+  if (prm.scannerBlurUm > 0.f) {
+    float sigPx = prm.scannerBlurUm / pixelSizeUm;
+    if (sigPx > 0.05f) {
+      Image3 blurred(img.w, img.h);
+      float sig[3] = {sigPx, sigPx, sigPx};
+      gaussianFilter(img, blurred, sig);
+      img.px.swap(blurred.px);
+    }
+  }
   // Scanner unsharp (reference applies on RGB after conversion; linear ops commute)
-  if (pack.f[76] > 0.f && pack.f[75] > 0.f) {
+  if (pack.f[76] > 0.f && pack.f[75] > 0.f && prm.unsharpScale > 0.f) {
     Image3 sharp(img.w, img.h);
-    unsharpMask(img, sharp, pack.f[75], pack.f[76]);
+    unsharpMask(img, sharp, pack.f[75], pack.f[76] * prm.unsharpScale);
     img.px.swap(sharp.px);
+  }
+  // Viewing glare (print surface only, Path N): a fraction of a widely blurred
+  // copy veils the image, lifting blacks — approximation of the upstream
+  // glare model (see VERIFY). Off unless the re-develop slider asks for it.
+  if (!pack.positive && prm.viewGlare > 0.f) {
+    Image3 blurred(img.w, img.h);
+    float sigPx = 24.f / pixelSizeUm;
+    float sig[3] = {sigPx, sigPx, sigPx};
+    gaussianFilter(img, blurred, sig);
+    parallelBlocks(img.h, [&](int y0, int y1) {
+      const size_t rowElems = (size_t)img.w * 3;
+      for (size_t i = (size_t)y0 * rowElems; i < (size_t)y1 * rowElems; ++i) img.px[i] += prm.viewGlare * blurred.px[i];
+    });
   }
   progress(0.90f);
   }

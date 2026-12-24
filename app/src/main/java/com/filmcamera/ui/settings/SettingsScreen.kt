@@ -89,7 +89,7 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
             .background(FilmTokens.Bg)
             .padding(top = topSystemInset()),
     ) {
-        IosTopBar(onBack = onBack, backDescription = stringResource(R.string.settings_title)) {
+        IosTopBar(onBack = onBack, backDescription = stringResource(R.string.back_action)) {
             Text(stringResource(R.string.settings_title), fontFamily = displayFont, color = Color.White, fontSize = 28.sp)
         }
 
@@ -115,8 +115,12 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
                 IosToggleRow(
                     label = "Keep RAW (DNG)", checked = keepDng, accent = accent,
                     reduceMotion = reduceMotion, hapticsOn = Prefs.haptics, onTick = { tick() },
-                ) { keepDng = it; Prefs.keepDng = it }
-                IosFooter("Lets you re-develop photos on another film later")
+                ) {
+                    keepDng = it
+                    Prefs.keepDng = it
+                    com.filmcamera.diagnostics.CrashReporter.diag(context, "settings: keepRaw=$it")
+                }
+                IosFooter("Turn on before shooting to re-develop photos on another film later")
                 IosSeparator()
                 IosToggleRow(
                     label = "Export RAW next to photo", checked = exportDng, accent = accent,
@@ -154,6 +158,7 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
                         tick()
                     }
                 }
+                IosFooter("The chosen volume key takes a photo while the camera screen is open, without changing the volume.")
             }
 
             IosGroup(stringResource(R.string.viewfinder_section), displayFont) {
