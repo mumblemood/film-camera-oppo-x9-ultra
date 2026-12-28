@@ -274,6 +274,10 @@ fun ViewerScreen(
     var showInfo by remember { mutableStateOf(false) }
     var showRedevelop by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var developRequested by remember(currentUri) { mutableStateOf(false) }
+    val trackedRedevelopActive = redevelopProgress[currentUri.toString()] != null
+    LaunchedEffect(trackedRedevelopActive) { if (trackedRedevelopActive) developRequested = false }
+    LaunchedEffect(refreshKey, currentUri) { developRequested = false }
     androidx.activity.compose.BackHandler(enabled = showInfo) { showInfo = false }
     androidx.activity.compose.BackHandler(enabled = showRedevelop) { showRedevelop = false }
     androidx.activity.compose.BackHandler(enabled = showDeleteConfirm) { showDeleteConfirm = false }
