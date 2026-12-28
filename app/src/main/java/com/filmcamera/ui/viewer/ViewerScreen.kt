@@ -521,13 +521,16 @@ fun ViewerScreen(
             photoUri = currentUri,
             refreshKey = refreshKey,
             initialFilm = Film.fromLabel(currentMeta?.film),
-            isDeveloping = redevelopProgress[currentUri.toString()] != null,
+            isDeveloping = developRequested || redevelopProgress[currentUri.toString()] != null,
             onDismiss = { showRedevelop = false },
             onDevelop = { film, ev, gamutInt, rotationCw, tweaks ->
                 showRedevelop = false
                 // Develop creates a new full-resolution JPEG. Automatic previews
                 // stay cache-only inside the sheet and never touch MediaStore.
-                if (keptDngPath != null) onRedevelop(currentUri, film, keptDngPath, ev, gamutInt, rotationCw, tweaks, true)
+                if (keptDngPath != null) {
+                developRequested = true
+                onRedevelop(currentUri, film, keptDngPath, ev, gamutInt, rotationCw, tweaks, true)
+            }
             },
         )
     }
@@ -1004,6 +1007,7 @@ private fun RedevelopSheet(
     // with Auto preview on a slider change is visible at the top in seconds.
     var previewBmp by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     var nativePreviewReady by remember(photoKey) { mutableStateOf(false) }
+    var developRequested by remember(photoKey) { mutableStateOf(false) }
     var previewZoom by remember(photoKey) { mutableStateOf(1f) }
     var previewPan by remember(photoKey) { mutableStateOf(Offset.Zero) }
     var previewBoxW by remember(photoKey) { mutableIntStateOf(1) }
@@ -1221,6 +1225,7 @@ private fun RedevelopSheet(
             ev = 0f
             spektraValues["camera.exposure_compensation_ev"] =
                 spektraDefaults["camera.exposure_compensation_ev"] ?: "0"
+            autoPreviewRev++
             if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
     }
@@ -1319,6 +1324,14 @@ private fun RedevelopSheet(
     var previewError by remember { mutableStateOf<String?>(null) }
     val autoPreviewOn = effectiveMode == EngineMode.DIGITAL_SIM ||
         SpektraDevelop.isBoolTrue(spektraValues["workflow.auto_preview"] ?: "0")
+    val trackedRedevelopActive = redevelopProgress[currentUri.toString()] != null
+    LaunchedEffect(trackedRedevelopActive) { if (trackedRedevelopActive) developRequested = false }
+    LaunchedEffect(developRequested) {
+        if (developRequested) {
+            delay(5000)
+            if (redevelopProgress[currentUri.toString()] == null) developRequested = false
+        }
+    }
     // Digital controls use the same live-preview path; one effect avoids
     // touching every legacy slider callback individually.
     LaunchedEffect(
@@ -1628,7 +1641,7 @@ private fun RedevelopSheet(
                         RedevelopCard(
                             title = "Engine",
                             summary = if (effectiveMode == EngineMode.DIGITAL_SIM) "Digital" else "Spektra",
-                            expanded = openSection == "engine",
+                            expanded = filterQuery.isNotEmpty() || openSection == "engine",
                             hasChanges = false,
                             accent = accent, reduceMotion = reduceMotion,
                             onToggle = { openSection = if (openSection == "engine") null else "engine" },
@@ -1673,7 +1686,7 @@ private fun RedevelopSheet(
                         RedevelopCard(
                             title = "Exposure",
                             summary = if (ev != 0f) evText else "Stock default",
-                            expanded = openSection == "exposure",
+                            expanded = filterQuery.isNotEmpty() || openSection == "exposure",
                             hasChanges = ev != 0f,
                             accent = accent, reduceMotion = reduceMotion,
                             onToggle = { openSection = if (openSection == "exposure") null else "exposure" },
@@ -1727,7 +1740,7 @@ private fun RedevelopSheet(
                         RedevelopCard(
                             title = "Colour & rotation",
                             summary = "${if (gamutIndex == 1) "Display P3" else "sRGB"} · ${rotationLabels[rotationIndex.coerceIn(0, 4)]}",
-                            expanded = openSection == "colour",
+                            expanded = filterQuery.isNotEmpty() || openSection == "colour",
                             hasChanges = rotationIndex != 0,
                             accent = accent, reduceMotion = reduceMotion,
                             onToggle = { openSection = if (openSection == "colour") null else "colour" },
@@ -1895,7 +1908,7 @@ private fun RedevelopSheet(
                         RedevelopCard(
                             title = "Film",
                             summary = summarize(filmChanges),
-                            expanded = openSection == "film",
+                            expanded = digitalQuery.isNotEmpty() || openSection == "film",
                             hasChanges = filmChanges.isNotEmpty(),
                             accent = accent, reduceMotion = reduceMotion,
                             onToggle = { openSection = if (openSection == "film") null else "film" },
@@ -1934,7 +1947,7 @@ private fun RedevelopSheet(
                             RedevelopCard(
                                 title = "Print",
                                 summary = summarize(printChanges),
-                                expanded = openSection == "print",
+                                expanded = digitalQuery.isNotEmpty() || openSection == "print",
                                 hasChanges = printChanges.isNotEmpty() || paperIndex != 0,
                                 accent = accent, reduceMotion = reduceMotion,
                                 onToggle = { openSection = if (openSection == "print") null else "print" },
@@ -2001,7 +2014,7 @@ private fun RedevelopSheet(
                         RedevelopCard(
                             title = "Optics & scanner",
                             summary = summarize(opticsChanges),
-                            expanded = openSection == "optics",
+                            expanded = digitalQuery.isNotEmpty() || openSection == "optics",
                             hasChanges = opticsChanges.isNotEmpty(),
                             accent = accent, reduceMotion = reduceMotion,
                             onToggle = { openSection = if (openSection == "optics") null else "optics" },
