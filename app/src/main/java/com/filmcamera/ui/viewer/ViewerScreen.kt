@@ -1011,7 +1011,6 @@ private fun RedevelopSheet(
     // with Auto preview on a slider change is visible at the top in seconds.
     var previewBmp by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     var nativePreviewReady by remember(photoKey) { mutableStateOf(false) }
-    var developRequested by remember(photoKey) { mutableStateOf(false) }
     var previewZoom by remember(photoKey) { mutableStateOf(1f) }
     var previewPan by remember(photoKey) { mutableStateOf(Offset.Zero) }
     var previewBoxW by remember(photoKey) { mutableIntStateOf(1) }
@@ -1328,14 +1327,6 @@ private fun RedevelopSheet(
     var previewError by remember { mutableStateOf<String?>(null) }
     val autoPreviewOn = effectiveMode == EngineMode.DIGITAL_SIM ||
         SpektraDevelop.isBoolTrue(spektraValues["workflow.auto_preview"] ?: "0")
-    val trackedRedevelopActive = redevelopProgress[currentUri.toString()] != null
-    LaunchedEffect(trackedRedevelopActive) { if (trackedRedevelopActive) developRequested = false }
-    LaunchedEffect(developRequested) {
-        if (developRequested) {
-            delay(5000)
-            if (redevelopProgress[currentUri.toString()] == null) developRequested = false
-        }
-    }
     // Digital controls use the same live-preview path; one effect avoids
     // touching every legacy slider callback individually.
     LaunchedEffect(
