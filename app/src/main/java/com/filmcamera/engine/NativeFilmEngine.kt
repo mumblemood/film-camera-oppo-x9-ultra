@@ -5,6 +5,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -15,6 +17,12 @@ import java.io.File
  * EngineNotBakedException (honest failure, DNG preserved, §11.5).
  */
 class NativeFilmEngine(private val appContext: Context) : FilmEngine {
+
+    companion object {
+        /** Native develops are memory-heavy; serialize worker, preview and neutral
+         * renders across engine instances so closing the sheet cannot overlap jobs. */
+        private val nativeGate = Mutex()
+    }
 
     override val engineVersion: String = "native-0.2.0"
     override val dataPackHash: String = "see-pack-sha256"
@@ -88,6 +96,7 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
         wbShiftB: Float,
         claritySteps: Float,
         spektraOverrides: String,
+        resolutionScale: Float,
     ): Int
 
     private fun ensurePack(profileId: String, mode: EngineMode = EngineMode.SPEKTRAFILM): File? {
@@ -171,12 +180,13 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
             ?.takeIf { it.isNotBlank() && it != request.params.film.paperProfileId }
             ?.let { "${request.params.film.profileId}__$it" }
             ?: request.params.film.profileId
-        val packDir = ensurePack(packId, request.params.engineMode)
-            ?: throw EngineNotBakedException("no baked tables for $packId — run bake (see CI)")
-        if (!simMode) ensureSpektraCore()
         _progress.value = 0f
         val t0 = System.nanoTime()
-        val rc = withContext(Dispatchers.Default) {
+        val rc = nativeGate.withLock {
+            ensurePack(packId, request.params.engineMode)
+                ?: throw EngineNotBakedException("no baked tables for $packId — run bake (see CI)")
+            if (!simMode) ensureSpektraCore()
+            withContext(Dispatchers.Default) {
             nativeDevelop(
                 request.dngFile.absolutePath,
                 request.outputFile.absolutePath,
@@ -235,7 +245,9 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
                 fin(request.params.wbShiftB, 1f).coerceIn(0.25f, 4f),
                 fin(request.params.claritySteps, 0f).coerceIn(-5f, 5f),
                 request.params.spektraOverrides,
+                fin(request.params.resolutionScale, 1f).coerceIn(0.1f, 1f),
             )
+            }
         }
         if (rc == -1) throw EngineNotBakedException("pack missing/corrupt for $packId (rc=$rc)")
         if (rc != 0) throw IllegalStateException(
@@ -255,6 +267,7 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
     suspend fun developNeutral(dngFile: File, outFile: File, gamut: OutputGamut, appliedAeBiasEv: Float, rotationDegrees: Int = -1): Boolean {
         if (!loaded) return false
         val rc = try {
+            nativeGate.withLock {
             withContext(Dispatchers.Default) {
             nativeDevelop(
                 dngFile.absolutePath, outFile.absolutePath, "__neutral__", null,
@@ -265,8 +278,9 @@ class NativeFilmEngine(private val appContext: Context) : FilmEngine {
                 1f, 1f, 1f, 1f, 0f, 0f, false, false, 0.98f, 0.01f, 1f, 0.03f, 0.7f, 0.5f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0, 1f, 0f,
                 STAR_FILTER_OFF,
                 EngineMode.SPEKTRAFILM.ordinal,
-                0, 0f, 1f, 1f, 0f, "",
+                0, 0f, 1f, 1f, 0f, "", 1.0f,
             )
+            }
             }
         } catch (e: Throwable) {
             // LinkageError etc. must degrade to "no neutral" — never crash the Viewer.

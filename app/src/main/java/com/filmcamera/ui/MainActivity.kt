@@ -536,7 +536,7 @@ class MainActivity : ComponentActivity() {
                     cameraKeyFocusAction = { viewModel.focusAtDisplay(0.5f, 0.5f) }
                 }
 
-                fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, tweaks: RedevelopTweaks = RedevelopTweaks(), targetUri: String? = null) {
+                fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, tweaks: RedevelopTweaks = RedevelopTweaks(), targetUri: String? = null, saveAsNew: Boolean = false) {
                     try {
                     CrashReporter.diag(applicationContext, "redevelop: enter film=${film.profileId} dng=$dngPath target=$targetUri")
                     if (!java.io.File(dngPath).exists()) {
@@ -544,11 +544,12 @@ class MainActivity : ComponentActivity() {
                         Toast.makeText(applicationContext, getString(R.string.redevelop_need_keep_raw), Toast.LENGTH_LONG).show()
                         return
                     }
-                    // In-place re-develop keeps the photo's original frame number (from
-                    // its kept DNG or its current file name) instead of consuming a new
-                    // one and creating a duplicate photo in Roll.
-                    val frame = Regex("frame_(\\d+)\\.dng$").find(dngPath)?.groupValues?.get(1)?.toIntOrNull()
-                        ?: targetUri?.let { uriStr ->
+                    // saveAsNew allocates a fresh frame so the JPEG name cannot
+                    // collide with the source photo. Legacy in-place callers keep
+                    // their original frame; targetUri remains the progress/source key.
+                    val frame = if (saveAsNew || targetUri == null) Prefs.nextFrame(applicationContext) else
+                        Regex("frame_(\\d+)\\.dng$").find(dngPath)?.groupValues?.get(1)?.toIntOrNull()
+                        ?: targetUri.let { uriStr ->
                             runCatching {
                                 applicationContext.contentResolver.query(
                                     Uri.parse(uriStr),
@@ -588,7 +589,7 @@ class MainActivity : ComponentActivity() {
                                 if (sidecarJson.has("rotation")) sidecarJson.optInt("rotation", 0) else 0,
                             )
                     }
-                    CrashReporter.diag(applicationContext, "redevelop: enqueue frame=$frame bias=$bias rot=$rotationCw")
+                    CrashReporter.diag(applicationContext, "redevelop: enqueue frame=$frame bias=$bias rot=$rotationCw newPhoto=$saveAsNew")
                     DevelopWorker.enqueue(
                         applicationContext, java.io.File(dngPath), film, frame, gamutInt, true,
                         queueCount = developing.size + 1,
@@ -632,16 +633,17 @@ class MainActivity : ComponentActivity() {
                         diffusionWarmth = tweaks.diffusionWarmth,
                         starFilterType = tweaks.starFilterType,
                         paperProfileId = tweaks.paperProfileId,
-                        targetUri = targetUri,
+                        targetUri = if (saveAsNew) null else targetUri,
+                        progressUri = targetUri,
                         engineMode = tweaks.engineMode.ordinal,
                         drMode = tweaks.drMode,
                         drGainEv = capturedDrGainEv,
                         claritySteps = tweaks.claritySteps,
                         spektraOverrides = tweaks.spektraOverrides,
                     )
-                    // Stay in Viewer on the current photo: the worker overwrites it in
-                    // place and the Viewer shows progress + refreshes on success.
-                    CrashReporter.diag(applicationContext, "redevelop: enqueued in-place target=$targetUri")
+                    // The worker inserts a new full-resolution JPEG when targetUri is
+                    // null, sharing (never copying) the source DNG for future develops.
+                    CrashReporter.diag(applicationContext, "redevelop: enqueued target=$targetUri")
                     } catch (e: Throwable) {
                         // Never die silently on the main thread: a throw here previously
                         // killed the process and relaunched straight back to the Viewer
@@ -760,8 +762,8 @@ class MainActivity : ComponentActivity() {
                                 onBack = { dest = Dest.Roll },
                                 refreshKey = viewerRefresh,
                                 redevelopProgress = redevelopProgress,
-                                onRedevelop = { targetUri, film, dng, ev, gamutInt, rotationOverride, tweaks ->
-                                    redevelop(film, dng, ev, gamutInt, rotationOverride, tweaks, targetUri.toString())
+                                onRedevelop = { targetUri, film, dng, ev, gamutInt, rotationOverride, tweaks, saveAsNew ->
+                                    redevelop(film, dng, ev, gamutInt, rotationOverride, tweaks, targetUri.toString(), saveAsNew)
                                 },
                             )
                         }

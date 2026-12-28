@@ -181,6 +181,7 @@ fun main() {
     check("engineMode default SPEKTRAFILM ordinal 0", com.filmcamera.engine.EngineMode.SPEKTRAFILM.ordinal == 0 &&
         com.filmcamera.engine.EngineMode.DIGITAL_SIM.ordinal == 1)
     check("EngineParams default mode SPEKTRAFILM", com.filmcamera.engine.EngineParams(Film.PORTRA_400).engineMode == com.filmcamera.engine.EngineMode.SPEKTRAFILM)
+    check("production develops stay full resolution by default", com.filmcamera.engine.EngineParams(Film.PORTRA_400).resolutionScale == 1.0f)
     check("legacy JSON mode parse falls back SPEKTRAFILM", run {
         // Mirrors Prefs/Worker legacy handling: missing/unknown name parses to SPEKTRAFILM.
         val legacy = runCatching { com.filmcamera.engine.EngineMode.valueOf("") }.getOrDefault(com.filmcamera.engine.EngineMode.SPEKTRAFILM)

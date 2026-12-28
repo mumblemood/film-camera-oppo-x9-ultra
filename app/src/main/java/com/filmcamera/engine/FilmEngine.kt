@@ -129,6 +129,8 @@ data class EngineParams(
     /** Spektrafilm develop-parity overrides ("path=value" lines vs the pack's
      *  reference defaults.kv). Empty = pure pinned-reference defaults. Mode A only. */
     val spektraOverrides: String = "",
+    /** Linear resolution scale for cache-only previews. Production develops use 1. */
+    val resolutionScale: Float = 1.0f,
 )
 
 data class DevelopRequest(

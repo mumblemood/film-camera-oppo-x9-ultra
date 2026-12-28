@@ -44,7 +44,7 @@ Java_com_filmcamera_engine_NativeFilmEngine_nativeDevelop(
     jfloat filtrationM, jfloat filtrationY,
     jfloat diffusionStrength, jint diffusionFamily, jfloat diffusionSize, jfloat diffusionWarmth,
     jint starFilterType, jint engineMode, jint drMode, jfloat drGainEv, jfloat wbShiftR, jfloat wbShiftB, jfloat claritySteps,
-    jstring spektraOverrides) {
+    jstring spektraOverrides, jfloat resolutionScale) {
   (void)paperProfileId;  // pack selection is by film profile dir; paper encoded in pack choice
   if (!dngPath || !outputPath || !profileId || !assetsDir) return -2;
   // Modes: 0 Spektra (physics packs), 1 Digital (sim packs), 2 Spektra Beta
@@ -116,6 +116,7 @@ Java_com_filmcamera_engine_NativeFilmEngine_nativeDevelop(
   params.importedLutDir = jstr(env, assetsDir) + "/imported_fuji";  // beta.62 user LUTs (app-private)
   params.spektraOverrides = jstr(env, spektraOverrides);
   params.spektraCoreDir = jstr(env, assetsDir) + "/spektra";
+  params.resolutionScale = std::clamp(fin(resolutionScale, 1.0f), 0.1f, 1.0f);
   params.useSpektraParity = (modeClamped == 0);
   auto cb = [&](float f) {
     if (progressMid) {

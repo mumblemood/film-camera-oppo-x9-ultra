@@ -21,7 +21,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -56,7 +59,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -90,6 +95,8 @@ import com.filmcamera.domain.Film
 import com.filmcamera.domain.FilmPath
 import com.filmcamera.engine.DEFAULT_STAR_FILTER_TYPE
 import com.filmcamera.engine.DEFAULT_VIEW_GLARE
+import com.filmcamera.engine.DevelopRequest
+import com.filmcamera.engine.EngineParams
 import com.filmcamera.domain.DigitalSimDefaults
 import com.filmcamera.domain.SpektraDevelop
 import com.filmcamera.engine.EngineMode
@@ -115,6 +122,8 @@ import com.filmcamera.work.MediaSaver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
@@ -233,7 +242,7 @@ fun ViewerScreen(
     onBack: () -> Unit,
     refreshKey: Int = 0,
     redevelopProgress: Map<String, Float> = emptyMap(),
-    onRedevelop: (Uri, Film, String, Float, Int, Int, RedevelopTweaks) -> Unit,
+    onRedevelop: (Uri, Film, String, Float, Int, Int, RedevelopTweaks, Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -516,12 +525,9 @@ fun ViewerScreen(
             onDismiss = { showRedevelop = false },
             onDevelop = { film, ev, gamutInt, rotationCw, tweaks ->
                 showRedevelop = false
-                if (keptDngPath != null) onRedevelop(currentUri, film, keptDngPath, ev, gamutInt, rotationCw, tweaks)
-            },
-            onPreviewDevelop = { film, ev, gamutInt, rotationCw, tweaks ->
-                // workflow.auto_preview: enqueue WITHOUT closing the sheet; the
-                // preview zone at the top picks up the fresh render via refreshKey.
-                if (keptDngPath != null) onRedevelop(currentUri, film, keptDngPath, ev, gamutInt, rotationCw, tweaks)
+                // Develop creates a new full-resolution JPEG. Automatic previews
+                // stay cache-only inside the sheet and never touch MediaStore.
+                if (keptDngPath != null) onRedevelop(currentUri, film, keptDngPath, ev, gamutInt, rotationCw, tweaks, true)
             },
         )
     }
@@ -921,6 +927,60 @@ data class RedevelopTweaks(
     val spektraOverrides: String = "",
 )
 
+/** Build the same engine payload as a production re-develop, with an explicit
+ * resolution scale for the sheet's cache-only preview path. */
+private fun RedevelopTweaks.toEngineParams(
+    film: Film,
+    ev: Float,
+    gamutInt: Int,
+    rotationCw: Int,
+    drGainEv: Float,
+    previewScale: Float,
+): EngineParams = EngineParams(
+    film = film,
+    filmEv = Exposure.DEFAULT_DEVELOP_EV + ev.coerceIn(Exposure.EV_COMP_MIN, Exposure.EV_COMP_MAX),
+    autoPrintExposure = autoPrintExposure,
+    printExposureCompensationEv = printExposureCompensationEv,
+    gamut = if (gamutInt == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB,
+    rotationDegrees = rotationCw,
+    halationScale = halationScale,
+    grainScale = grainScale,
+    bloomScale = bloomScale,
+    caScale = caScale,
+    scatterScale = scatterScale,
+    halationSize = halationSize,
+    boostScale = boostScale,
+    grainSize = grainSize,
+    dirAmount = dirAmount,
+    dirSpread = dirSpread,
+    unsharpScale = unsharpScale,
+    bwCorrection = bwCorrection,
+    printGamma = printGamma,
+    printGammaR = printGammaR,
+    printGammaG = printGammaG,
+    printGammaB = printGammaB,
+    lensBlurUm = lensBlurUm,
+    scannerBlurUm = scannerBlurUm,
+    viewGlare = viewGlare,
+    preflashExposure = preflashExposure,
+    preflashM = preflashM,
+    preflashY = preflashY,
+    filtrationM = filtrationM,
+    filtrationY = filtrationY,
+    diffusionStrength = diffusionStrength,
+    diffusionFamily = diffusionFamily,
+    diffusionSize = diffusionSize,
+    diffusionWarmth = diffusionWarmth,
+    starFilterType = starFilterType,
+    paperProfileIdOverride = paperProfileId.takeIf { it.isNotBlank() },
+    engineMode = engineMode,
+    drMode = drMode,
+    drGainEv = drGainEv,
+    claritySteps = claritySteps,
+    spektraOverrides = spektraOverrides,
+    resolutionScale = previewScale,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RedevelopSheet(
@@ -932,7 +992,6 @@ private fun RedevelopSheet(
     isDeveloping: Boolean = false,
     onDismiss: () -> Unit,
     onDevelop: (Film, Float, Int, Int, RedevelopTweaks) -> Unit,
-    onPreviewDevelop: (Film, Float, Int, Int, RedevelopTweaks) -> Unit = { _, _, _, _, _ -> },
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -944,10 +1003,27 @@ private fun RedevelopSheet(
     // reloads it whenever an in-place re-develop lands (refreshKey bump), so
     // with Auto preview on a slider change is visible at the top in seconds.
     var previewBmp by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var nativePreviewReady by remember(photoKey) { mutableStateOf(false) }
+    var previewZoom by remember(photoKey) { mutableStateOf(1f) }
+    var previewPan by remember(photoKey) { mutableStateOf(Offset.Zero) }
+    var previewBoxW by remember(photoKey) { mutableIntStateOf(1) }
+    var previewBoxH by remember(photoKey) { mutableIntStateOf(1) }
+    fun clampPreviewPan(zoom: Float, pan: Offset): Offset {
+        val bw = previewBoxW.coerceAtLeast(1).toFloat()
+        val bh = previewBoxH.coerceAtLeast(1).toFloat()
+        val bmp = previewBmp
+        val imageAspect = if (bmp != null && bmp.height > 0) bmp.width.toFloat() / bmp.height else bw / bh
+        val fitW: Float
+        val fitH: Float
+        if (imageAspect > bw / bh) { fitW = bw; fitH = bw / imageAspect } else { fitH = bh; fitW = bh * imageAspect }
+        val maxX = ((fitW * zoom - bw) / 2f).coerceAtLeast(0f)
+        val maxY = ((fitH * zoom - bh) / 2f).coerceAtLeast(0f)
+        return Offset(pan.x.coerceIn(-maxX, maxX), pan.y.coerceIn(-maxY, maxY))
+    }
     LaunchedEffect(photoUri, refreshKey) {
         val uri = photoUri ?: return@LaunchedEffect
         val decoded = withContext(Dispatchers.IO) { decodeSampled(context, uri, maxPx = 1400) }
-        if (decoded != null) previewBmp = decoded
+        if (decoded != null && !nativePreviewReady) previewBmp = decoded
     }
     // Last applied re-develop settings for this photo: re-opening the sheet shows the
     // exact film/EV/sliders that produced the image on screen instead of defaults.
@@ -976,6 +1052,9 @@ private fun RedevelopSheet(
     // Single-open accordion: one card expanded at a time keeps the sheet calm and
     // focused on the controls being edited (Exposure opens first as the quick action).
     var openSection by remember { mutableStateOf<String?>("exposure") }
+    var activeCategory by remember { mutableStateOf("quick") }
+    var filterQuery by remember { mutableStateOf("") }
+    LaunchedEffect(effectiveMode) { activeCategory = "quick" }
     // Spektrafilm parity state (Mode A): full path->value map initialized from
     // the selected pack's reference defaults.kv (+ saved overrides / legacy
     // translation). Diff vs defaults is what gets sent to the native engine.
@@ -1205,114 +1284,112 @@ private fun RedevelopSheet(
     fun summarize(changes: List<String>): String =
         if (changes.isEmpty()) "Stock defaults" else changes.joinToString(" · ")
 
-    // Shared primary action: the pinned Develop button and the
-    // workflow.auto_preview trigger both persist the current sheet state and
-    // enqueue a re-develop with the same payload (closeSheet closes the sheet).
-    val applyRedevelop: (Boolean) -> Unit = { closeSheet ->
+    fun currentTweaks(): RedevelopTweaks {
         val paperPid = selected.paperOptions().getOrNull(paperIndex) ?: selected.paperProfileId ?: ""
         val spektraOv = if (effectiveMode == EngineMode.SPEKTRAFILM) {
             SpektraDevelop.formatOverrides(spektraValues, spektraDefaults)
         } else ""
-        // Remember every slider/value for this photo so if the
-        // output is off, re-opening the sheet shows what was used.
-        Prefs.saveRedevelopState(
-            context, photoKey,
-            Prefs.RedevelopState(
-                filmProfileId = selected.profileId,
-                ev = ev,
-                gamut = gamutIndex,
-                rotationIndex = rotationIndex,
-                paperProfileId = paperPid,
-                halationScale = halationScale,
-                grainScale = grainScale,
-                bloomScale = bloomScale,
-                caScale = caScale,
-                printExposureCompensationEv = printExpEv,
-                autoPrintExposure = autoPrint,
-                scatterScale = scatterScale,
-                halationSize = halationSize,
-                boostScale = boostScale,
-                grainSize = grainSize,
-                dirAmount = dirAmount,
-                dirSpread = dirSpread,
-                unsharpScale = unsharpScale,
-                bwCorrection = bwCorrection,
-                printGamma = printGamma,
-                printGammaR = printGammaR,
-                printGammaG = printGammaG,
-                printGammaB = printGammaB,
-                lensBlurUm = lensBlurUm,
-                scannerBlurUm = scannerBlurUm,
-                viewGlare = viewGlare,
-                preflashExposure = preflashExposure,
-                preflashM = preflashM,
-                preflashY = preflashY,
-                filtrationM = filtrationM,
-                filtrationY = filtrationY,
-                diffusionStrength = diffusionStrength,
-                diffusionFamily = diffusionFamily,
-                diffusionSize = diffusionSize,
-                diffusionWarmth = diffusionWarmth,
-                starFilterType = starFilterType,
-                engineMode = effectiveMode.name,
-                drMode = drMode,
-                claritySteps = claritySteps,
-                spektraOverrides = spektraOv,
-            ),
-        )
-        val rotationCw = if (rotationIndex == 0) -1 else (rotationIndex - 1) * 90
-        val tweaks = RedevelopTweaks(
-            halationScale = halationScale,
-            grainScale = grainScale,
-            bloomScale = bloomScale,
-            caScale = caScale,
-            printExposureCompensationEv = printExpEv,
-            autoPrintExposure = autoPrint,
-            scatterScale = scatterScale,
-            halationSize = halationSize,
-            boostScale = boostScale,
-            grainSize = grainSize,
-            dirAmount = dirAmount,
-            dirSpread = dirSpread,
-            unsharpScale = unsharpScale,
-            bwCorrection = bwCorrection,
-            printGamma = printGamma,
-            printGammaR = printGammaR,
-            printGammaG = printGammaG,
-            printGammaB = printGammaB,
-            lensBlurUm = lensBlurUm,
-            scannerBlurUm = scannerBlurUm,
-            viewGlare = viewGlare,
-            preflashExposure = preflashExposure,
-            preflashM = preflashM,
-            preflashY = preflashY,
-            filtrationM = filtrationM,
-            filtrationY = filtrationY,
-            diffusionStrength = diffusionStrength,
-            diffusionFamily = diffusionFamily,
-            diffusionSize = diffusionSize,
-            diffusionWarmth = diffusionWarmth,
-            starFilterType = starFilterType,
-            paperProfileId = paperPid,
-            engineMode = effectiveMode,
-            drMode = drMode,
-            claritySteps = claritySteps,
+        return RedevelopTweaks(
+            halationScale = halationScale, grainScale = grainScale, bloomScale = bloomScale, caScale = caScale,
+            printExposureCompensationEv = printExpEv, autoPrintExposure = autoPrint,
+            scatterScale = scatterScale, halationSize = halationSize, boostScale = boostScale,
+            grainSize = grainSize, dirAmount = dirAmount, dirSpread = dirSpread,
+            unsharpScale = unsharpScale, bwCorrection = bwCorrection,
+            printGamma = printGamma, printGammaR = printGammaR, printGammaG = printGammaG, printGammaB = printGammaB,
+            lensBlurUm = lensBlurUm, scannerBlurUm = scannerBlurUm, viewGlare = viewGlare,
+            preflashExposure = preflashExposure, preflashM = preflashM, preflashY = preflashY,
+            filtrationM = filtrationM, filtrationY = filtrationY,
+            diffusionStrength = diffusionStrength, diffusionFamily = diffusionFamily,
+            diffusionSize = diffusionSize, diffusionWarmth = diffusionWarmth,
+            starFilterType = starFilterType, paperProfileId = paperPid,
+            engineMode = effectiveMode, drMode = drMode, claritySteps = claritySteps,
             spektraOverrides = spektraOv,
         )
-        if (closeSheet) onDevelop(selected, ev, gamutIndex, rotationCw, tweaks)
-        else onPreviewDevelop(selected, ev, gamutIndex, rotationCw, tweaks)
     }
-    // workflow.auto_preview (reference GUI: re-develop after every parameter
-    // change): after 1 s without changes it enqueues a re-develop WITHOUT
-    // closing the sheet — the fresh render replaces the preview zone at the
-    // top when the job lands, so the tweak loop stays in place.
-    val autoPreviewOn = SpektraDevelop.isBoolTrue(spektraValues["workflow.auto_preview"] ?: "0")
+    // Explicit Develop creates a new full-resolution JPEG. The worker saves
+    // this job's exact state on the NEW uri (never on the unchanged source).
+    val applyRedevelop: () -> Unit = {
+        val rotationCw = if (rotationIndex == 0) -1 else (rotationIndex - 1) * 90
+        onDevelop(selected, ev, gamutIndex, rotationCw, currentTweaks())
+    }
+
+    val previewEngine = remember(context) { NativeFilmEngine(context.applicationContext) }
+    val previewMutex = remember { Mutex() }
+    var previewBusy by remember { mutableStateOf(false) }
+    var previewError by remember { mutableStateOf<String?>(null) }
+    val autoPreviewOn = effectiveMode == EngineMode.DIGITAL_SIM ||
+        SpektraDevelop.isBoolTrue(spektraValues["workflow.auto_preview"] ?: "0")
+    // Digital controls use the same live-preview path; one effect avoids
+    // touching every legacy slider callback individually.
+    LaunchedEffect(
+        effectiveMode, selected.profileId, halationScale, grainScale, bloomScale, caScale,
+        printExpEv, autoPrint, scatterScale, halationSize, boostScale, grainSize,
+        dirAmount, dirSpread, unsharpScale, bwCorrection,
+        printGamma, printGammaR, printGammaG, printGammaB,
+        lensBlurUm, scannerBlurUm, viewGlare,
+        preflashExposure, preflashM, preflashY, filtrationM, filtrationY,
+        diffusionStrength, diffusionFamily, diffusionSize, diffusionWarmth,
+        paperIndex, drMode, claritySteps,
+    ) {
+        if (effectiveMode == EngineMode.DIGITAL_SIM) {
+            autoPreviewRev++
+            autoPreviewInit = true
+        }
+    }
     LaunchedEffect(autoPreviewOn, autoPreviewRev, isDeveloping) {
         if (!autoPreviewOn || autoPreviewRev == 0 || autoPreviewRev == autoPreviewApplied) return@LaunchedEffect
-        if (dngPath == null || isDeveloping) return@LaunchedEffect
-        delay(1000)
-        autoPreviewApplied = autoPreviewRev
-        applyRedevelop(false)
+        val sourceDng = dngPath ?: return@LaunchedEffect
+        if (isDeveloping) return@LaunchedEffect
+        delay(650)
+        val requestRev = autoPreviewRev
+        previewMutex.withLock {
+            // A newer slider revision supersedes this request before native work starts.
+            if (autoPreviewRev != requestRev) return@withLock
+            autoPreviewApplied = requestRev
+            previewBusy = true
+            previewError = null
+            val out = File(context.cacheDir, "develop_preview_${photoKey.hashCode()}.jpg")
+            try {
+                val sidecar = runCatching {
+                    org.json.JSONObject(File(sourceDng.replace(".dng", ".json")).readText())
+                }.getOrNull()
+                val bias = sidecar?.optDouble("appliedAeBiasEv", Exposure.AE_BIAS_EV.toDouble())?.toFloat()
+                    ?.takeIf { it.isFinite() }?.coerceIn(-4f, 4f) ?: Exposure.AE_BIAS_EV
+                val sceneEv = sidecar?.optDouble("evCompensationEv", 0.0)?.toFloat()
+                    ?.takeIf { it.isFinite() }?.coerceIn(-4f, 4f) ?: 0f
+                val drGain = sidecar?.optDouble("drGainEv", 0.0)?.toFloat()
+                    ?.takeIf { it.isFinite() }?.coerceIn(0f, 2f) ?: 0f
+                val rotationCw = if (rotationIndex != 0) (rotationIndex - 1) * 90 else {
+                    if (sidecar == null || !sidecar.has("sensorRotation")) -1 else Exposure.displayRotationCw(
+                        sidecar.optInt("sensorRotation", 90),
+                        if (sidecar.has("rotation")) sidecar.optInt("rotation", 0) else 0,
+                    )
+                }
+                val tweaks = currentTweaks()
+                previewEngine.develop(
+                    DevelopRequest(
+                        dngFile = File(sourceDng),
+                        params = tweaks.toEngineParams(selected, ev, gamutIndex, rotationCw, drGain, previewScale = 0.60f),
+                        appliedAeBiasEv = bias,
+                        sceneEvCompensationEv = sceneEv,
+                        outputFile = out,
+                    ),
+                )
+                val rendered = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(out.absolutePath) }
+                if (autoPreviewRev == requestRev && rendered != null) {
+                    nativePreviewReady = true
+                    previewBmp = rendered
+                }
+                if (rendered == null) previewError = "Preview unavailable"
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                previewError = "Preview failed — Develop still uses full resolution"
+            } finally {
+                previewBusy = false
+                out.delete()
+                File(out.absolutePath + ".debug.json").delete()
+            }
+        }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -1335,9 +1412,7 @@ private fun RedevelopSheet(
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(maxHeight * 0.94f)  // beta.83: FIXED sheet height (was heightIn wrap-content: panel resized on every film swipe as card summaries/conditional rows changed height)
-                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                .fillMaxSize()
                 .background(Color(0xFF1C1C1E))
                 .clickable(
                     indication = null,
@@ -1345,37 +1420,85 @@ private fun RedevelopSheet(
                 ) {},
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                Box(
-                    Modifier.align(Alignment.CenterHorizontally).padding(top = 6.dp, bottom = 0.dp)
-                        .size(width = 36.dp, height = 4.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(Color.White.copy(alpha = 0.3f)),
-                )
-                // ---- Live preview zone: the developed image, top of the sheet ----
+                // ---- Live preview zone: edge-to-edge up to the status bar ----
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(sheetMaxHeight * 0.30f)
-                        .background(Color.Black),
+                        .height(sheetMaxHeight * 0.36f)
+                        .background(Color.Black)
+                        .clipToBounds()
+                        .onSizeChanged { previewBoxW = it.width; previewBoxH = it.height }
+                        .pointerInput(photoKey) {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (previewZoom > 1.01f) {
+                                        previewZoom = 1f
+                                        previewPan = Offset.Zero
+                                    } else previewZoom = 2.5f
+                                },
+                            )
+                        }
+                        .pointerInput(photoKey) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val nextZoom = (previewZoom * zoom).coerceIn(1f, 6f)
+                                previewPan = clampPreviewPan(nextZoom, previewPan + pan)
+                                previewZoom = nextZoom
+                                previewPan = clampPreviewPan(nextZoom, previewPan)
+                            }
+                        },
                 ) {
                     val pb = previewBmp
                     if (pb != null) {
                         Image(
                             bitmap = pb.asImageBitmap(),
-                            contentDescription = "Preview of the developed photo",
+                            contentDescription = "Developed photo preview. Pinch to zoom; double tap to reset.",
                             contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier.fillMaxSize().graphicsLayer {
+                                scaleX = previewZoom; scaleY = previewZoom
+                                translationX = previewPan.x; translationY = previewPan.y
+                            },
                         )
                     } else {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text("Loading preview…", color = Muted55, style = FilmTokens.CaptionStyle, maxLines = 1, softWrap = false)
                         }
                     }
-                    // In-place re-develop progress, bottom-end of the preview.
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = topSystemInset()).padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.glass(RoundedCornerShape(50)).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            Text("Develop", color = Color.White, style = FilmTokens.BodyStyle, maxLines = 1)
+                            if (autoPreviewOn) Text("60% preview · pinch to zoom", color = Muted55, style = FilmTokens.CaptionStyle, maxLines = 1)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (previewZoom > 1.01f) {
+                            Text(
+                                "Reset", color = Color.White, style = FilmTokens.CaptionStyle,
+                                modifier = Modifier.height(48.dp).glass(RoundedCornerShape(50))
+                                    .clickable { previewZoom = 1f; previewPan = Offset.Zero }
+                                    .padding(horizontal = 12.dp, vertical = 15.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(
+                            "Close", color = Color.White, style = FilmTokens.CaptionStyle,
+                            modifier = Modifier.height(48.dp).glass(RoundedCornerShape(50))
+                                .clickable { onDismiss() }
+                                .semantics { contentDescription = "Close Develop" }
+                                .padding(horizontal = 12.dp, vertical = 15.dp),
+                        )
+                    }
+                    previewError?.let {
+                        Text(
+                            it, color = Color.White, style = FilmTokens.CaptionStyle, maxLines = 2,
+                            modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp)
+                                .glass(RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = isDeveloping,
-                        enter = fadeIn(),
-                        exit = fadeOut(),
+                        visible = isDeveloping || previewBusy,
+                        enter = fadeIn(), exit = fadeOut(),
                         modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp),
                     ) {
                         Row(
@@ -1387,7 +1510,7 @@ private fun RedevelopSheet(
                                 modifier = Modifier.size(13.dp), color = accent, strokeWidth = 1.5.dp,
                                 trackColor = accent.copy(alpha = 0.25f),
                             )
-                            Text("Developing", color = Color.White, style = FilmTokens.CaptionStyle, maxLines = 1, softWrap = false)
+                            Text(if (previewBusy) "Rendering preview" else "Developing", color = Color.White, style = FilmTokens.CaptionStyle, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -1432,6 +1555,61 @@ private fun RedevelopSheet(
                             }
                         }
                     }
+                    val categories = if (effectiveMode == EngineMode.SPEKTRAFILM) listOf(
+                        "quick" to "Quick", "capture" to "Camera & Film", "print" to "Print",
+                        "finish" to "Scan & Output", "advanced" to "Advanced",
+                    ) else listOf(
+                        "quick" to "Quick", "look" to "Look", "print" to "Print", "optics" to "Optics",
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for ((key, label) in categories) {
+                            RedevelopCategoryChip(label, activeCategory == key && filterQuery.isBlank(), accent) {
+                                activeCategory = key
+                                filterQuery = ""
+                                openSection = when (key) {
+                                    "quick" -> "exposure"
+                                    "capture" -> if (effectiveMode == EngineMode.SPEKTRAFILM) "spk-camera" else "film"
+                                    "look" -> "film"
+                                    "print" -> if (effectiveMode == EngineMode.SPEKTRAFILM) "spk-print" else "print"
+                                    "finish" -> "spk-scan"
+                                    "optics" -> "optics"
+                                    else -> if (effectiveMode == EngineMode.SPEKTRAFILM) "spk-workflow" else null
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                            .height(48.dp).clip(RoundedCornerShape(14.dp)).background(Color(0xFF2C2C2E))
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BasicTextField(
+                            value = filterQuery,
+                            onValueChange = { filterQuery = it },
+                            singleLine = true,
+                            textStyle = FilmTokens.BodyStyle.copy(color = Color.White),
+                            cursorBrush = SolidColor(accent),
+                            modifier = Modifier.weight(1f),
+                            decorationBox = { inner ->
+                                if (filterQuery.isEmpty()) Text("Filter settings — grain, gamma, blur…", color = Muted55, style = FilmTokens.BodyStyle, maxLines = 1)
+                                inner()
+                            },
+                        )
+                        if (filterQuery.isNotEmpty()) {
+                            Text(
+                                "Clear", color = accent, style = FilmTokens.CaptionStyle,
+                                modifier = Modifier.height(48.dp).clickable { filterQuery = "" }
+                                    .semantics { contentDescription = "Clear settings filter" }
+                                    .padding(start = 12.dp, top = 15.dp, bottom = 15.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
                     // Scrollable stack of category cards.
                     Column(
                         modifier = Modifier
@@ -1442,6 +1620,10 @@ private fun RedevelopSheet(
                     ) {
                         Spacer(Modifier.height(8.dp))
 
+                        val quickQuery = filterQuery.trim().lowercase(Locale.US)
+                        val showQuickCards = (activeCategory == "quick" && quickQuery.isEmpty()) ||
+                            (quickQuery.isNotEmpty() && "quick engine spektra digital exposure compensation ev colour color rotation dynamic range".contains(quickQuery))
+                        if (showQuickCards) {
                         // ---- Engine (cross-mode re-develop toggle) ----
                         RedevelopCard(
                             title = "Engine",
@@ -1588,6 +1770,7 @@ private fun RedevelopSheet(
                             ) { rotationIndex = it.coerceIn(0, 4); autoPreviewRev++ }
                         }
                         Spacer(Modifier.height(10.dp))
+                        }  // quick cards
 
                         if (effectiveMode == EngineMode.SPEKTRAFILM) {
                             // ---- Spektrafilm parity sections (manifest-driven) ----
@@ -1596,7 +1779,11 @@ private fun RedevelopSheet(
                                 ?: selected.paperProfileId ?: ""
                             // Scan-film mode shows the developed film directly (no print
                             // stage), so the paper picker has no effect and is hidden.
-                            if (selected.path == FilmPath.NEGATIVE_PRINT && selected.paperOptions().size > 1 && !scanFilmNow) {
+                            val paperQuery = filterQuery.trim().lowercase(Locale.US)
+                            val paperFilterMatches = paperQuery.isNotEmpty() &&
+                                "print paper stock profile ${Film.paperLabel(paperPidNow).lowercase(Locale.US)}".contains(paperQuery)
+                            if (((activeCategory == "print" && paperQuery.isEmpty()) || paperFilterMatches) &&
+                                selected.path == FilmPath.NEGATIVE_PRINT && selected.paperOptions().size > 1 && !scanFilmNow) {
                                 RedevelopCard(
                                     title = "Print paper",
                                     summary = Film.paperLabel(paperPidNow),
@@ -1615,18 +1802,29 @@ private fun RedevelopSheet(
                                 }
                                 Spacer(Modifier.height(10.dp))
                             }
-                            if (spektraSpecs.isEmpty()) {
+                            if (spektraSpecs.isEmpty() && (filterQuery.isNotBlank() || activeCategory != "quick")) {
                                 Text(
                                     "Spektrafilm settings manifest unavailable in this build — reference defaults will be used.",
                                     color = Muted55, style = FilmTokens.CaptionStyle, maxLines = 2,
                                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
                                 )
-                            } else {
+                            } else if (spektraSpecs.isNotEmpty()) {
+                                val query = filterQuery.trim().lowercase(Locale.US)
+                                val categorySections = when (activeCategory) {
+                                    "capture" -> setOf("camera", "film")
+                                    "print" -> setOf("print")
+                                    "finish" -> setOf("scan", "spectral", "output")
+                                    "advanced" -> setOf("workflow", "advanced")
+                                    else -> emptySet()
+                                }
                                 val visibleSpecs = spektraSpecs.filter { spec ->
-                                    spec.path !in setOf(
+                                    val available = spec.path !in setOf(
                                         "selection.film_stock", "selection.print_paper",
                                         "io.input_color_space", "io.input_cctf_decoding",
                                     ) && (!spec.negativeOnly || selected.path == FilmPath.NEGATIVE_PRINT || scanFilmNow)
+                                    val matches = query.isEmpty() || listOf(spec.label, spec.group, spec.path, spec.tooltip)
+                                        .any { it.lowercase(Locale.US).contains(query) }
+                                    available && matches && (query.isNotEmpty() || spec.section in categorySections)
                                 }
                                 val sectionOrder = listOf("camera", "film", "print", "scan", "spectral", "output", "workflow", "advanced")
                                 val sectionTitles = mapOf(
@@ -1647,10 +1845,10 @@ private fun RedevelopSheet(
                                     RedevelopCard(
                                         title = sectionTitles[section] ?: section,
                                         summary = if (changedCount == 0) "Reference defaults" else "$changedCount changed",
-                                        expanded = openSection == key,
+                                        expanded = query.isNotEmpty() || openSection == key,
                                         hasChanges = changedCount > 0,
                                         accent = accent, reduceMotion = reduceMotion,
-                                        onToggle = { openSection = if (openSection == key) null else key },
+                                        onToggle = { if (query.isEmpty()) openSection = if (openSection == key) null else key },
                                     ) {
                                         val groups = LinkedHashMap<String, MutableList<SpektraSpecUi>>()
                                         for (spec in sectionSpecs) groups.getOrPut(spec.group) { mutableListOf() }.add(spec)
@@ -1661,6 +1859,7 @@ private fun RedevelopSheet(
                                                 values = spektraValues,
                                                 defaults = spektraDefaults,
                                                 accent = accent,
+                                                showAll = query.isNotEmpty(),
                                                 onChange = { path, value ->
                                                     spektraValues[path] = value
                                                     if (path != "workflow.auto_preview") autoPreviewRev++
@@ -1676,9 +1875,23 @@ private fun RedevelopSheet(
                                     }
                                     Spacer(Modifier.height(10.dp))
                                 }
+                                if (query.isNotEmpty() && visibleSpecs.isEmpty()) {
+                                    Text("No settings match “$filterQuery”.", color = Muted55, style = FilmTokens.BodyStyle,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 16.dp))
+                                }
                             }
                         } else {
+                        val digitalQuery = filterQuery.trim().lowercase(Locale.US)
+                        fun digitalMatches(keywords: String): Boolean = digitalQuery.isNotEmpty() &&
+                            digitalQuery.split(Regex("\\s+")).filter { it.isNotBlank() }.all { keywords.contains(it) }
+                        val showFilmCard = (activeCategory == "look" && digitalQuery.isEmpty()) ||
+                            digitalMatches("film halation grain bloom chromatic aberration scatter size highlight tone lut dir couplers color chrome chemistry light texture")
+                        val showPrintCard = (activeCategory == "print" && digitalQuery.isEmpty()) ||
+                            digitalMatches("print paper exposure auto gamma red green blue filtration magenta yellow preflash scan veiling glare")
+                        val showOpticsCard = (activeCategory == "optics" && digitalQuery.isEmpty()) ||
+                            digitalMatches("optics scanner lens blur sharpening unsharp clarity correction")
                         // ---- Film ----
+                        if (showFilmCard) {
                         RedevelopCard(
                             title = "Film",
                             summary = summarize(filmChanges),
@@ -1714,9 +1927,10 @@ private fun RedevelopSheet(
                             RedevelopRangeSlider(grainSize, 0.5f, 3f, 50, { grainSize = it }, accent, Prefs.haptics, "Grain size ${"%.2f".format(grainSize)}")
                         }
                         Spacer(Modifier.height(10.dp))
+                        }
 
                         // ---- Print (negative stocks only; always in Digital Sim, beta.64) ----
-                        if (selected.path == FilmPath.NEGATIVE_PRINT || effectiveMode == EngineMode.DIGITAL_SIM) {
+                        if (showPrintCard && (selected.path == FilmPath.NEGATIVE_PRINT || effectiveMode == EngineMode.DIGITAL_SIM)) {
                             RedevelopCard(
                                 title = "Print",
                                 summary = summarize(printChanges),
@@ -1783,6 +1997,7 @@ private fun RedevelopSheet(
                         }
 
                         // ---- Optics & scanner ----
+                        if (showOpticsCard) {
                         RedevelopCard(
                             title = "Optics & scanner",
                             summary = summarize(opticsChanges),
@@ -1812,6 +2027,11 @@ private fun RedevelopSheet(
                             }
                         }
                         Spacer(Modifier.height(10.dp))
+                        }
+                        if (digitalQuery.isNotEmpty() && !showFilmCard && !showPrintCard && !showOpticsCard && !showQuickCards) {
+                            Text("No settings match “$filterQuery”.", color = Muted55, style = FilmTokens.BodyStyle,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 16.dp))
+                        }
                         }  // legacy Film/Print/Optics cards (Digital mode)
 
                         Spacer(Modifier.height(8.dp))
@@ -1827,21 +2047,35 @@ private fun RedevelopSheet(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(52.dp)
-                                .clickable {
+                                .clickable(enabled = !previewBusy && !isDeveloping) {
                                     CrashReporter.diag(ctx, "sheet: Develop tap")
-                                    applyRedevelop(true)
+                                    applyRedevelop()
                                 }
-                                .background(accent, RoundedCornerShape(50))
+                                .background(accent.copy(alpha = if (previewBusy || isDeveloping) 0.45f else 1f), RoundedCornerShape(50))
                                 .semantics { contentDescription = developDesc },
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(stringResource(R.string.develop), color = Color.Black, style = FilmTokens.BodyStyle,
+                            Text("Develop Full Resolution", color = Color.Black, style = FilmTokens.BodyStyle,
                                 maxLines = 1, softWrap = false)
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RedevelopCategoryChip(label: String, selected: Boolean, accent: Color, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier.height(48.dp).clip(RoundedCornerShape(50))
+            .background(if (selected) accent else Color(0xFF2C2C2E))
+            .clickable(onClick = onClick)
+            .semantics { contentDescription = "$label settings category" }
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = if (selected) Color.Black else Color.White, style = FilmTokens.BodyStyle, maxLines = 1, softWrap = false)
     }
 }
 
@@ -2150,11 +2384,12 @@ private fun SpektraGroup(
     values: MutableMap<String, String>,
     defaults: Map<String, String>,
     accent: Color,
+    showAll: Boolean = false,
     onChange: (String, String) -> Unit,
 ) {
     RedevelopGroupLabel(groupName)
-    val basic = specs.filter { it.tier != "dev" }
-    val dev = specs.filter { it.tier == "dev" }
+    val basic = if (showAll) specs else specs.filter { it.tier != "dev" }
+    val dev = if (showAll) emptyList() else specs.filter { it.tier == "dev" }
     for (spec in basic) {
         SpektraControl(spec, values[spec.path] ?: defaults[spec.path] ?: "", defaults[spec.path], accent, onChange)
     }

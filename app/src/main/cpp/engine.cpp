@@ -206,6 +206,42 @@ float curveInterp1(const std::vector<float>& curves, const UniTab* tab, float xv
   return yv0 + t * (yv1 - yv0);
 }
 
+// Bilinear scene-linear resample used only for interactive previews. Keeping
+// this after DNG decode and before the film pipeline reduces all subsequent
+// spatial/spectral work by scale² while preserving the original aspect ratio.
+void resamplePreview(Image3& img, float scale) {
+  if (!(scale > 0.f) || scale >= 0.999f || img.w < 2 || img.h < 2) return;
+  const int nw = std::max(1, (int)std::lround(img.w * scale));
+  const int nh = std::max(1, (int)std::lround(img.h * scale));
+  if (nw == img.w && nh == img.h) return;
+  Image3 src = img;
+  img = Image3(nw, nh);
+  const float sxScale = (float)src.w / (float)nw;
+  const float syScale = (float)src.h / (float)nh;
+  parallelBlocks(nh, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y) {
+      const float sy = std::clamp((y + 0.5f) * syScale - 0.5f, 0.f, (float)src.h - 1.f);
+      const int y0i = (int)std::floor(sy), y1i = std::min(y0i + 1, src.h - 1);
+      const float fy = sy - y0i;
+      for (int x = 0; x < nw; ++x) {
+        const float sx = std::clamp((x + 0.5f) * sxScale - 0.5f, 0.f, (float)src.w - 1.f);
+        const int x0i = (int)std::floor(sx), x1i = std::min(x0i + 1, src.w - 1);
+        const float fx = sx - x0i;
+        const size_t i00 = ((size_t)y0i * src.w + x0i) * 3;
+        const size_t i10 = ((size_t)y0i * src.w + x1i) * 3;
+        const size_t i01 = ((size_t)y1i * src.w + x0i) * 3;
+        const size_t i11 = ((size_t)y1i * src.w + x1i) * 3;
+        const size_t o = ((size_t)y * nw + x) * 3;
+        for (int c = 0; c < 3; ++c) {
+          const float top = src.px[i00 + c] + (src.px[i10 + c] - src.px[i00 + c]) * fx;
+          const float bot = src.px[i01 + c] + (src.px[i11 + c] - src.px[i01 + c]) * fx;
+          img.px[o + c] = top + (bot - top) * fy;
+        }
+      }
+    }
+  });
+}
+
 void boostHighlights(Image3& img, float boostEv, float boostRange, float protectEv, float amountScale = 1.f) {
   if (boostEv <= 0.f || amountScale <= 0.f) return;
   float maxRaw = 0.f;
@@ -1905,6 +1941,10 @@ int developFilm(const std::string& dngPath, const std::string& outPath,
   progress(0.10f);
   Image3 img(lin.w, lin.h);
   img.px = std::move(lin.rgb);
+  if (prm.resolutionScale < 0.999f) {
+    resamplePreview(img, std::clamp(prm.resolutionScale, 0.1f, 1.0f));
+    if (dbg) std::fprintf(stderr, "[fc] preview scale %.3f -> %dx%d\n", prm.resolutionScale, img.w, img.h);
+  }
 
   // Lateral chromatic aberration (lens-space, applied to scene-linear before film):
   // R/B sampled radially displaced vs G, displacement grows with r^2 from centre.

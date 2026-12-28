@@ -110,6 +110,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         // Re-develop updates the current photo in place through this URI; capture
         // jobs and legacy records leave it blank and insert a new photo.
         val targetUri = inputData.getString(KEY_TARGET_URI)?.takeIf { it.isNotBlank() }
+        val progressUri = inputData.getString(KEY_PROGRESS_URI)?.takeIf { it.isNotBlank() }
         val engineMode = com.filmcamera.engine.EngineMode.entries
             .getOrElse(inputData.getInt(KEY_ENGINE_MODE, 0).coerceIn(0, com.filmcamera.engine.EngineMode.entries.lastIndex)) { com.filmcamera.engine.EngineMode.SPEKTRAFILM }
         val drMode = inputData.getInt(KEY_DR_MODE, 0)
@@ -312,7 +313,10 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 // (re-develop reads .json, the decoder reads .lsm, debugJson is
                 // deleted post-success as before) and are never copied out.
                 val exportNotes = mutableListOf<String>()
-                if (exportDng) {
+                // Re-develop always reads the original kept RAW. Never export it
+                // again: doing so created another full-size DNG for every preview /
+                // Develop pass and could fill device storage with identical RAWs.
+                if (exportDng && !isRedevelop) {
                     val jobs = listOf(
                         dng to "$base.dng",
                     )
@@ -341,6 +345,40 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 // (Previously the map was written even when !keepDng deleted the file below,
                 // leaving a dangling path that enabled Re-develop on un-developable photos.)
                 if (effectiveKeep) Prefs.putDngForUri(applicationContext, uri.toString(), dngPath)
+                // Save this job's exact settings on the NEW photo. Never copy a
+                // later source state: queued develops may use different values.
+                if (isRedevelop && targetUri == null) {
+                    Prefs.saveRedevelopState(
+                        applicationContext, uri.toString(),
+                        Prefs.RedevelopState(
+                            filmProfileId = filmId,
+                            ev = filmEv - Exposure.DEFAULT_DEVELOP_EV,
+                            gamut = gamutInt,
+                            rotationIndex = when (rotationCw) {
+                                0 -> 1; 90 -> 2; 180 -> 3; 270 -> 4; else -> 0
+                            },
+                            paperProfileId = paperProfileId,
+                            halationScale = halationScale, grainScale = grainScale,
+                            bloomScale = bloomScale, caScale = caScale,
+                            printExposureCompensationEv = printExposureCompensationEv,
+                            autoPrintExposure = autoPrintExposure, scatterScale = scatterScale,
+                            halationSize = halationSize, boostScale = boostScale,
+                            grainSize = grainSize, dirAmount = dirAmount, dirSpread = dirSpread,
+                            unsharpScale = unsharpScale, claritySteps = claritySteps,
+                            bwCorrection = bwCorrection,
+                            printGamma = printGamma, printGammaR = printGammaR,
+                            printGammaG = printGammaG, printGammaB = printGammaB,
+                            lensBlurUm = lensBlurUm, scannerBlurUm = scannerBlurUm,
+                            viewGlare = viewGlare,
+                            preflashExposure = preflashExposure, preflashM = preflashM, preflashY = preflashY,
+                            filtrationM = filtrationM, filtrationY = filtrationY,
+                            diffusionStrength = diffusionStrength, diffusionFamily = diffusionFamily,
+                            diffusionSize = diffusionSize, diffusionWarmth = diffusionWarmth,
+                            starFilterType = starFilterType, engineMode = engineMode.name,
+                            drMode = drMode, spektraOverrides = spektraOverrides,
+                        ),
+                    )
+                }
                 runCatching { Prefs.removeFailedJob(applicationContext, jobKey) }
                 tmpRgb.delete()
                 debugJson.delete()
@@ -451,6 +489,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         const val KEY_SPEKTRA_OVERRIDES = "spektra_overrides"
         const val KEY_PAPER_PROFILE = "paper_profile"
         const val KEY_TARGET_URI = "target_uri"
+        const val KEY_PROGRESS_URI = "progress_uri"
         const val KEY_JOB_KEY = "job_key"
         const val KEY_EXPORT_INFO = "export_info"
         const val NOTIFICATION_ID = 1001
@@ -475,7 +514,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 ?.removePrefix("frame:")
                 ?.toIntOrNull()
 
-        fun enqueue(context: Context, dng: File, film: Film, frame: Int, gamut: Int, keepDng: Boolean, queueCount: Int = 1, appliedBiasEv: Float = Exposure.AE_BIAS_EV, exportDng: Boolean = false, filmEv: Float = 0f, rotationCw: Int = -1, isRedevelop: Boolean = false, sceneEv: Float = 0f, halationScale: Float = -1f, grainScale: Float = -1f, bloomScale: Float = -1f, caScale: Float = 0f, printExposureCompensationEv: Float = 0f, autoPrintExposure: Boolean = true, scatterScale: Float = -1f, halationSize: Float = 1f, boostScale: Float = 1f, grainSize: Float = -1f, dirAmount: Float = 1f, dirSpread: Float = 1f, unsharpScale: Float = 1f, bwCorrection: Boolean = true, printGamma: Float = -1f, printGammaR: Float = -1f, printGammaG: Float = -1f, printGammaB: Float = -1f, lensBlurUm: Float = 0f, scannerBlurUm: Float = -1f, scannerWhiteCorrection: Boolean = false, scannerBlackCorrection: Boolean = false, scannerWhiteLevel: Float = 0.98f, scannerBlackLevel: Float = 0.01f, densityCurveGamma: Float = 1f, glarePercent: Float = 0.03f, glareRoughness: Float = 0.7f, glareBlur: Float = 0.5f, viewGlare: Float = -1f, preflashExposure: Float = 0f, preflashM: Float = 0f, preflashY: Float = 0f, filtrationM: Float = 0f, filtrationY: Float = 0f, diffusionStrength: Float = 0f, diffusionFamily: Int = 0, diffusionSize: Float = 1f, diffusionWarmth: Float = 0f, starFilterType: Int = DEFAULT_STAR_FILTER_TYPE, paperProfileId: String = "", targetUri: String? = null, engineMode: Int = 0, drMode: Int = 0, drGainEv: Float = 0f, wbShiftR: Float = 1f, wbShiftB: Float = 1f, claritySteps: Float = 0f, spektraOverrides: String = "") {
+        fun enqueue(context: Context, dng: File, film: Film, frame: Int, gamut: Int, keepDng: Boolean, queueCount: Int = 1, appliedBiasEv: Float = Exposure.AE_BIAS_EV, exportDng: Boolean = false, filmEv: Float = 0f, rotationCw: Int = -1, isRedevelop: Boolean = false, sceneEv: Float = 0f, halationScale: Float = -1f, grainScale: Float = -1f, bloomScale: Float = -1f, caScale: Float = 0f, printExposureCompensationEv: Float = 0f, autoPrintExposure: Boolean = true, scatterScale: Float = -1f, halationSize: Float = 1f, boostScale: Float = 1f, grainSize: Float = -1f, dirAmount: Float = 1f, dirSpread: Float = 1f, unsharpScale: Float = 1f, bwCorrection: Boolean = true, printGamma: Float = -1f, printGammaR: Float = -1f, printGammaG: Float = -1f, printGammaB: Float = -1f, lensBlurUm: Float = 0f, scannerBlurUm: Float = -1f, scannerWhiteCorrection: Boolean = false, scannerBlackCorrection: Boolean = false, scannerWhiteLevel: Float = 0.98f, scannerBlackLevel: Float = 0.01f, densityCurveGamma: Float = 1f, glarePercent: Float = 0.03f, glareRoughness: Float = 0.7f, glareBlur: Float = 0.5f, viewGlare: Float = -1f, preflashExposure: Float = 0f, preflashM: Float = 0f, preflashY: Float = 0f, filtrationM: Float = 0f, filtrationY: Float = 0f, diffusionStrength: Float = 0f, diffusionFamily: Int = 0, diffusionSize: Float = 1f, diffusionWarmth: Float = 0f, starFilterType: Int = DEFAULT_STAR_FILTER_TYPE, paperProfileId: String = "", targetUri: String? = null, engineMode: Int = 0, drMode: Int = 0, drGainEv: Float = 0f, wbShiftR: Float = 1f, wbShiftB: Float = 1f, claritySteps: Float = 0f, spektraOverrides: String = "", progressUri: String? = null) {
             // Per-film halation default; sentinel -1 = film default, resolved
             // mode-aware (post-beta.83 local): Physics uses
             // film.halationScaleDefault (Gold 200 = 3.0, owner autoshot
@@ -572,6 +611,7 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 KEY_STAR_FILTER_TYPE to starFilterType.coerceIn(0, 3),
                 KEY_PAPER_PROFILE to paperProfileId,
                 KEY_TARGET_URI to (targetUri ?: ""),
+                KEY_PROGRESS_URI to (progressUri ?: ""),
                 KEY_JOB_KEY to jobKey,
             )
             val req = OneTimeWorkRequestBuilder<DevelopWorker>()
@@ -582,7 +622,8 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 .addTag(frameTag(frame))
                 .apply {
                     if (isRedevelop) addTag(TAG_REDEVELOP)
-                    if (isRedevelop && !targetUri.isNullOrBlank()) addTag(TAG_TARGET_PREFIX + targetUri)
+                    val trackedUri = progressUri?.takeIf { it.isNotBlank() } ?: targetUri
+                    if (isRedevelop && !trackedUri.isNullOrBlank()) addTag(TAG_TARGET_PREFIX + trackedUri)
                 }
                 .build()
             // Independent request (NOT a unique-work chain): execution is serialised by

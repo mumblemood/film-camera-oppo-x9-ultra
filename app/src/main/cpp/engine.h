@@ -90,6 +90,9 @@ struct EngineParams {
   /** Use the native Spektrafilm parity runtime for Mode A when spectral
    *  assets are present in the pack (JNI sets this for engineMode 0). */
   bool useSpektraParity = false;
+  /** Linear-resolution multiplier for cache-only interactive previews.
+   *  Production develops use 1; the viewer uses 0.6 to reduce native work. */
+  float resolutionScale = 1.0f;
 };
 
 // Returns 0 ok; -1 pack missing/corrupt; -2 bad args; -4 DNG develop failed; -5 IO failed.
