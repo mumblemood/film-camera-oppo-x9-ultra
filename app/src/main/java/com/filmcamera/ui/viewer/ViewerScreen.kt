@@ -1867,7 +1867,7 @@ private fun RedevelopSheet(
                                                 values = spektraValues,
                                                 defaults = spektraDefaults,
                                                 accent = accent,
-                                                showAll = query.isNotEmpty(),
+                                                 showAll = true,
                                                 onChange = { path, value ->
                                                     spektraValues[path] = value
                                                     if (path != "workflow.auto_preview") autoPreviewRev++
@@ -2320,8 +2320,8 @@ private fun loadSpektraManifestSpecs(context: android.content.Context): List<Spe
                 SpektraSpecUi(
                     path = o.optString("path"),
                     section = o.optString("section"),
-                    group = o.optString("group"),
-                    label = o.optString("label"),
+                    group = o.optString("group").replaceFirstChar { if (it.isLowerCase()) it.uppercaseChar() else it },
+                    label = o.optString("label").replaceFirstChar { if (it.isLowerCase()) it.uppercaseChar() else it },
                     tooltip = o.optString("tooltip"),
                     tier = o.optString("tier", "basic"),
                     kind = o.optString("kind"),
@@ -2455,7 +2455,7 @@ private fun SpektraControl(
                                 color = if (selectedNow) Color.White else Muted55,
                                 maxLines = 1, softWrap = false, modifier = Modifier.weight(1f),
                             )
-                            if (selectedNow) Text("✓", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false)
+                            if (selectedNow) Text("““", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -2561,7 +2561,7 @@ private fun SpektraNumericControl(
             )
         }
         Text(
-            "−", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
+            "−’", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
             modifier = Modifier
                 .clickable { onChange(format(cur - st)) }
                 .padding(horizontal = 10.dp, vertical = 8.dp)
