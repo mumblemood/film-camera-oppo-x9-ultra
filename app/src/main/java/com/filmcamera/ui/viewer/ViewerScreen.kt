@@ -11,6 +11,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.filmcamera.diagnostics.CrashReporter
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.unit.sp
 import androidx.compose.animation.core.animateFloatAsState
@@ -23,6 +24,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Arrangement
@@ -73,6 +77,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -1022,6 +1027,7 @@ private fun RedevelopSheet(
     var previewPan by remember(photoKey) { mutableStateOf(Offset.Zero) }
     var previewBoxW by remember(photoKey) { mutableIntStateOf(1) }
     var previewBoxH by remember(photoKey) { mutableIntStateOf(1) }
+    var previewHeightFraction by remember { mutableStateOf(0.36f) }
     fun clampPreviewPan(zoom: Float, pan: Offset): Offset {
         val bw = previewBoxW.coerceAtLeast(1).toFloat()
         val bh = previewBoxH.coerceAtLeast(1).toFloat()
@@ -1410,6 +1416,7 @@ private fun RedevelopSheet(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val ctx = LocalContext.current
         val sheetMaxHeight = maxHeight  // preview zone sizing (not readable inside nested scopes)
+        val sheetHeightPx = with(LocalDensity.current) { (maxHeight * 0.94f).toPx() }
         // Scrim is a sibling *behind* the sheet, not a clickable parent: taps on
         // the scrollable sheet (the controls, the Develop button) can never fall
         // through to it and silently dismiss the sheet.
@@ -1439,7 +1446,7 @@ private fun RedevelopSheet(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(sheetMaxHeight * 0.36f)
+                        .height(sheetMaxHeight * previewHeightFraction)
                         .background(Color.Black)
                         .clipToBounds()
                         .onSizeChanged { previewBoxW = it.width; previewBoxH = it.height }
@@ -1475,6 +1482,29 @@ private fun RedevelopSheet(
                         )
                     } else {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { }
+                    }
+                    // Draggable handle: swipe up/down to grow/shrink the preview zone.
+                    val handleHaptic = LocalHapticFeedback.current
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(18.dp)
+                            .draggable(
+                                orientation = Orientation.Vertical,
+                                state = rememberDraggableState { delta ->
+                                    previewHeightFraction = (previewHeightFraction + delta / sheetHeightPx)
+                                        .coerceIn(0.15f, 0.60f)
+                                },
+                            )
+                            .semantics { contentDescription = "Resize preview. Swipe up to enlarge, down to shrink." },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 44.dp, height = 4.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.White.copy(alpha = 0.35f)),
+                        )
                     }
                     // Minimal top-right controls only — no blocking title/caption pill.
                     Row(
