@@ -1387,10 +1387,21 @@ private fun RedevelopSheet(
                     )
                 }
                 val tweaks = currentTweaks()
+                val previewOverrides = tweaks.spektraOverrides + """
+                    camera.lens_blur_um=0
+                    film_render.dir_couplers.diffusion_size_um=0
+                    film_render.grain.active=0
+                    film_render.grain.particle_area_um2=0
+                    film_render.grain.blur=0
+                    print_render.glare.blur=0
+                    scanner.lens_blur=0
+                    scanner.unsharp_mask=0,0
+                """.trimIndent()
+                val previewTweaks = tweaks.copy(spektraOverrides = previewOverrides)
                 previewEngine.develop(
                     DevelopRequest(
                         dngFile = File(sourceDng),
-                        params = tweaks.toEngineParams(selected, ev, gamutIndex, rotationCw, drGain, previewScale = 0.60f),
+                        params = previewTweaks.toEngineParams(selected, ev, gamutIndex, rotationCw, drGain, previewScale = 0.18f),
                         appliedAeBiasEv = bias,
                         sceneEvCompensationEv = sceneEv,
                         outputFile = out,
