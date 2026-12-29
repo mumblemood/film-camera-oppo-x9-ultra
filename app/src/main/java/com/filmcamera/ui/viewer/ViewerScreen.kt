@@ -171,6 +171,7 @@ private fun decodeSampled(context: android.content.Context, uri: Uri, maxPx: Int
 private data class PhotoMeta(
     val film: String?,
     val engine: String?,
+    val engineMode: String?,
     val packHash: String?,
     val dateMs: Long?,
     val width: Int,
@@ -179,7 +180,7 @@ private data class PhotoMeta(
 )
 
 private fun parseMeta(context: android.content.Context, uri: Uri): PhotoMeta {
-    var film: String? = null; var engine: String? = null; var hash: String? = null
+    var film: String? = null; var engine: String? = null; var engineMode: String? = null; var hash: String? = null
     var dateMs: Long? = null; var w = 0; var h = 0; var size = 0L
     runCatching {
         context.contentResolver.openInputStream(uri)?.use { input ->
@@ -188,6 +189,7 @@ private fun parseMeta(context: android.content.Context, uri: Uri): PhotoMeta {
             val parts = desc?.split(Regex("[·?|]"))?.map { it.trim() } ?: emptyList()
             film = parseFilmLabel(desc)
             engine = parts.getOrNull(2)?.takeIf { it.isNotEmpty() }
+            engineMode = parts.getOrNull(4)?.takeIf { it.isNotEmpty() }
             hash = parts.getOrNull(3)?.removePrefix("pack")?.trim()
             val dt = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL)
                 ?: exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME)
@@ -200,7 +202,7 @@ private fun parseMeta(context: android.content.Context, uri: Uri): PhotoMeta {
         w = opts.outWidth; h = opts.outHeight
         context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { size = it.length }
     }
-    return PhotoMeta(film, engine, hash, dateMs, w, h, size)
+    return PhotoMeta(film, engine, engineMode, hash, dateMs, w, h, size)
 }
 
 /**
@@ -525,6 +527,10 @@ fun ViewerScreen(
             photoUri = currentUri,
             refreshKey = refreshKey,
             initialFilm = Film.fromLabel(currentMeta?.film),
+            initialEngineMode = when (currentMeta?.engineMode) {
+                "Digital" -> EngineMode.DIGITAL_SIM
+                else -> EngineMode.SPEKTRAFILM
+            },
             isDeveloping = developRequested || redevelopProgress[currentUri.toString()] != null,
             onDismiss = { showRedevelop = false },
             onDevelop = { film, ev, gamutInt, rotationCw, tweaks ->
@@ -996,6 +1002,7 @@ private fun RedevelopSheet(
     photoUri: android.net.Uri?,
     refreshKey: Int,
     initialFilm: Film? = null,
+    initialEngineMode: EngineMode = EngineMode.SPEKTRAFILM,
     isDeveloping: Boolean = false,
     onDismiss: () -> Unit,
     onDevelop: (Film, Float, Int, Int, RedevelopTweaks) -> Unit,
@@ -1051,7 +1058,7 @@ private fun RedevelopSheet(
     // same DNG; both engines develop from RAW). Initial = photo's saved mode,
     // else current Prefs mode. Sheet-local choice (saved per photo on Develop).
     var effectiveMode by remember(photoKey) {
-        mutableStateOf(if (saved != null) savedMode else Prefs.engineMode)
+        mutableStateOf(if (saved != null) savedMode else initialEngineMode)
     }
     val modeMismatch = saved != null && savedMode != effectiveMode
     val simDefsInit = DigitalSimDefaults.forFilm(selected)
@@ -1467,19 +1474,14 @@ private fun RedevelopSheet(
                             },
                         )
                     } else {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("Loading preview…", color = Muted55, style = FilmTokens.CaptionStyle, maxLines = 1, softWrap = false)
-                        }
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { }
                     }
+                    // Minimal top-right controls only — no blocking title/caption pill.
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(top = topSystemInset()).padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.End,
                     ) {
-                        Column(modifier = Modifier.glass(RoundedCornerShape(50)).padding(horizontal = 12.dp, vertical = 8.dp)) {
-                            Text("Develop", color = Color.White, style = FilmTokens.BodyStyle, maxLines = 1)
-                            if (autoPreviewOn) Text("60% preview · pinch to zoom", color = Muted55, style = FilmTokens.CaptionStyle, maxLines = 1)
-                        }
-                        Spacer(Modifier.weight(1f))
                         if (previewZoom > 1.01f) {
                             Text(
                                 "Reset", color = Color.White, style = FilmTokens.CaptionStyle,
