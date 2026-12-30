@@ -3,6 +3,8 @@ package com.filmcamera.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.filmcamera.domain.Exposure
+import com.filmcamera.engine.DEFAULT_STAR_FILTER_TYPE
+import com.filmcamera.engine.DEFAULT_VIEW_GLARE
 import org.json.JSONObject
 import java.io.File
 
@@ -32,12 +34,27 @@ object Prefs {
         var gamut: Int  // 0=sRGB, 1=Display P3
             get() = runCatching { sp.getInt("gamut", 0) }.getOrDefault(0).coerceIn(0, 1)
             set(v) = sp.edit().putInt("gamut", v.coerceIn(0, 1)).apply()
+        // Dual-engine mode (beta.61), session-independent: never cleared by clearSessionState.
+        var engineMode: com.filmcamera.engine.EngineMode
+            get() = runCatching {
+                com.filmcamera.engine.EngineMode.valueOf(sp.getString("engine_mode", "SPEKTRAFILM") ?: "SPEKTRAFILM")
+            }.getOrDefault(com.filmcamera.engine.EngineMode.SPEKTRAFILM)
+            set(v) = sp.edit().putString("engine_mode", v.name).apply()
+        // Fuji DR mode (beta.82 T2; Digital capture+develop): 0=DR100/off, 200, 400, -1=DR Auto.
+        var drMode: Int
+            get() = runCatching { sp.getInt("dr_mode", 0) }.getOrDefault(0)
+            set(v) = sp.edit().putInt("dr_mode", v).apply()
         var haptics: Boolean
             get() = runCatching { sp.getBoolean("haptics", true) }.getOrDefault(true)
             set(v) = sp.edit().putBoolean("haptics", v).apply()
         var exportDng: Boolean
             get() = runCatching { sp.getBoolean("export_dng", false) }.getOrDefault(false)
             set(v) = sp.edit().putBoolean("export_dng", v).apply()
+        // HDR bracket capture (post-beta.85 local): 3-frame -2/0/+2 EV burst
+        // merged to one DNG before develop. Off (default) = single frame.
+        var hdrBracket: Boolean
+            get() = runCatching { sp.getBoolean("hdr_bracket", false) }.getOrDefault(false)
+            set(v) = sp.edit().putBoolean("hdr_bracket", v).apply()
         var grid: String
             get() = runCatching { sp.getString("grid", "OFF") }.getOrNull() ?: "OFF"
             set(v) = sp.edit().putString("grid", v).apply()
@@ -93,12 +110,21 @@ object Prefs {
     var gamut: Int
         get() = prefsCached.gamut
         set(v) { prefsCached.gamut = v }
+    var engineMode: com.filmcamera.engine.EngineMode
+        get() = prefsCached.engineMode
+        set(v) { prefsCached.engineMode = v }
+    var drMode: Int
+        get() = prefsCached.drMode
+        set(v) { prefsCached.drMode = v }
     var haptics: Boolean
         get() = prefsCached.haptics
         set(v) { prefsCached.haptics = v }
     var exportDng: Boolean
         get() = prefsCached.exportDng
         set(v) { prefsCached.exportDng = v }
+    var hdrBracket: Boolean
+        get() = prefsCached.hdrBracket
+        set(v) { prefsCached.hdrBracket = v }
     var grid: String
         get() = prefsCached.grid
         set(v) { prefsCached.grid = v }
@@ -251,14 +277,15 @@ object Prefs {
         val dirAmount: Float = 1f,
         val dirSpread: Float = 1f,
         val unsharpScale: Float = 1f,
+        val claritySteps: Float = 0f,
         val bwCorrection: Boolean = true,
         val printGamma: Float = 1f,
         val printGammaR: Float = 1f,
         val printGammaG: Float = 1f,
         val printGammaB: Float = 1f,
         val lensBlurUm: Float = 0f,
-        val scannerBlurUm: Float = 0f,
-        val viewGlare: Float = 0f,
+        val scannerBlurUm: Float = 6f,
+        val viewGlare: Float = DEFAULT_VIEW_GLARE,
         val preflashExposure: Float = 0f,
         val preflashM: Float = 0f,
         val preflashY: Float = 0f,
@@ -268,8 +295,172 @@ object Prefs {
         val diffusionFamily: Int = 0,
         val diffusionSize: Float = 1f,
         val diffusionWarmth: Float = 0f,
+        val starFilterType: Int = DEFAULT_STAR_FILTER_TYPE,
         val paperProfileId: String = "",
+        /** MediaStore photo to overwrite in place (blank = legacy/new photo). */
+        val targetUri: String = "",
+        val png16: Boolean = false,
+        /** Dual-engine mode name (beta.61; legacy records default SPEKTRAFILM). */
+        val engineMode: String = "SPEKTRAFILM",
+        /** Spektrafilm parity overrides ("path=value" diff lines; "" = reference defaults). */
+        val spektraOverrides: String = "",
     )
+
+    /** Saved re-develop sheet state for one photo (so re-opening shows what produced it). */
+    data class RedevelopState(
+        val filmProfileId: String = "",
+        val ev: Float = 0f,
+        val gamut: Int = 0,
+        val rotationIndex: Int = 0,
+        val paperProfileId: String = "",
+        val halationScale: Float = 1f,
+        val grainScale: Float = 1f,
+        val bloomScale: Float = 0f,
+        val caScale: Float = 0f,
+        val printExposureCompensationEv: Float = 0f,
+        val autoPrintExposure: Boolean = true,
+        val scatterScale: Float = 1f,
+        val halationSize: Float = 1f,
+        val boostScale: Float = 1f,
+        val grainSize: Float = 1f,
+        val dirAmount: Float = 1f,
+        val dirSpread: Float = 1f,
+        val unsharpScale: Float = 1f,
+        val claritySteps: Float = 0f,
+        val bwCorrection: Boolean = true,
+        val printGamma: Float = 1f,
+        val printGammaR: Float = 1f,
+        val printGammaG: Float = 1f,
+        val printGammaB: Float = 1f,
+        val lensBlurUm: Float = 0f,
+        val scannerBlurUm: Float = 6f,
+        val viewGlare: Float = DEFAULT_VIEW_GLARE,
+        val preflashExposure: Float = 0f,
+        val preflashM: Float = 0f,
+        val preflashY: Float = 0f,
+        val filtrationM: Float = 0f,
+        val filtrationY: Float = 0f,
+        val diffusionStrength: Float = 0f,
+        val diffusionFamily: Int = 0,
+        val diffusionSize: Float = 1f,
+        val diffusionWarmth: Float = 0f,
+        val starFilterType: Int = DEFAULT_STAR_FILTER_TYPE,
+        /** Dual-engine mode name the photo was developed in (beta.61; legacy = SPEKTRAFILM). */
+        val engineMode: String = "SPEKTRAFILM",
+        /** Fuji DR mode chosen for this photo (beta.82 T2): 0/200/400/-1 auto. */
+        val drMode: Int = 0,
+        /** Spektrafilm parity overrides ("path=value" diff lines; "" = reference defaults). */
+        val spektraOverrides: String = "",
+    )
+
+    private const val REDEVELOP_STATE_PREFIX = "redevelop_state:"
+    private const val COPIED_LOOK_KEY = "copied_look"
+
+    private fun encodeRedevelopState(s: RedevelopState): JSONObject = JSONObject().apply {
+        put("filmProfileId", s.filmProfileId)
+        put("ev", s.ev.toDouble()); put("gamut", s.gamut); put("rotationIndex", s.rotationIndex)
+        put("paperProfileId", s.paperProfileId)
+        put("halationScale", s.halationScale.toDouble()); put("grainScale", s.grainScale.toDouble())
+        put("bloomScale", s.bloomScale.toDouble()); put("caScale", s.caScale.toDouble())
+        put("printExposureCompensationEv", s.printExposureCompensationEv.toDouble())
+        put("autoPrintExposure", s.autoPrintExposure)
+        put("scatterScale", s.scatterScale.toDouble()); put("halationSize", s.halationSize.toDouble())
+        put("boostScale", s.boostScale.toDouble()); put("grainSize", s.grainSize.toDouble())
+        put("dirAmount", s.dirAmount.toDouble()); put("dirSpread", s.dirSpread.toDouble())
+        put("unsharpScale", s.unsharpScale.toDouble()); put("bwCorrection", s.bwCorrection)
+        put("printGamma", s.printGamma.toDouble()); put("printGammaR", s.printGammaR.toDouble())
+        put("printGammaG", s.printGammaG.toDouble()); put("printGammaB", s.printGammaB.toDouble())
+        put("lensBlurUm", s.lensBlurUm.toDouble()); put("scannerBlurUm", s.scannerBlurUm.toDouble())
+        put("viewGlare", s.viewGlare.toDouble()); put("preflashExposure", s.preflashExposure.toDouble())
+        put("preflashM", s.preflashM.toDouble()); put("preflashY", s.preflashY.toDouble())
+        put("filtrationM", s.filtrationM.toDouble()); put("filtrationY", s.filtrationY.toDouble())
+        put("diffusionStrength", s.diffusionStrength.toDouble()); put("diffusionFamily", s.diffusionFamily)
+        put("diffusionSize", s.diffusionSize.toDouble()); put("diffusionWarmth", s.diffusionWarmth.toDouble())
+        put("starFilterType", s.starFilterType.coerceIn(0, 3))
+        put("engineMode", s.engineMode)
+        put("drMode", s.drMode)
+        put("claritySteps", s.claritySteps.toDouble())
+        put("spektraOverrides", s.spektraOverrides)
+    }
+
+    private fun decodeRedevelopState(o: JSONObject): RedevelopState = RedevelopState(
+        filmProfileId = o.optString("filmProfileId", ""),
+        ev = o.optDouble("ev", 0.0).toFloat(),
+        gamut = o.optInt("gamut", 0).coerceIn(0, 1),
+        rotationIndex = o.optInt("rotationIndex", 0).coerceIn(0, 4),
+        paperProfileId = o.optString("paperProfileId", ""),
+        halationScale = o.optDouble("halationScale", 1.0).toFloat(),
+        grainScale = o.optDouble("grainScale", 0.5).toFloat(),
+        bloomScale = o.optDouble("bloomScale", 0.0).toFloat(),
+        caScale = o.optDouble("caScale", 0.0).toFloat(),
+        printExposureCompensationEv = o.optDouble("printExposureCompensationEv", 0.0).toFloat(),
+        autoPrintExposure = o.optBoolean("autoPrintExposure", true),
+        scatterScale = o.optDouble("scatterScale", 1.0).toFloat(),
+        halationSize = o.optDouble("halationSize", 1.0).toFloat(),
+        boostScale = o.optDouble("boostScale", 1.0).toFloat(),
+        grainSize = o.optDouble("grainSize", 1.0).toFloat(),
+        dirAmount = o.optDouble("dirAmount", 1.0).toFloat(),
+        dirSpread = o.optDouble("dirSpread", 1.0).toFloat(),
+        unsharpScale = o.optDouble("unsharpScale", 1.0).toFloat(),
+        bwCorrection = o.optBoolean("bwCorrection", true),
+        printGamma = o.optDouble("printGamma", 1.0).toFloat(),
+        printGammaR = o.optDouble("printGammaR", 1.0).toFloat(),
+        printGammaG = o.optDouble("printGammaG", 1.0).toFloat(),
+        printGammaB = o.optDouble("printGammaB", 1.0).toFloat(),
+        lensBlurUm = o.optDouble("lensBlurUm", 0.0).toFloat(),
+        scannerBlurUm = o.optDouble("scannerBlurUm", 6.0).toFloat(),
+        viewGlare = o.optDouble("viewGlare", DEFAULT_VIEW_GLARE.toDouble()).toFloat(),
+        preflashExposure = o.optDouble("preflashExposure", 0.0).toFloat(),
+        preflashM = o.optDouble("preflashM", 0.0).toFloat(),
+        preflashY = o.optDouble("preflashY", 0.0).toFloat(),
+        filtrationM = o.optDouble("filtrationM", 0.0).toFloat(),
+        filtrationY = o.optDouble("filtrationY", 0.0).toFloat(),
+        diffusionStrength = o.optDouble("diffusionStrength", 0.0).toFloat(),
+        diffusionFamily = o.optInt("diffusionFamily", 0),
+        diffusionSize = o.optDouble("diffusionSize", 1.0).toFloat(),
+        diffusionWarmth = o.optDouble("diffusionWarmth", 0.0).toFloat(),
+        // Legacy saved states predate the star filter: default to the new
+        // automatic look (8-point) unless an explicit choice was saved.
+        starFilterType = o.optInt("starFilterType", DEFAULT_STAR_FILTER_TYPE).coerceIn(0, 3),
+        engineMode = o.optString("engineMode", "SPEKTRAFILM"),
+        drMode = o.optInt("drMode", 0),
+        claritySteps = if (o.has("claritySteps")) o.optDouble("claritySteps", 0.0).toFloat()
+            else (o.optDouble("unsharpScale", 1.0).toFloat() - 1f) * 5f,
+        spektraOverrides = o.optString("spektraOverrides", ""),
+    )
+
+    @Synchronized
+    fun saveRedevelopState(context: Context, photoUri: String, s: RedevelopState) {
+        prefs(context).edit().putString(REDEVELOP_STATE_PREFIX + photoUri, encodeRedevelopState(s).toString()).commit()
+    }
+
+    @Synchronized
+    fun redevelopState(context: Context, photoUri: String): RedevelopState? {
+        val raw = runCatching { prefs(context).getString(REDEVELOP_STATE_PREFIX + photoUri, null) }.getOrNull()
+            ?: return null
+        val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        return decodeRedevelopState(o)
+    }
+
+    /** One-slot "Copy look" clipboard, persisted across app restarts. */
+    @Synchronized
+    fun saveCopiedLook(context: Context, s: RedevelopState) {
+        prefs(context).edit().putString(COPIED_LOOK_KEY, encodeRedevelopState(s).toString()).commit()
+    }
+
+    @Synchronized
+    fun copiedLook(context: Context): RedevelopState? {
+        val raw = runCatching { prefs(context).getString(COPIED_LOOK_KEY, null) }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: return null
+        val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val state = decodeRedevelopState(o)
+        return state.takeIf { it.filmProfileId.isNotBlank() }
+    }
+
+    @Synchronized
+    fun removeRedevelopState(context: Context, photoUri: String) {
+        prefs(context).edit().remove(REDEVELOP_STATE_PREFIX + photoUri).apply()
+    }
 
     private const val FAILED_KEY = "failed_jobs"
 
@@ -295,7 +486,7 @@ object Prefs {
                 isRedevelop = o.optBoolean("isRedevelop", false),
                 sceneEv = o.optDouble("sceneEv", 0.0).toFloat(),
                 halationScale = o.optDouble("halationScale", 1.0).toFloat(),
-                grainScale = o.optDouble("grainScale", 1.0).toFloat(),
+                grainScale = o.optDouble("grainScale", 0.5).toFloat(),
                 bloomScale = o.optDouble("bloomScale", 0.0).toFloat(),
                 caScale = o.optDouble("caScale", 0.0).toFloat(),
                 printExposureCompensationEv = o.optDouble("printExposureCompensationEv", 0.0).toFloat(),
@@ -307,14 +498,15 @@ object Prefs {
                 dirAmount = o.optDouble("dirAmount", 1.0).toFloat(),
                 dirSpread = o.optDouble("dirSpread", 1.0).toFloat(),
                 unsharpScale = o.optDouble("unsharpScale", 1.0).toFloat(),
+                claritySteps = if (o.has("claritySteps")) o.optDouble("claritySteps", 0.0).toFloat() else (o.optDouble("unsharpScale", 1.0).toFloat() - 1f) * 5f,
                 bwCorrection = o.optBoolean("bwCorrection", true),
                 printGamma = o.optDouble("printGamma", 1.0).toFloat(),
                 printGammaR = o.optDouble("printGammaR", 1.0).toFloat(),
                 printGammaG = o.optDouble("printGammaG", 1.0).toFloat(),
                 printGammaB = o.optDouble("printGammaB", 1.0).toFloat(),
                 lensBlurUm = o.optDouble("lensBlurUm", 0.0).toFloat(),
-                scannerBlurUm = o.optDouble("scannerBlurUm", 0.0).toFloat(),
-                viewGlare = o.optDouble("viewGlare", 0.0).toFloat(),
+                scannerBlurUm = o.optDouble("scannerBlurUm", 6.0).toFloat(),
+                viewGlare = o.optDouble("viewGlare", DEFAULT_VIEW_GLARE.toDouble()).toFloat(),
                 preflashExposure = o.optDouble("preflashExposure", 0.0).toFloat(),
                 preflashM = o.optDouble("preflashM", 0.0).toFloat(),
                 preflashY = o.optDouble("preflashY", 0.0).toFloat(),
@@ -324,7 +516,12 @@ object Prefs {
                 diffusionFamily = o.optInt("diffusionFamily", 0),
                 diffusionSize = o.optDouble("diffusionSize", 1.0).toFloat(),
                 diffusionWarmth = o.optDouble("diffusionWarmth", 0.0).toFloat(),
+                starFilterType = o.optInt("starFilterType", DEFAULT_STAR_FILTER_TYPE).coerceIn(0, 3),
                 paperProfileId = o.optString("paperProfileId", ""),
+                targetUri = o.optString("targetUri", ""),
+                png16 = o.optBoolean("png16", false),
+                engineMode = o.optString("engineMode", "SPEKTRAFILM"),
+                spektraOverrides = o.optString("spektraOverrides", ""),
             )
         }
         return out.filter { it.dngPath.isNotEmpty() && it.filmProfileId.isNotEmpty() }
@@ -354,7 +551,7 @@ object Prefs {
                 put("scatterScale", job.scatterScale.toDouble()); put("halationSize", job.halationSize.toDouble())
                 put("boostScale", job.boostScale.toDouble()); put("grainSize", job.grainSize.toFloat().toDouble())
                 put("dirAmount", job.dirAmount.toDouble()); put("dirSpread", job.dirSpread.toDouble())
-                put("unsharpScale", job.unsharpScale.toDouble()); put("bwCorrection", job.bwCorrection)
+                put("unsharpScale", job.unsharpScale.toDouble()); put("claritySteps", job.claritySteps.toDouble()); put("bwCorrection", job.bwCorrection)
                 put("printGamma", job.printGamma.toDouble()); put("printGammaR", job.printGammaR.toDouble())
                 put("printGammaG", job.printGammaG.toDouble()); put("printGammaB", job.printGammaB.toDouble())
                 put("lensBlurUm", job.lensBlurUm.toDouble()); put("scannerBlurUm", job.scannerBlurUm.toDouble())
@@ -363,7 +560,10 @@ object Prefs {
                 put("filtrationM", job.filtrationM.toDouble()); put("filtrationY", job.filtrationY.toDouble())
                 put("diffusionStrength", job.diffusionStrength.toDouble()); put("diffusionFamily", job.diffusionFamily)
                 put("diffusionSize", job.diffusionSize.toDouble()); put("diffusionWarmth", job.diffusionWarmth.toDouble())
+                put("starFilterType", job.starFilterType.coerceIn(0, 3))
                 put("paperProfileId", job.paperProfileId)
+                put("targetUri", job.targetUri); put("png16", job.png16); put("engineMode", job.engineMode)
+                put("spektraOverrides", job.spektraOverrides)
             }
         )
         sp.edit().putString(FAILED_KEY, kept.toString()).commit()

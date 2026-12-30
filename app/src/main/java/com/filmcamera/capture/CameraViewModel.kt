@@ -12,6 +12,7 @@ import com.filmcamera.domain.Exposure
 import com.filmcamera.domain.Film
 import com.filmcamera.domain.FlashMode
 import com.filmcamera.domain.GridType
+import com.filmcamera.domain.LensRoles
 import com.filmcamera.domain.Teleconverter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,7 +24,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -95,9 +95,20 @@ class CameraViewModel : ViewModel() {
             // Sanitise to the CameraUiState invariant (zoom 1..2): values written by
             // older builds (0.5..4) must never reach copy() and crash-loop startup.
             restoredZoom = Prefs.sessionZoom.takeIf { it.isFinite() }?.coerceIn(1f, 2f)
+            // beta.73: in Digital Sim, a restored non-verified stock coerces to
+            // Classic Chrome (beta.82: lineup trimmed to Classic Chrome + Velvia).
+            // beta.82: in Physics, a restored Digital-only (simOnly) stock coerces to Portra 400.
+            val restoredFilm = savedFilm ?: Film.PORTRA_400
+            val filmSel = when {
+                Prefs.engineMode == com.filmcamera.engine.EngineMode.DIGITAL_SIM &&
+                    !restoredFilm.simVerified -> Film.CLASSIC_CHROME
+                Prefs.engineMode != com.filmcamera.engine.EngineMode.DIGITAL_SIM &&
+                    restoredFilm.simOnly -> Film.PORTRA_400
+                else -> restoredFilm
+            }
             _uiState.update { st ->
                 st.copy(
-                    film = savedFilm ?: st.film,
+                    film = filmSel,
                     evComp = Exposure.clampEvComp(Prefs.sessionEv),
                     lens = savedLens ?: st.lens,
                 )
@@ -125,11 +136,12 @@ class CameraViewModel : ViewModel() {
         }
         viewModelScope.launch(Dispatchers.Default) {
             val infos = runCatching { ctl.discover() }.getOrDefault(emptyList())
+            // Ranked by focal length; phones with a short tele plus a periscope (Oppo Find
+            // X9 Ultra: 70mm + 230mm) keep all four cameras, see LensRoles.
             val found = mutableSetOf<CameraLens>()
             val mm = mutableMapOf<CameraLens, Int>()
-            for (info in infos) {
-                val lens = classify(info.mm) ?: continue
-                if (lens in found) continue
+            for ((lens, index) in LensRoles.assign(infos.map { it.focalMm })) {
+                val info = infos[index]
                 found += lens
                 specs[lens] = info
                 mm[lens] = info.mm
@@ -159,33 +171,19 @@ class CameraViewModel : ViewModel() {
         }
     }
 
-    /** Focal bands (35mm-equivalent). UW / MAIN / TELE keep the original boundaries
-     *  (<19, 19..34, >34) so 3-lens phones like the vivo X200 Pro (15/23/85) classify
-     *  exactly as before; only a lens longer than 150mm becomes TELE2 (e.g. the Oppo
-     *  Find X9 Ultra's 230mm periscope next to its 70mm tele). */
-    private fun classify(mm: Int): CameraLens? = when {
-        mm < 19 -> CameraLens.ULTRA_WIDE
-        mm <= 34 -> CameraLens.MAIN
-        mm <= 150 -> CameraLens.TELE
-        else -> CameraLens.TELE2
-    }
-
     fun previewSizeForLens(lens: CameraLens): android.util.Size? {
         val info = specs[lens] ?: return null
         return if (viewWpx > 0 && viewHpx > 0) info.bestPreview(viewWpx, viewHpx) else info.previewSize
     }
 
-    /** Latest TextureView size in px; a change while streaming rebuilds the session
-     *  on the resized buffer (rotation/split-screen), instead of stretching stale frames. */
+    /** Latest TextureView size in px (stored only; buffers are sized before any
+     *  session is created). A real orientation/resize recreates the TextureView in
+     *  the UI (keyed on the frame size), so the session is rebuilt on a fresh
+     *  SurfaceTexture with the new buffer — resizing in place left the HAL on
+     *  stale geometry and stretched the preview. */
     fun setPreviewViewSize(w: Int, h: Int) {
-        if (w == viewWpx && h == viewHpx) return
-        val hadSize = viewWpx > 0 && viewHpx > 0
         viewWpx = w
         viewHpx = h
-        if (hadSize && w > 0 && h > 0 && controller?.isSessionActive() == true) {
-            applyBufferSize()
-            viewModelScope.launch(Dispatchers.IO) { controller?.resizePreview() }
-        }
     }
 
     /** Set the surface buffer to the lens preview size BEFORE any session is created on it.
@@ -249,7 +247,10 @@ class CameraViewModel : ViewModel() {
         controller?.pauseCamera()
     }
 
-    fun onPreviewSurfaceDestroyed() {
+    fun onPreviewSurfaceDestroyed(st: android.graphics.SurfaceTexture? = null) {
+        // A rotated/recreated TextureView can deliver the old texture's destroy
+        // after the new surface arrived: never clear the live replacement.
+        if (st != null && pendingSurfaceTexture !== st) return
         controller?.clearPreviewSurface()
         runCatching { pendingSurface?.release() }
         pendingSurface = null
@@ -501,9 +502,49 @@ class CameraViewModel : ViewModel() {
     }
 
     /** Capture one RAW frame to [file] from the currently open lens session. */
-    suspend fun captureRaw(file: File): Boolean {
-        val ok = controller?.captureRaw(file) ?: false
-        return ok
+    suspend fun captureRaw(file: File): RawCaptureOutcome {
+        applyCaptureSetup()
+        return controller?.captureRaw(file) ?: RawCaptureOutcome(false)
+    }
+
+    /** Shared capture setup (metering target + DR bias) for single/bracket. */
+    private fun applyCaptureSetup() {
+        // Beta.35 metering v2 (design 3.5): highlight target by pack class.
+        controller?.rawMeterTarget = if (_uiState.value.film.path == com.filmcamera.domain.FilmPath.POSITIVE_SCAN) {
+            com.filmcamera.domain.Exposure.RAW_METER_TARGET_SLIDE
+        } else {
+            com.filmcamera.domain.Exposure.RAW_METER_TARGET_NEG
+        }
+        // beta.64 Stage 8a (Mode B only): per-film DR capture bias (preview +
+        // metering frame + stills) and whiteEv-derived highlight target.
+        // Mode A: both zero -> every comp/target path is legacy verbatim.
+        val isDigitalSim = runCatching {
+            com.filmcamera.data.Prefs.engineMode == com.filmcamera.engine.EngineMode.DIGITAL_SIM
+        }.getOrDefault(false)
+        if (isDigitalSim) {
+            val defs = com.filmcamera.domain.DigitalSimDefaults.forFilm(_uiState.value.film)
+            // beta.82 T2: explicit DR200/400 capture underexposes by n EV on top
+            // of the recipe drEv; develop gains it back (sidecar drGainEv).
+            val drN = when (com.filmcamera.data.Prefs.drMode) { 200 -> 1f; 400 -> 2f; else -> 0f }
+            controller?.drBiasEv = defs.drEv - drN
+            controller?.drCaptureGainEv = drN
+            controller?.meterWhiteTarget = com.filmcamera.domain.Exposure.whiteMeterTarget(defs.whiteEv)
+        } else {
+            controller?.drBiasEv = 0f
+            controller?.drCaptureGainEv = 0f
+            controller?.meterWhiteTarget = 0f
+        }
+    }
+
+    /**
+     * HDR bracket (post-beta.85 local v2): meter once in the controller, then
+     * N stills at [evOffsets] EV reusing the plan (stillCompExtraSteps per
+     * still; preview untouched). Gains from RESULT exposure products.
+     */
+    suspend fun captureBracket(files: List<File>, evOffsets: List<Float>): BracketCaptureOutcome {
+        applyCaptureSetup()
+        return controller?.captureBrackets(files, evOffsets)
+            ?: BracketCaptureOutcome(false, RawCaptureOutcome(false), evOffsets)
     }
 
     fun currentZoomRatio(): Float = (lensZoomBase * _uiState.value.zoom).coerceAtLeast(0.1f)

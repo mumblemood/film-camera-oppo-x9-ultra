@@ -55,6 +55,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -79,6 +80,7 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -116,6 +118,7 @@ import kotlin.math.PI
 import com.filmcamera.R
 import com.filmcamera.capture.CameraViewModel
 import com.filmcamera.data.Prefs
+import com.filmcamera.engine.EngineMode
 import com.filmcamera.domain.CameraLens
 import com.filmcamera.domain.Film
 import com.filmcamera.domain.FlashMode
@@ -187,6 +190,8 @@ fun CameraScreen(
         }
     }
     val blinkAlpha = remember { Animatable(0f) }
+    // HDR bracket toggle (post-beta.85 local): viewfinder corner button beside
+    // Grid (owner: utility row too tight). Prefs-backed; accent tint when on.
     // Auto-clear the reticle shortly after focus locks/fails (iOS-like fade-out).
     LaunchedEffect(state.focusState, state.focusPoint) {
         if (state.focusPoint != null && (state.focusState == 1 || state.focusState == 3)) {
@@ -234,39 +239,49 @@ fun CameraScreen(
                     .align(Alignment.CenterHorizontally)
                     .width(frameW).height(frameH),
             ) {
-                AndroidView(
-                    factory = { ctx ->
-                        TextureView(ctx).also { textureRef[0] = it }.apply {
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                    viewModel.setPreviewViewSize(w, h)
-                                    viewModel.setPreviewSurface(Surface(st), st)
+                // Keyed on the frame size: rotating the phone (or a lens whose
+                // sensor aspect differs) changes the viewfinder size. Resizing the
+                // existing TextureView/SurfaceTexture in place left the camera
+                // session on stale buffer geometry and stretched the preview after a
+                // lens switch; a fresh TextureView + SurfaceTexture + session (the
+                // same path as leaving to Settings and back) is always correct.
+                key(frameW, frameH) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).also { textureRef[0] = it }.apply {
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                        viewModel.setPreviewViewSize(w, h)
+                                        viewModel.setPreviewSurface(Surface(st), st)
+                                    }
+                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                        viewModel.setPreviewViewSize(w, h)
+                                    }
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                        // Identity-guarded: a stale destroy from the old
+                                        // TextureView must not tear down the new surface.
+                                        viewModel.onPreviewSurfaceDestroyed(st)
+                                        return true
+                                    }
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                                 }
-                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                    viewModel.setPreviewViewSize(w, h)
-                                }
-                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                    viewModel.onPreviewSurfaceDestroyed()
-                                    return true
-                                }
-                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                             }
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTapGestures { viewOffset ->
-                                val fx = viewOffset.x / size.width.coerceAtLeast(1)
-                                val fy = viewOffset.y / size.height.coerceAtLeast(1)
-                                viewModel.onFocusAt(fx, fy, 0)
-                                viewModel.focusAtDisplay(fx, fy)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                            .pointerInput(Unit) {
+                                detectTapGestures { viewOffset ->
+                                    val fx = viewOffset.x / size.width.coerceAtLeast(1)
+                                    val fy = viewOffset.y / size.height.coerceAtLeast(1)
+                                    viewModel.onFocusAt(fx, fy, 0)
+                                    viewModel.focusAtDisplay(fx, fy)
+                                }
                             }
-                        }
-                        // After pointerInput: taps stay in display space (the ViewModel maps
-                        // them through the 180° turn for focus metering).
-                        .graphicsLayer { rotationZ = if (tcActive) 180f else 0f }
+                            // After pointerInput: taps stay in display space (the ViewModel maps
+                            // them through the 180° turn for focus metering).
+                            .graphicsLayer { rotationZ = if (tcActive) 180f else 0f }
 
-                )
+                    )
+                }
                 GridOverlay(state.grid)
                 if (!state.rawSupported) {
                     Box(
@@ -400,7 +415,9 @@ fun CameraScreen(
                     )
                     // Swipe through stocks here: settling on a page selects that film,
                     // so you can read the info and immediately shoot with it.
-                    val infoFilms = Film.entries
+                    // beta.73: Digital Sim lists only verified stocks.
+                    val infoDigitalSim = remember { Prefs.engineMode } == EngineMode.DIGITAL_SIM
+                    val infoFilms = Film.visibleFilms(infoDigitalSim)
                     val infoPager = rememberPagerState(initialPage = infoFilms.indexOf(state.film).coerceAtLeast(0)) { infoFilms.size }
                     val infoHaptic = LocalHapticFeedback.current
                     LaunchedEffect(infoPager.currentPage) {
@@ -414,14 +431,14 @@ fun CameraScreen(
                     }
                     HorizontalPager(
                         state = infoPager,
-                        modifier = Modifier.fillMaxWidth().height(340.dp),
+                        modifier = Modifier.fillMaxWidth().height(300.dp),
                         flingBehavior = PagerDefaults.flingBehavior(
                             state = infoPager,
                             snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 400f),
                         ),
                     ) { page ->
                         Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                            FilmInfoContent(infoFilms[page])
+                            FilmInfoContent(infoFilms[page], infoDigitalSim)
                         }
                     }
                     Row(
@@ -640,7 +657,9 @@ private fun BottomDock(
     val lensDesc = stringResource(R.string.lens_control)
     val pickerDesc = stringResource(R.string.film_picker_open)
 
-    val films = Film.entries
+    // beta.73: Digital Sim lists only verified real-film stocks (Gold/Portra).
+    val digitalSim = remember { Prefs.engineMode } == EngineMode.DIGITAL_SIM
+    val films = Film.visibleFilms(digitalSim)
     val pagerState = rememberPagerState(initialPage = films.indexOf(film).coerceAtLeast(0)) { films.size }
 
     // Sync the pager to the (possibly restored) film BEFORE the selection effect
@@ -747,13 +766,13 @@ private fun BottomDock(
                             }
                         }
                         .semantics {
-                            contentDescription = if (page == pagerState.currentPage) "Film ${f.label}. $pickerDesc" else "Film ${f.label}"
+                            contentDescription = if (page == pagerState.currentPage) "Film ${f.displayLabel(digitalSim)}. $pickerDesc" else "Film ${f.displayLabel(digitalSim)}"
                         },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
                     Text(
-                        text = f.label,
+                        text = f.displayLabel(digitalSim),
                         fontFamily = FilmTokens.displayFont(),
                         color = lerp(inactive, Color(f.accentArgb), t),
                         fontSize = (17.0 + 6.0 * t).sp,
@@ -872,7 +891,7 @@ private fun BottomDock(
 }
 
 /** Glass circular button — #1C1C1E @85%, 1dp white @12% border, thin rounded outline icon. */
-enum class DockIcon { INFO, SETTINGS, FLASH, GRID }
+enum class DockIcon { INFO, SETTINGS, FLASH, GRID, HDR_BRACKET }
 
 /** Glass circular button — Lucide pack icon (see AppIcons in IosChrome). */
 @Composable
@@ -900,6 +919,7 @@ private fun GlassIconButton(
                 DockIcon.SETTINGS -> com.filmcamera.ui.AppIcons.Settings
                 DockIcon.FLASH -> com.filmcamera.ui.AppIcons.Zap
                 DockIcon.GRID -> com.filmcamera.ui.AppIcons.Grid
+                DockIcon.HDR_BRACKET -> com.filmcamera.ui.AppIcons.Layers
             },
             tint = tint,
             modifier = Modifier.size(22.dp),
@@ -984,7 +1004,7 @@ private fun LensCapsule(
                         .height(56.dp)
                         .clip(RoundedCornerShape(50))
                         .clickable(enabled = enabled) {
-                            if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (runCatching { Prefs.haptics }.getOrDefault(true)) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onLensSelected(l)
                         }
                         .semantics {
@@ -1160,7 +1180,7 @@ private fun EvChip(
     }
 }
 
-/** Focus reticle — iOS-style yellow corner brackets centred exactly on the tap point. */
+/** Focus reticle — slim square outline centred exactly on the tap point (iOS-style yellow when focused, no centre dot). */
 @Composable
 private fun FocusReticle(xFraction: Float, yFraction: Float, focused: Boolean, failed: Boolean) {
     val color = when {
@@ -1172,26 +1192,22 @@ private fun FocusReticle(xFraction: Float, yFraction: Float, focused: Boolean, f
         val density = LocalDensity.current
         val cx = with(density) { (xFraction * maxWidth.toPx()) }
         val cy = with(density) { (yFraction * maxHeight.toPx()) }
-        val boxPx = with(density) { 72.dp.toPx() }
+        val boxPx = with(density) { 64.dp.toPx() }
         Canvas(
             modifier = Modifier
                 .absoluteOffset(
                     x = with(density) { (cx - boxPx / 2).toDp() },
                     y = with(density) { (cy - boxPx / 2).toDp() },
                 )
-                .size(72.dp),
+                .size(64.dp),
         ) {
-            val sw = 2.5.dp.toPx()
-            val inset = 14.dp.toPx() // corner length
-            val w = size.width; val h = size.height
-            val corners = listOf(
-                Offset(0f, inset) to Offset(0f, 0f), Offset(0f, 0f) to Offset(inset, 0f),
-                Offset(w - inset, 0f) to Offset(w, 0f), Offset(w, 0f) to Offset(w, inset),
-                Offset(w, h - inset) to Offset(w, h), Offset(w, h) to Offset(w - inset, h),
-                Offset(inset, h) to Offset(0f, h), Offset(0f, h) to Offset(0f, h - inset),
+            val sw = 1.5.dp.toPx()
+            drawRect(
+                color = color,
+                topLeft = Offset(sw / 2, sw / 2),
+                size = androidx.compose.ui.geometry.Size(size.width - sw, size.height - sw),
+                style = Stroke(width = sw),
             )
-            corners.forEach { (a, b) -> drawLine(color, a, b, sw, cap = androidx.compose.ui.graphics.StrokeCap.Round) }
-            drawCircle(color, radius = 2.dp.toPx(), center = Offset(w / 2, h / 2))
         }
     }
 }
@@ -1217,7 +1233,7 @@ private fun GridOverlay(type: GridType) {
 
 /** S2 film info sheet. */
 @Composable
-private fun FilmInfoContent(film: Film) {
+private fun FilmInfoContent(film: Film, digitalSim: Boolean = false) {
     val context = LocalContext.current
     val (descRes, bestRes) = when (film) {
         Film.PORTRA_400 -> R.string.film_portra_desc to R.string.film_portra_best
@@ -1226,6 +1242,7 @@ private fun FilmInfoContent(film: Film) {
         Film.CLASSIC_CHROME -> R.string.film_chrome_desc to R.string.film_chrome_best
         Film.EKTAR_100 -> R.string.film_ektar_desc to R.string.film_ektar_best
         Film.PORTRA_800 -> R.string.film_portra800_desc to R.string.film_portra800_best
+        Film.PORTRA_800_PUSH1, Film.PORTRA_800_PUSH2 -> R.string.film_portra800_desc to R.string.film_portra800_best
         Film.PRO_400H -> R.string.film_pro400h_desc to R.string.film_pro400h_best
         Film.VELVIA_100 -> R.string.film_velvia_desc to R.string.film_velvia_best
         Film.KODACHROME_64 -> R.string.film_kodachrome_desc to R.string.film_kodachrome_best
@@ -1238,6 +1255,10 @@ private fun FilmInfoContent(film: Film) {
         Film.VISION3_200T -> R.string.film_vision200t_desc to R.string.film_vision200t_best
         Film.VISION3_500T -> R.string.film_vision500t_desc to R.string.film_vision500t_best
         Film.VERITA_200D -> R.string.film_verita200d_desc to R.string.film_verita200d_best
+        Film.BASTIBE_PROVIA -> R.string.film_chrome_desc to R.string.film_chrome_best
+        Film.BASTIBE_ASTIA -> R.string.film_ektachrome_desc to R.string.film_ektachrome_best
+        Film.BASTIBE_PRONEGHI -> R.string.film_portra_desc to R.string.film_portra_best
+        Film.BASTIBE_PRONEGSTD -> R.string.film_portra160_desc to R.string.film_portra160_best
     }
     val glowLevel by produceState(initialValue = -1, film) {
         value = withContext(Dispatchers.IO) {
@@ -1248,11 +1269,12 @@ private fun FilmInfoContent(film: Film) {
                 when { s0 < 0.03 -> 1; s0 < 0.065 -> 2; else -> 3 }
             }
         }.getOrDefault(when (film) {
-            Film.PORTRA_400, Film.EKTAR_100, Film.PORTRA_800, Film.PRO_400H,
+            Film.PORTRA_400, Film.EKTAR_100, Film.PORTRA_800, Film.PORTRA_800_PUSH1, Film.PORTRA_800_PUSH2, Film.PRO_400H,
             Film.PORTRA_160, Film.VISION3_50D, Film.VISION3_250D, Film.VISION3_200T -> 1
             Film.GOLD_200, Film.FUJI_C200, Film.XTRA_400, Film.ULTRAMAX_400 -> 3
             Film.CLASSIC_CHROME, Film.VELVIA_100, Film.KODACHROME_64,
-            Film.EKTACHROME_100, Film.VISION3_500T, Film.VERITA_200D -> 2
+            Film.EKTACHROME_100, Film.VISION3_500T, Film.VERITA_200D,
+            Film.BASTIBE_PROVIA, Film.BASTIBE_ASTIA, Film.BASTIBE_PRONEGHI, Film.BASTIBE_PRONEGSTD -> 2
         })
     }
     val grainLevel = when (film) {
@@ -1262,7 +1284,7 @@ private fun FilmInfoContent(film: Film) {
         else -> 2
     }
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
-        Text(film.label, style = MaterialTheme.typography.titleLarge.copy(fontFamily = FilmTokens.displayFont()),
+        Text(film.displayLabel(digitalSim), style = MaterialTheme.typography.titleLarge.copy(fontFamily = FilmTokens.displayFont()),
             color = FilmTokens.OnSurface)
         Box(modifier = Modifier.padding(top = 4.dp).width(48.dp).height(3.dp)
             .background(Color(film.accentArgb), RoundedCornerShape(2.dp)))
@@ -1289,7 +1311,7 @@ private fun FilmInfoContent(film: Film) {
             LevelBars(grainLevel.coerceIn(1, 3), Color(film.accentArgb))
         }
         Text(stringResource(R.string.simulated_from_data), style = FilmTokens.CaptionStyle,
-            color = FilmTokens.OnSurfaceMuted, modifier = Modifier.padding(top = 16.dp, bottom = 32.dp))
+            color = FilmTokens.OnSurfaceMuted, modifier = Modifier.padding(top = 16.dp, bottom = 8.dp))
     }
 }
 

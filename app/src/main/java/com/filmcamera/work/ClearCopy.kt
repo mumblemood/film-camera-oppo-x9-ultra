@@ -30,7 +30,7 @@ object ClearCopy {
      * Develop [dng] neutrally and save it as "<base>_clear.jpg". [filmEv] is the film
      * render's develop EV; the automatic baseline lift is left out (it is tuned for the
      * film print stage and would blow out a plain linear render) but a re-develop's
-     * rescue EV is kept. Returns the MediaStore uri or null; never throws.
+     * rescue EV is kept, and so is the inverse of the automatic RAW metering bias. Returns the MediaStore uri or null; never throws.
      */
     suspend fun developAndSave(
         context: Context,
@@ -74,6 +74,11 @@ object ClearCopy {
     @Synchronized
     fun link(context: Context, filmUri: Uri, clearUri: Uri) {
         val m = map(context)
+        // In-place re-develop: the photo keeps its uri but gets a new clear copy.
+        val old = m.optString(filmUri.toString())
+        if (old.isNotEmpty() && old != clearUri.toString()) {
+            runCatching { context.contentResolver.delete(Uri.parse(old), null, null) }
+        }
         m.put(filmUri.toString(), clearUri.toString())
         prefs(context).edit().putString(KEY_MAP, m.toString()).apply()
     }

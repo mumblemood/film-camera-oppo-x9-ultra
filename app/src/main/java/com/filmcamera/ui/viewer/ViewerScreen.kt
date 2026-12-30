@@ -11,6 +11,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.filmcamera.diagnostics.CrashReporter
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.unit.sp
 import androidx.compose.animation.core.animateFloatAsState
@@ -19,9 +20,16 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +38,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Spacer
@@ -39,8 +48,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -48,8 +60,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -57,7 +69,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -69,19 +83,37 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.filmcamera.R
 import com.filmcamera.data.Prefs
 import com.filmcamera.domain.Exposure
 import com.filmcamera.domain.Film
 import com.filmcamera.domain.FilmPath
+import com.filmcamera.engine.DEFAULT_STAR_FILTER_TYPE
+import com.filmcamera.engine.DEFAULT_VIEW_GLARE
+import com.filmcamera.engine.DevelopRequest
+import com.filmcamera.engine.EngineParams
+import com.filmcamera.domain.DigitalSimDefaults
+import com.filmcamera.domain.SpektraDevelop
+import com.filmcamera.engine.EngineMode
+import com.filmcamera.engine.displayLabel
 import com.filmcamera.engine.NativeFilmEngine
+import com.filmcamera.engine.STAR_FILTER_OFF
 import com.filmcamera.engine.OutputGamut
 import com.filmcamera.ui.GlassColor
 import com.filmcamera.ui.IosTopBar
@@ -99,7 +131,10 @@ import com.filmcamera.ui.theme.bottomSystemInset
 import com.filmcamera.ui.theme.topSystemInset
 import com.filmcamera.work.MediaSaver
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
@@ -147,6 +182,7 @@ private fun decodeSampled(context: android.content.Context, uri: Uri, maxPx: Int
 private data class PhotoMeta(
     val film: String?,
     val engine: String?,
+    val engineMode: String?,
     val packHash: String?,
     val dateMs: Long?,
     val width: Int,
@@ -155,7 +191,7 @@ private data class PhotoMeta(
 )
 
 private fun parseMeta(context: android.content.Context, uri: Uri): PhotoMeta {
-    var film: String? = null; var engine: String? = null; var hash: String? = null
+    var film: String? = null; var engine: String? = null; var engineMode: String? = null; var hash: String? = null
     var dateMs: Long? = null; var w = 0; var h = 0; var size = 0L
     runCatching {
         context.contentResolver.openInputStream(uri)?.use { input ->
@@ -164,6 +200,7 @@ private fun parseMeta(context: android.content.Context, uri: Uri): PhotoMeta {
             val parts = desc?.split(Regex("[·?|]"))?.map { it.trim() } ?: emptyList()
             film = parseFilmLabel(desc)
             engine = parts.getOrNull(2)?.takeIf { it.isNotEmpty() }
+            engineMode = parts.getOrNull(4)?.takeIf { it.isNotEmpty() }
             hash = parts.getOrNull(3)?.removePrefix("pack")?.trim()
             val dt = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL)
                 ?: exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME)
@@ -176,7 +213,7 @@ private fun parseMeta(context: android.content.Context, uri: Uri): PhotoMeta {
         w = opts.outWidth; h = opts.outHeight
         context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { size = it.length }
     }
-    return PhotoMeta(film, engine, hash, dateMs, w, h, size)
+    return PhotoMeta(film, engine, engineMode, hash, dateMs, w, h, size)
 }
 
 /**
@@ -194,7 +231,7 @@ private fun resolveKeptDng(context: android.content.Context, uri: Uri): String? 
             uri, arrayOf(MediaStore.Images.Media.DISPLAY_NAME), null, null, null,
         )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
     }.getOrNull() ?: return null
-    val frame = Regex("_(\\d+)\\.jpe?g$", RegexOption.IGNORE_CASE)
+    val frame = Regex("_(\\d+)\\.(jpe?g|png)$", RegexOption.IGNORE_CASE)
         .find(displayName)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: return null
     val wanted = "frame_" + "%04d".format(Locale.US, frame) + ".dng"
     val hit = File(context.filesDir, "dng").listFiles()?.asSequence()
@@ -216,7 +253,9 @@ fun ViewerScreen(
     uris: List<Uri>,
     initialIndex: Int,
     onBack: () -> Unit,
-    onRedevelop: (Film, String, Float, Int, Int, RedevelopTweaks) -> Unit,
+    refreshKey: Int = 0,
+    redevelopProgress: Map<String, Float> = emptyMap(),
+    onRedevelop: (Uri, Film, String, Float, Int, Int, RedevelopTweaks, Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -239,15 +278,21 @@ fun ViewerScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { dngRecheck++ }
     val keptDngPath = remember(currentUri, dngRecheck) { resolveKeptDng(context, currentUri) }
     // Fork: clear (no-film) copy saved next to every develop — compare works without RAW.
-    val clearUri = remember(currentUri) { com.filmcamera.work.ClearCopy.clearFor(context, currentUri) }
-    val currentMeta by produceState<PhotoMeta?>(initialValue = null, currentUri) {
-        value = withContext(Dispatchers.IO) { parseMeta(context, currentUri) }
+    val clearUri = remember(currentUri, refreshKey) { com.filmcamera.work.ClearCopy.clearFor(context, currentUri) }
+    // Re-parsed on refreshKey so an in-place re-develop updates the film/label/date.
+    var currentMeta by remember(currentUri) { mutableStateOf<PhotoMeta?>(null) }
+    LaunchedEffect(currentUri, refreshKey) {
+        currentMeta = withContext(Dispatchers.IO) { parseMeta(context, currentUri) }
     }
     var photoZoomed by remember { mutableStateOf(false) }
     LaunchedEffect(pagerState.currentPage) { photoZoomed = false }
     var showInfo by remember { mutableStateOf(false) }
     var showRedevelop by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var developRequested by remember(currentUri) { mutableStateOf(false) }
+    val trackedRedevelopActive = redevelopProgress[currentUri.toString()] != null
+    LaunchedEffect(trackedRedevelopActive) { if (trackedRedevelopActive) developRequested = false }
+    LaunchedEffect(refreshKey, currentUri) { developRequested = false }
     androidx.activity.compose.BackHandler(enabled = showInfo) { showInfo = false }
     androidx.activity.compose.BackHandler(enabled = showRedevelop) { showRedevelop = false }
     androidx.activity.compose.BackHandler(enabled = showDeleteConfirm) { showDeleteConfirm = false }
@@ -257,12 +302,71 @@ fun ViewerScreen(
     var neutralBitmapState by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     var neutralUriState by remember { mutableStateOf<Uri?>(null) }
     var showingNeutral by remember { mutableStateOf(false) }
+    var compareEngaged by remember { mutableStateOf(false) }  // beta.83: tap-toggle state (button + photo long-press share it)
     // Invalidates in-flight neutral renders: bumped on release and on page change so a
     // late completion can never flip the image to neutral after the finger is up.
     var compareToken by remember { mutableIntStateOf(0) }
-    LaunchedEffect(currentUri) {
+    LaunchedEffect(currentUri, refreshKey) {
         compareToken++
         showingNeutral = false
+        compareEngaged = false
+    }
+
+    val releaseNeutral: () -> Unit = {
+        compareToken++
+        showingNeutral = false
+        compareEngaged = false
+    }
+    val engageNeutral: () -> Unit = {
+            if (!showInfo) {
+                    compareEngaged = true
+            if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+            Prefs.compareHintShown = true
+            val dngPath = Prefs.dngForUri(context, currentUri.toString())
+            val engagedUri = currentUri
+            val savedClear = clearUri
+            if (savedClear != null) {
+                // Fork: show the saved clear copy (instant, works without the RAW).
+                val myToken = ++compareToken
+                scope.launch {
+                    val clearBmp = withContext(Dispatchers.IO) { decodeSampled(context, savedClear) }
+                    if (clearBmp != null && myToken == compareToken) {
+                        neutralBitmapState = clearBmp
+                        neutralUriState = engagedUri
+                        showingNeutral = true
+                    }
+                }
+            } else if (dngPath != null) {
+                val myToken = ++compareToken
+                scope.launch {
+                    val out = File(context.cacheDir, "neutral_${currentUri.lastPathSegment}_$myToken.rgb")
+                    val bias = runCatching {
+                        val sidecar = File(dngPath.replace(".dng", ".json"))
+                        org.json.JSONObject(sidecar.readText()).optDouble("appliedAeBiasEv", Exposure.AE_BIAS_EV.toDouble()).toFloat()
+                    }.getOrDefault(Exposure.AE_BIAS_EV)
+                    // Same display rotation as the film render, or the neutral
+                    // image lands rotated 90° away and can't be compared.
+                    val rotationCw = runCatching {
+                        val j = org.json.JSONObject(File(dngPath.replace(".dng", ".json")).readText())
+                        // incl. teleconverter 180°
+                        if (j.has("sensorRotation")) com.filmcamera.capture.DngCapture.sidecarRotationCw(j) else -1
+                    }.getOrDefault(-1)
+                    val ok = NativeFilmEngine(context).developNeutral(
+                        File(dngPath), out,
+                        if (Prefs.gamut == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB, bias, rotationCw,
+                    )
+                    if (ok && myToken == compareToken) {
+                        neutralBitmapState = withContext(Dispatchers.IO) {
+                            runCatching { MediaSaver.toBitmap(MediaSaver.readRgbFile(out)) }.getOrNull()
+                        }
+                        neutralUriState = currentUri
+                        showingNeutral = myToken == compareToken && neutralBitmapState != null
+                    }
+                    out.delete()
+                    File(out.absolutePath + ".debug.json").delete()
+                }
+            }
+            }
     }
 
     val dateTitle = currentMeta?.dateMs?.let { SimpleDateFormat("d MMM yyyy", Locale.US).format(Date(it)) } ?: ""
@@ -281,10 +385,37 @@ fun ViewerScreen(
                 ViewerPage(
                     uri = pageUri,
                     neutralBitmap = if (showingNeutral && neutralUriState == pageUri) neutralBitmapState else null,
+                    refreshKey = refreshKey,
                     onZoomedChange = { photoZoomed = it },
                     onDismissDown = onBack,
                     reduceMotion = reduceMotion,
+                    onLongPressPhoto = engageNeutral,
+                    onLongPressEnd = releaseNeutral,
                 )
+            }
+            // In-place re-develop progress for the visible photo (stays on this photo;
+            // controls remain usable for another pass once it finishes).
+            val activeRedevelop = redevelopProgress[currentUri.toString()]
+            if (activeRedevelop != null && !showInfo) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 14.dp)
+                        .glass(RoundedCornerShape(50))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        progress = { activeRedevelop.coerceIn(0f, 1f) },
+                        modifier = Modifier.size(14.dp), color = accent, strokeWidth = 1.5.dp,
+                        trackColor = accent.copy(alpha = 0.25f),
+                    )
+                    Text(
+                        "Developing", color = Color.White, style = FilmTokens.CaptionStyle,
+                        maxLines = 1, softWrap = false,
+                    )
+                }
             }
             // Top bar (fades with bars)
             Box(
@@ -364,7 +495,7 @@ fun ViewerScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = bottomSystemInset() + 12.dp)
-                .glass(RoundedCornerShape(24.dp))
+                .glass(RoundedCornerShape(50))
                 .height(68.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -374,7 +505,7 @@ fun ViewerScreen(
             ) {
                 if (showInfo) return@ViewerToolButton
                 val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = "image/jpeg"; putExtra(Intent.EXTRA_STREAM, currentUri)
+                    type = "image/*"; putExtra(Intent.EXTRA_STREAM, currentUri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 context.startActivity(Intent.createChooser(intent, null))
@@ -383,60 +514,12 @@ fun ViewerScreen(
                 uri = currentUri,
                 enabled = keptDngPath != null || clearUri != null,
                 tint = Color.White, modifier = Modifier.weight(1f),
-                onEngaged = {
-                    if (showInfo) return@CompareButton
-                    if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-                    Prefs.compareHintShown = true
-                    val engagedUri = currentUri
-                    val dngPath = Prefs.dngForUri(context, currentUri.toString())
-                    val myToken = ++compareToken
-                    if (neutralUriState == engagedUri && neutralBitmapState != null) {
-                        showingNeutral = true  // already rendered/loaded for this photo
-                    } else if (clearUri != null) {
-                        scope.launch {
-                            val clearBmp = withContext(Dispatchers.IO) { runCatching { decodeSampled(context, clearUri) }.getOrNull() }
-                            if (clearBmp != null) {
-                                neutralBitmapState = clearBmp
-                                neutralUriState = engagedUri
-                                showingNeutral = myToken == compareToken
-                            }
-                        }
-                    } else if (dngPath != null) {
-                        scope.launch {
-                            val out = File(context.cacheDir, "neutral_${currentUri.lastPathSegment}_$myToken.rgb")
-                            val bias = runCatching {
-                                val sidecar = File(dngPath.replace(".dng", ".json"))
-                                org.json.JSONObject(sidecar.readText()).optDouble("appliedAeBiasEv", Exposure.AE_BIAS_EV.toDouble()).toFloat()
-                            }.getOrDefault(Exposure.AE_BIAS_EV)
-                            // Same display rotation as the film render, or the neutral
-                            // image lands rotated 90° away and can't be compared.
-                            val rotationCw = runCatching {
-                                val j = org.json.JSONObject(File(dngPath.replace(".dng", ".json")).readText())
-                                if (j.has("sensorRotation")) com.filmcamera.capture.DngCapture.sidecarRotationCw(j) else -1
-                            }.getOrDefault(-1)
-                            val ok = NativeFilmEngine(context).developNeutral(
-                                File(dngPath), out,
-                                if (Prefs.gamut == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB, bias, rotationCw,
-                            )
-                            if (ok && myToken == compareToken) {
-                                neutralBitmapState = withContext(Dispatchers.IO) {
-                                    runCatching { MediaSaver.toBitmap(MediaSaver.readRgbFile(out)) }.getOrNull()
-                                }
-                                neutralUriState = engagedUri
-                                showingNeutral = myToken == compareToken && neutralBitmapState != null
-                            }
-                            out.delete()
-                            File(out.absolutePath + ".debug.json").delete()
-                        }
-                    }
-                },
-                onReleased = {
-                    compareToken++
-                    showingNeutral = false
-                },
+                engaged = compareEngaged,
+                onEngaged = engageNeutral,
+                onReleased = releaseNeutral,
             )
             ViewerToolButton(
-                glyph = ToolbarGlyph.REDEVELOP, caption = stringResource(R.string.redevelop_as),
+                glyph = ToolbarGlyph.REDEVELOP, caption = stringResource(R.string.develop),
                 tint = Color.White, modifier = Modifier.weight(1f),
                 enabled = !showInfo,
             ) {
@@ -465,11 +548,24 @@ fun ViewerScreen(
     if (showRedevelop) {
         RedevelopSheet(
             dngPath = keptDngPath,
-            initialFilm = Film.entries.firstOrNull { it.label == currentMeta?.film },
+            photoKey = currentUri.toString(),
+            photoUri = currentUri,
+            refreshKey = refreshKey,
+            initialFilm = Film.fromLabel(currentMeta?.film),
+            initialEngineMode = when (currentMeta?.engineMode) {
+                "Digital" -> EngineMode.DIGITAL_SIM
+                else -> EngineMode.SPEKTRAFILM
+            },
+            isDeveloping = developRequested || redevelopProgress[currentUri.toString()] != null,
             onDismiss = { showRedevelop = false },
             onDevelop = { film, ev, gamutInt, rotationCw, tweaks ->
                 showRedevelop = false
-                if (keptDngPath != null) onRedevelop(film, keptDngPath, ev, gamutInt, rotationCw, tweaks)
+                // Develop creates a new full-resolution JPEG. Automatic previews
+                // stay cache-only inside the sheet and never touch MediaStore.
+                if (keptDngPath != null) {
+                developRequested = true
+                onRedevelop(currentUri, film, keptDngPath, ev, gamutInt, rotationCw, tweaks, true)
+            }
             },
         )
     }
@@ -515,6 +611,7 @@ fun ViewerScreen(
                             val deleted = currentUri
                             context.contentResolver.delete(deleted, null, null)
                             com.filmcamera.work.ClearCopy.deleteFor(context, deleted)
+                            Prefs.removeRedevelopState(context, deleted.toString())
                             val newPages = pages - deleted
                             pages = newPages
                             if (newPages.isNotEmpty()) {
@@ -571,17 +668,18 @@ private fun ViewerToolButton(
     }
 }
 
-/** Hold-to-compare button: engaged while pressed, with haptic on engage. */
+/** Tap-to-compare button (beta.83): tap toggles neutral/raw preview on/off. */
 @Composable
 private fun CompareButton(
     uri: Uri,
     enabled: Boolean = true,
     tint: Color,
     modifier: Modifier = Modifier,
+    engaged: Boolean = false,
     onEngaged: () -> Unit,
     onReleased: () -> Unit,
 ) {
-    var engaged by remember(uri) { mutableStateOf(false) }
+    val curEngaged by rememberUpdatedState(engaged)
     val caption = stringResource(R.string.compare_caption)
     val compareHoldDesc = stringResource(R.string.compare_hold)
     Column(
@@ -589,12 +687,8 @@ private fun CompareButton(
             .height(64.dp)
             .then(
                 if (enabled) Modifier.pointerInput(uri) {
-                    detectTapGestures(onPress = {
-                        engaged = true
-                        onEngaged()
-                        tryAwaitRelease()
-                        engaged = false
-                        onReleased()
+                    detectTapGestures(onTap = {
+                        if (curEngaged) onReleased() else onEngaged()
                     })
                 } else Modifier,
             )
@@ -602,13 +696,7 @@ private fun CompareButton(
                 contentDescription = compareHoldDesc
                 if (enabled) {
                     onClick {
-                        if (engaged) {
-                            engaged = false
-                            onReleased()
-                        } else {
-                            engaged = true
-                            onEngaged()
-                        }
+                        if (curEngaged) onReleased() else onEngaged()
                         true
                     }
                 }
@@ -638,16 +726,26 @@ private fun CompareButton(
 private fun ViewerPage(
     uri: Uri,
     neutralBitmap: Bitmap? = null,
+    refreshKey: Int = 0,
     onZoomedChange: (Boolean) -> Unit,
     onDismissDown: () -> Unit,
     reduceMotion: Boolean,
+    onLongPressPhoto: () -> Unit = {},
+    onLongPressEnd: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var loadFailed by remember(uri) { mutableStateOf(false) }
-    val bitmap by produceState<Bitmap?>(initialValue = null, uri) {
+    // Keep the old frame visible while an in-place re-develop reloads (refreshKey),
+    // so the photo updates without a white/spinner flash; reset on page change.
+    var bitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(uri, refreshKey) {
         val decoded = withContext(Dispatchers.IO) { decodeSampled(context, uri) }
-        loadFailed = decoded == null
-        value = decoded
+        if (decoded != null) {
+            bitmap = decoded
+            loadFailed = false
+        } else if (bitmap == null) {
+            loadFailed = true
+        }
     }
     val bmp = neutralBitmap ?: bitmap
     val currentBmp by rememberUpdatedState(bmp)
@@ -688,7 +786,16 @@ private fun ViewerPage(
             .background(Color.Black)
             .onSizeChanged { boxW = it.width.coerceAtLeast(1); boxH = it.height.coerceAtLeast(1) }
             .pointerInput(uri) {
+                var longHeld = false
                 detectTapGestures(
+                    onPress = { _ ->
+                        tryAwaitRelease()
+                        if (longHeld) { longHeld = false; onLongPressEnd() }
+                    },
+                    onLongPress = {
+                        longHeld = true
+                        onLongPressPhoto()
+                    },
                     onDoubleTap = { tap ->
                         scope.launch {
                             val spec = if (reduceMotion) tween<Float>(100) else spring<Float>(dampingRatio = 0.85f, stiffness = 320f)
@@ -836,8 +943,8 @@ data class RedevelopTweaks(
     val printGammaG: Float = 1f,
     val printGammaB: Float = 1f,
     val lensBlurUm: Float = 0f,
-    val scannerBlurUm: Float = 0f,
-    val viewGlare: Float = 0f,
+    val scannerBlurUm: Float = 6f,
+    val viewGlare: Float = DEFAULT_VIEW_GLARE,
     val preflashExposure: Float = 0f,
     val preflashM: Float = 0f,
     val preflashY: Float = 0f,
@@ -847,60 +954,322 @@ data class RedevelopTweaks(
     val diffusionFamily: Int = 0,
     val diffusionSize: Float = 1f,
     val diffusionWarmth: Float = 0f,
+    /** Fuji DR mode (beta.82 T2, Digital only): 0=DR100/off, 200, 400, -1=DR Auto. */
+    val drMode: Int = 0,
+    /** Clarity steps offset (beta.82 T7, Digital only; decoupled from unsharpScale). */
+    val claritySteps: Float = 0f,
+    val starFilterType: Int = DEFAULT_STAR_FILTER_TYPE,
     val paperProfileId: String = "",
+    /** Dual-engine mode (beta.61): sheet effective mode at develop time. */
+    val engineMode: EngineMode = EngineMode.SPEKTRAFILM,
+    /** Spektrafilm parity overrides (diff vs reference defaults; Mode A only). */
+    val spektraOverrides: String = "",
 )
 
+/** Build the same engine payload as a production re-develop, with an explicit
+ * resolution scale for the sheet's cache-only preview path. */
+private fun RedevelopTweaks.toEngineParams(
+    film: Film,
+    ev: Float,
+    gamutInt: Int,
+    rotationCw: Int,
+    drGainEv: Float,
+    previewScale: Float,
+): EngineParams = EngineParams(
+    film = film,
+    filmEv = Exposure.DEFAULT_DEVELOP_EV + ev.coerceIn(Exposure.EV_COMP_MIN, Exposure.EV_COMP_MAX),
+    autoPrintExposure = autoPrintExposure,
+    printExposureCompensationEv = printExposureCompensationEv,
+    gamut = if (gamutInt == 1) OutputGamut.DISPLAY_P3 else OutputGamut.SRGB,
+    rotationDegrees = rotationCw,
+    halationScale = halationScale,
+    grainScale = grainScale,
+    bloomScale = bloomScale,
+    caScale = caScale,
+    scatterScale = scatterScale,
+    halationSize = halationSize,
+    boostScale = boostScale,
+    grainSize = grainSize,
+    dirAmount = dirAmount,
+    dirSpread = dirSpread,
+    unsharpScale = unsharpScale,
+    bwCorrection = bwCorrection,
+    printGamma = printGamma,
+    printGammaR = printGammaR,
+    printGammaG = printGammaG,
+    printGammaB = printGammaB,
+    lensBlurUm = lensBlurUm,
+    scannerBlurUm = scannerBlurUm,
+    viewGlare = viewGlare,
+    preflashExposure = preflashExposure,
+    preflashM = preflashM,
+    preflashY = preflashY,
+    filtrationM = filtrationM,
+    filtrationY = filtrationY,
+    diffusionStrength = diffusionStrength,
+    diffusionFamily = diffusionFamily,
+    diffusionSize = diffusionSize,
+    diffusionWarmth = diffusionWarmth,
+    starFilterType = starFilterType,
+    paperProfileIdOverride = paperProfileId.takeIf { it.isNotBlank() },
+    engineMode = engineMode,
+    drMode = drMode,
+    drGainEv = drGainEv,
+    claritySteps = claritySteps,
+    spektraOverrides = spektraOverrides,
+    resolutionScale = previewScale,
+)
+
+private val RedevelopSheetPad = 8.dp
+
 @OptIn(ExperimentalMaterial3Api::class)
+@Suppress("LocalContextGetResourceValueCall")
 @Composable
 private fun RedevelopSheet(
     dngPath: String?,
+    photoKey: String,
+    photoUri: android.net.Uri?,
+    refreshKey: Int,
     initialFilm: Film? = null,
+    initialEngineMode: EngineMode = EngineMode.SPEKTRAFILM,
+    isDeveloping: Boolean = false,
     onDismiss: () -> Unit,
     onDevelop: (Film, Float, Int, Int, RedevelopTweaks) -> Unit,
 ) {
+    val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val developDesc = stringResource(R.string.develop)
     val evResetDesc = stringResource(R.string.redevelop_ev_reset)
-    val accent = lastFilmAccent()
-    var selected by remember(initialFilm) { mutableStateOf(initialFilm ?: Film.PORTRA_400) }
+    val reduceMotion = rememberReduceMotionFromSettings()
+    // One-slot look clipboard shared by every Develop sheet (persisted in Prefs).
+    var clipboard by remember { mutableStateOf(Prefs.copiedLook(context)) }
+    var showResetConfirm by remember { mutableStateOf(false) }
+    val packDefaultsCache = remember { HashMap<String, Map<String, String>>() }
+    // Live preview zone: decodes the currently developed JPEG (sampled) and
+    // reloads it whenever an in-place re-develop lands (refreshKey bump), so
+    // with Auto preview on a slider change is visible at the top in seconds.
+    var previewBmp by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var nativePreviewReady by remember(photoKey) { mutableStateOf(false) }
+    var previewZoom by remember(photoKey) { mutableStateOf(1f) }
+    var previewPan by remember(photoKey) { mutableStateOf(Offset.Zero) }
+    var previewBoxW by remember(photoKey) { mutableIntStateOf(1) }
+    var previewBoxH by remember(photoKey) { mutableIntStateOf(1) }
+    var previewHeightFraction by remember { mutableStateOf(0.36f) }
+    fun clampPreviewPan(zoom: Float, pan: Offset): Offset {
+        val bw = previewBoxW.coerceAtLeast(1).toFloat()
+        val bh = previewBoxH.coerceAtLeast(1).toFloat()
+        val bmp = previewBmp
+        val imageAspect = if (bmp != null && bmp.height > 0) bmp.width.toFloat() / bmp.height else bw / bh
+        val fitW: Float
+        val fitH: Float
+        if (imageAspect > bw / bh) { fitW = bw; fitH = bw / imageAspect } else { fitH = bh; fitW = bh * imageAspect }
+        val maxX = ((fitW * zoom - bw) / 2f).coerceAtLeast(0f)
+        val maxY = ((fitH * zoom - bh) / 2f).coerceAtLeast(0f)
+        return Offset(pan.x.coerceIn(-maxX, maxX), pan.y.coerceIn(-maxY, maxY))
+    }
+    LaunchedEffect(photoUri, refreshKey) {
+        val uri = photoUri ?: return@LaunchedEffect
+        val decoded = withContext(Dispatchers.IO) { decodeSampled(context, uri, maxPx = 1400) }
+        if (decoded != null && !nativePreviewReady) previewBmp = decoded
+    }
+    // Last applied re-develop settings for this photo: re-opening the sheet shows the
+    // exact film/EV/sliders that produced the image on screen instead of defaults.
+    val saved = remember(photoKey) { Prefs.redevelopState(context, photoKey) }
+    // Source look for the sheet's current values. Starts as the photo's saved
+    // state; Paste look temporarily points it at the clipboard state, Reset all
+    // clears it so the sheet behaves like a fresh stock sheet again.
+    var lookSource by remember(photoKey) { mutableStateOf(saved) }
+    var stateRevision by remember(photoKey) { mutableIntStateOf(0) }
+    var selected by remember(photoKey, initialFilm) {
+        mutableStateOf(
+            Film.entries.firstOrNull { it.profileId == saved?.filmProfileId }
+                ?: initialFilm ?: Film.PORTRA_400
+        )
+    }
+    val accent = Color(selected.accentArgb)
+    // Dual-engine (beta.61): effective mode = current Prefs at sheet open.
+    // Saved-mode mismatch -> banner + engine-specific sliders reset to
+    // defaultsFor(film, mode); shared sliders import from saved state.
+    val savedMode = lookSource?.let { runCatching { EngineMode.valueOf(it.engineMode) }.getOrDefault(EngineMode.SPEKTRAFILM) }
+        ?: EngineMode.SPEKTRAFILM
+    // beta.83: engine mode choosable in-sheet (cross-mode re-develop from the
+    // same DNG; both engines develop from RAW). Initial = photo's saved mode,
+    // else current Prefs mode. Sheet-local choice (saved per photo on Develop).
+    var effectiveMode by remember(photoKey) {
+        mutableStateOf(if (saved != null) savedMode else initialEngineMode)
+    }
+    val modeMismatch = lookSource != null && savedMode != effectiveMode
+    val simDefsInit = DigitalSimDefaults.forFilm(selected)
+    fun <T> engPick(savedVal: T?, def: T): T = if (saved != null && !modeMismatch) savedVal ?: def else def
+    // Cards open independently so expanding one never collapses another above
+    // it and shifts the scroll position under the finger. Exposure opens first
+    // as the quick action.
+    var openSections by remember { mutableStateOf(setOf("exposure")) }
+    var activeCategory by remember { mutableStateOf("quick") }
+    var filterQuery by remember { mutableStateOf("") }
+    val listScroll = rememberScrollState()
+    LaunchedEffect(activeCategory, filterQuery, effectiveMode) {
+        // New tab/search results start at the top instead of inheriting the old
+        // pixel offset and landing halfway down a different list.
+        listScroll.scrollTo(0)
+    }
+    LaunchedEffect(effectiveMode) { activeCategory = "quick" }
+    // Spektrafilm parity state (Mode A): full path->value map initialized from
+    // the selected pack's reference defaults.kv (+ saved overrides / legacy
+    // translation). Diff vs defaults is what gets sent to the native engine.
+    val spektraValues = remember { mutableStateMapOf<String, String>() }
+    var spektraDefaults by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    val spektraSpecs = remember(context) { loadSpektraManifestSpecs(context) }
+    // workflow.auto_preview (reference GUI behavior): re-develop automatically
+    // after every parity-relevant change, without closing the sheet. Rev counts
+    // changes since open; Applied is the last revision sent to the engine.
+    var autoPreviewRev by remember { mutableIntStateOf(0) }
+    var autoPreviewApplied by remember { mutableIntStateOf(0) }
+    // The pack-load effect also runs on the sheet's initial load — that must
+    // not fire a develop, only film/paper switches after it should.
+    var autoPreviewInit by remember { mutableStateOf(false) }
     // Extra develop EV on top of the automatic baseline (0 = unchanged). Lets a dark
     // shot be rescued at re-develop time instead of being thrown away.
-    var ev by remember { mutableStateOf(0f) }
-    var gamutIndex by remember { mutableStateOf(Prefs.gamut.coerceIn(0, 1)) }
-    var rotationIndex by remember { mutableStateOf(0) } // 0 = Auto (from capture), else 0/90/180/270
-    var halationScale by remember { mutableStateOf(1f) }
-    var grainScale by remember { mutableStateOf(1f) }
-    var bloomScale by remember { mutableStateOf(0f) }
-    var caScale by remember { mutableStateOf(0f) }
+    var ev by remember { mutableStateOf(saved?.ev ?: 0f) }
+    var gamutIndex by remember { mutableStateOf((saved?.gamut ?: Prefs.gamut).coerceIn(0, 1)) }
+    var drMode by remember { mutableStateOf(saved?.drMode ?: Prefs.drMode) }  // beta.82 T2
+    var claritySteps by remember { mutableStateOf(saved?.claritySteps ?: ((saved?.unsharpScale ?: 1f) - 1f) * 5f) }  // beta.82 T7 (legacy states derive from coupled unsharp)
+    var rotationIndex by remember { mutableStateOf(saved?.rotationIndex ?: 0) } // 0 = Auto (from capture), else 0/90/180/270
+    var halationScale by remember { mutableStateOf(engPick(saved?.halationScale, selected.halationScaleDefault)) }
+    var grainScale by remember {
+        mutableStateOf(saved?.grainScale ?: when (effectiveMode) {
+            EngineMode.DIGITAL_SIM -> simDefsInit.grainScale
+            else -> selected.grainScaleDefault
+        })
+    }
+    var bloomScale by remember { mutableStateOf(saved?.bloomScale ?: 0f) }
+    var caScale by remember { mutableStateOf(saved?.caScale ?: 0f) }
     // Wave 1-3 controls (defaults = stock behaviour):
-    var printExpEv by remember { mutableStateOf(0f) }
-    var autoPrint by remember { mutableStateOf(true) }
-    var scatterScale by remember { mutableStateOf(1f) }
-    var halationSize by remember { mutableStateOf(1f) }
-    var boostScale by remember { mutableStateOf(1f) }
-    var grainSize by remember { mutableStateOf(1f) }
-    var dirAmount by remember { mutableStateOf(1f) }
-    var dirSpread by remember { mutableStateOf(1f) }
-    var unsharpScale by remember { mutableStateOf(1f) }
-    var bwCorrection by remember { mutableStateOf(true) }
-    var printGamma by remember { mutableStateOf(1f) }
-    var printGammaR by remember { mutableStateOf(1f) }
-    var printGammaG by remember { mutableStateOf(1f) }
-    var printGammaB by remember { mutableStateOf(1f) }
-    var lensBlurUm by remember { mutableStateOf(0f) }
-    var scannerBlurUm by remember { mutableStateOf(0f) }
-    var viewGlare by remember { mutableStateOf(0f) }
-    var preflashExposure by remember { mutableStateOf(0f) }
-    var preflashM by remember { mutableStateOf(0f) }
-    var preflashY by remember { mutableStateOf(0f) }
-    var filtrationM by remember { mutableStateOf(0f) }
-    var filtrationY by remember { mutableStateOf(0f) }
-    var diffusionStrength by remember { mutableStateOf(0f) }
-    var diffusionFamily by remember { mutableIntStateOf(0) }
-    var diffusionSize by remember { mutableStateOf(1f) }
-    var diffusionWarmth by remember { mutableStateOf(0f) }
-    var paperIndex by remember { mutableIntStateOf(0) }
+    var printExpEv by remember { mutableStateOf(saved?.printExposureCompensationEv ?: 0f) }
+    var autoPrint by remember { mutableStateOf(engPick(saved?.autoPrintExposure, effectiveMode != EngineMode.DIGITAL_SIM)) }
+    var scatterScale by remember { mutableStateOf(engPick(saved?.scatterScale, selected.scatterScaleDefault)) }
+    var halationSize by remember { mutableStateOf(engPick(saved?.halationSize, 1f)) }
+    var boostScale by remember { mutableStateOf(engPick(saved?.boostScale, 1f)) }
+    var grainSize by remember {
+        mutableStateOf(saved?.grainSize ?: when (effectiveMode) {
+            EngineMode.DIGITAL_SIM -> simDefsInit.grainSize
+            else -> selected.grainSizeDefault
+        })
+    }
+    var dirAmount by remember { mutableStateOf(engPick(saved?.dirAmount, 1f)) }
+    var dirSpread by remember { mutableStateOf(engPick(saved?.dirSpread, 1f)) }
+    var unsharpScale by remember { mutableStateOf(saved?.unsharpScale ?: 1f) }
+    var bwCorrection by remember { mutableStateOf(saved?.bwCorrection ?: true) }
+    var printGamma by remember { mutableStateOf(engPick(saved?.printGamma, selected.printGammaDefault)) }
+    var printGammaR by remember { mutableStateOf(engPick(saved?.printGammaR, selected.printGammaRDefault)) }
+    var printGammaG by remember { mutableStateOf(engPick(saved?.printGammaG, selected.printGammaGDefault)) }
+    var printGammaB by remember { mutableStateOf(engPick(saved?.printGammaB, selected.printGammaBDefault)) }
+    var lensBlurUm by remember { mutableStateOf(saved?.lensBlurUm ?: 0f) }
+    var scannerBlurUm by remember {
+        mutableStateOf(saved?.scannerBlurUm ?: when (effectiveMode) {
+            EngineMode.DIGITAL_SIM -> 0f
+            else -> 6f
+        })
+    }
+    var viewGlare by remember { mutableStateOf(engPick(saved?.viewGlare, if (effectiveMode == EngineMode.DIGITAL_SIM) 0f else DEFAULT_VIEW_GLARE)) }
+    var preflashExposure by remember { mutableStateOf(engPick(saved?.preflashExposure, 0f)) }
+    var preflashM by remember { mutableStateOf(engPick(saved?.preflashM, 0f)) }
+    var preflashY by remember { mutableStateOf(engPick(saved?.preflashY, 0f)) }
+    var filtrationM by remember { mutableStateOf(engPick(saved?.filtrationM, 0f)) }
+    var filtrationY by remember { mutableStateOf(engPick(saved?.filtrationY, 0f)) }
+    var diffusionStrength by remember { mutableStateOf(engPick(saved?.diffusionStrength, 0f)) }
+    var diffusionFamily by remember { mutableIntStateOf(engPick(saved?.diffusionFamily, 0)) }
+    var diffusionSize by remember { mutableStateOf(engPick(saved?.diffusionSize, 1f)) }
+    var diffusionWarmth by remember { mutableStateOf(engPick(saved?.diffusionWarmth, 0f)) }
+    var starFilterType by remember {
+        mutableIntStateOf(STAR_FILTER_OFF)
+    }
+    // Adaptive per-film defaults: switching stock in the picker (with no saved
+    // per-photo state) resets the film-profile sliders to that stock's
+    // researched defaults, so the sheet always starts from the recommended
+    // values for the selected film.
+    LaunchedEffect(selected.profileId, effectiveMode, stateRevision) {
+        if (lookSource == null) {
+            if (effectiveMode == EngineMode.DIGITAL_SIM) {
+                val d = DigitalSimDefaults.forFilm(selected)
+                // Mode-aware default (post-beta.83 local): Digital = 1.0, or 0
+                // for films with halationScaleDefault 0 (bastibe cores) --
+                // mirrors DevelopWorker sentinel resolution. Physics branch
+                // below uses halationScaleDefault directly (Gold 200 = 2.0).
+                halationScale = selected.digitalHalationScaleEff
+                grainScale = d.grainScale
+                grainSize = d.grainSize
+                scatterScale = 1f
+                printGamma = 1f
+                printGammaR = 1f
+                printGammaG = 1f
+                printGammaB = 1f
+                scannerBlurUm = 0f
+                viewGlare = 0f
+                bloomScale = 0f
+                autoPrint = false
+            } else {
+                halationScale = selected.halationScaleDefault
+                grainScale = selected.grainScaleDefault
+                grainSize = selected.grainSizeDefault
+                scatterScale = selected.scatterScaleDefault
+                printGamma = selected.printGammaDefault
+                printGammaR = selected.printGammaRDefault
+                printGammaG = selected.printGammaGDefault
+                printGammaB = selected.printGammaBDefault
+                scannerBlurUm = 6f
+                viewGlare = DEFAULT_VIEW_GLARE
+                bloomScale = 0f
+            }
+        }
+    }
+    var paperIndex by remember {
+        mutableIntStateOf(
+            saved?.paperProfileId
+                ?.takeIf { it.isNotBlank() }
+                ?.let { pid -> selected.paperOptions().indexOf(pid) }
+                ?.takeIf { it >= 0 } ?: 0
+        )
+    }
+    // Load reference defaults for the selected film+paper pack and initialize
+    // the parity values (saved overrides when the photo matches, legacy-sheet
+    // translation for pre-parity saved states, otherwise pure defaults).
+    // Switching film/paper resets to that pack's reference defaults, mirroring
+    // the reference GUI's apply_profile_defaults.
+    LaunchedEffect(selected.profileId, paperIndex, effectiveMode, stateRevision) {
+        if (effectiveMode == EngineMode.SPEKTRAFILM) {
+            val paperPid = selected.paperOptions().getOrNull(paperIndex)
+                ?: selected.paperProfileId ?: ""
+            val defs = loadSpektraPackDefaults(context, selected, paperPid, packDefaultsCache)
+            spektraDefaults = defs
+            val base = LinkedHashMap(defs)
+            val src = lookSource
+            val sameSaved = src != null && src.filmProfileId == selected.profileId &&
+                (src.paperProfileId.isBlank() || src.paperProfileId == paperPid)
+            if (src != null && sameSaved) {
+                if (src.spektraOverrides.isNotBlank()) {
+                    base.putAll(SpektraDevelop.parseKv(src.spektraOverrides))
+                } else {
+                    applyLegacySavedToSpektra(base, src)
+                }
+            }
+            if (base.isNotEmpty() && !(src != null && sameSaved && src.spektraOverrides.isNotBlank())) {
+                // Keep the quick gamut segmented (Prefs/saved) in sync when no
+                // explicit parity output-space override was restored.
+                base["io.output_color_space"] = if (gamutIndex == 1) "Display P3" else "sRGB"
+            }
+            // App UX default: Auto preview ON so slider changes are visible in
+            // the sheet's preview zone. The reference default is OFF; an
+            // explicitly saved OFF (stored in the overrides diff) is respected.
+            val savedExplicitAutoPreview = src != null && sameSaved && src.spektraOverrides.isNotBlank() &&
+                SpektraDevelop.parseKv(src.spektraOverrides).containsKey("workflow.auto_preview")
+            if (!savedExplicitAutoPreview) base["workflow.auto_preview"] = "1"
+            spektraValues.clear()
+            spektraValues.putAll(base)
+            if (autoPreviewInit) autoPreviewRev++ else autoPreviewInit = true
+        }
+    }
     val evAnnounced = when {
         ev > 0.01f -> "Exposure compensation, plus ${"%.1f".format(ev)}"
         ev < -0.01f -> "Exposure compensation, minus ${"%.1f".format(-ev)}"
@@ -909,24 +1278,380 @@ private fun RedevelopSheet(
     val evReset: () -> Unit = {
         if (ev != 0f) {
             ev = 0f
+            spektraValues["camera.exposure_compensation_ev"] =
+                spektraDefaults["camera.exposure_compensation_ev"] ?: "0"
+            autoPreviewRev++
             if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
     }
-    val films = Film.entries
-    val pagerState = rememberPagerState(initialPage = films.indexOf(selected)) { films.size }
+    // beta.73: Digital Sim re-develop lists only verified stocks.
+    val films = Film.visibleFilms(effectiveMode == EngineMode.DIGITAL_SIM)
+    val pagerState = rememberPagerState(initialPage = films.indexOf(selected).coerceAtLeast(0)) { films.size }
+    LaunchedEffect(selected) {
+        val idx = films.indexOf(selected)
+        if (idx >= 0 && idx != pagerState.currentPage) pagerState.scrollToPage(idx)
+    }
     LaunchedEffect(pagerState.currentPage) {
-        val picked = films[pagerState.currentPage]
+        val picked = films.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
         if (picked != selected) {
             selected = picked
             paperIndex = 0
+            if ("print" in openSections && picked.path != FilmPath.NEGATIVE_PRINT) {
+                openSections = (openSections - "print") + "film"
+            }
             if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
     }
+    // Derived labels so each collapsed card summarises what is set without opening it.
+    val evText = when {
+        ev > 0.01f -> "EV +${"%.1f".format(ev)}"
+        ev < -0.01f -> "EV ${"%.1f".format(ev)}"
+        else -> "EV 0.0"
+    }
+    val rotationLabels = listOf("Auto", "0°", "90°", "180°", "270°")
+    val diffusionFamilies = listOf("Blk Pro-Mist", "Pro-Mist", "Glimmerglass", "CineBloom")
+    val filmChanges = mutableListOf<String>()
+    if (halationScale != selected.halationScaleDefault) filmChanges += "Halation ${"%.1f".format(halationScale)}×"
+    if (grainScale != selected.grainScaleDefault) filmChanges += "Grain ${"%.1f".format(grainScale)}×"
+    if (bloomScale != 0f) filmChanges += "Bloom ${"%.1f".format(bloomScale)}×"
+    if (caScale != 0f) filmChanges += "CA ${"%.1f".format(caScale)}×"
+    if (effectiveMode == EngineMode.SPEKTRAFILM && scatterScale != selected.scatterScaleDefault) filmChanges += "Scatter ${"%.1f".format(scatterScale)}×"
+    if (halationSize != 1f) filmChanges += "Halation size ${"%.2f".format(halationSize)}×"
+    if (boostScale != 1f) filmChanges += "${if (effectiveMode == EngineMode.DIGITAL_SIM) "Highlight tone" else "Highlight boost"} ${"%.1f".format(boostScale)}×"
+    if (dirAmount != 1f) filmChanges += "${if (effectiveMode == EngineMode.DIGITAL_SIM) "LUT amount" else "DIR"} ${"%.2f".format(dirAmount)}×"
+    if (dirSpread != 1f) filmChanges += "${if (effectiveMode == EngineMode.DIGITAL_SIM) "Color Chrome" else "DIR spread"} ${"%.2f".format(dirSpread)}×"
+    if (grainSize != selected.grainSizeDefault) filmChanges += "Grain size ${"%.2f".format(grainSize)}×"
+    val printChanges = mutableListOf<String>()
+    if (printExpEv > 0.01f || printExpEv < -0.01f) printChanges += "Print EV ${if (printExpEv > 0) "+" else ""}${"%.1f".format(printExpEv)}"
+    if (!autoPrint) printChanges += "Auto print off"
+    if (printGamma != selected.printGammaDefault) printChanges += "Gamma ${"%.2f".format(printGamma)}×"
+    if (printGammaR != 1f) printChanges += "R ${"%.2f".format(printGammaR)}×"
+    if (printGammaG != 1f) printChanges += "G ${"%.2f".format(printGammaG)}×"
+    if (printGammaB != 1f) printChanges += "B ${"%.2f".format(printGammaB)}×"
+    if (filtrationM != 0f) printChanges += "M ${filtrationM.toInt()} CC"
+    if (filtrationY != 0f) printChanges += "Y ${filtrationY.toInt()} CC"
+    if (preflashExposure != 0f) printChanges += "Preflash ${"%.2f".format(preflashExposure)}"
+    if (preflashM != 0f) printChanges += "Preflash M ${preflashM.toInt()} CC"
+    if (preflashY != 0f) printChanges += "Preflash Y ${preflashY.toInt()} CC"
+    if (abs(viewGlare - DEFAULT_VIEW_GLARE) > 1e-4f) printChanges += "Veil ${String.format(Locale.US, "%.1f", viewGlare * 100)}%"
+    val opticsChanges = mutableListOf<String>()
+    if (lensBlurUm != 0f) opticsChanges += "Lens blur ${lensBlurUm.toInt()} µm"
+    if (scannerBlurUm != 0f) opticsChanges += "Scanner blur ${scannerBlurUm.toInt()} µm"
+    if (effectiveMode == EngineMode.DIGITAL_SIM) {
+        if (claritySteps != 0f) opticsChanges += "Clarity ${"%+.1f".format(claritySteps)}"
+        if (unsharpScale != 1f) opticsChanges += "Sharpening ${"%.1f".format(unsharpScale)}×"
+    } else if (unsharpScale != 1f) opticsChanges += "Unsharp ${"%.1f".format(unsharpScale)}×"
+    if (effectiveMode == EngineMode.SPEKTRAFILM && !bwCorrection) opticsChanges += "B/W correction off"
+    val diffusionChanged = diffusionStrength != 0f || diffusionFamily != 0 || diffusionSize != 1f || diffusionWarmth != 0f
+    fun summarize(changes: List<String>): String =
+        if (changes.isEmpty()) "Stock defaults" else changes.joinToString(" · ")
+
+    fun currentTweaks(): RedevelopTweaks {
+        val paperPid = selected.paperOptions().getOrNull(paperIndex) ?: selected.paperProfileId ?: ""
+        val spektraOv = if (effectiveMode == EngineMode.SPEKTRAFILM) {
+            SpektraDevelop.formatOverrides(spektraValues, spektraDefaults)
+        } else ""
+        return RedevelopTweaks(
+            halationScale = halationScale, grainScale = grainScale, bloomScale = bloomScale, caScale = caScale,
+            printExposureCompensationEv = printExpEv, autoPrintExposure = autoPrint,
+            scatterScale = scatterScale, halationSize = halationSize, boostScale = boostScale,
+            grainSize = grainSize, dirAmount = dirAmount, dirSpread = dirSpread,
+            unsharpScale = unsharpScale, bwCorrection = bwCorrection,
+            printGamma = printGamma, printGammaR = printGammaR, printGammaG = printGammaG, printGammaB = printGammaB,
+            lensBlurUm = lensBlurUm, scannerBlurUm = scannerBlurUm, viewGlare = viewGlare,
+            preflashExposure = preflashExposure, preflashM = preflashM, preflashY = preflashY,
+            filtrationM = filtrationM, filtrationY = filtrationY,
+            diffusionStrength = diffusionStrength, diffusionFamily = diffusionFamily,
+            diffusionSize = diffusionSize, diffusionWarmth = diffusionWarmth,
+            starFilterType = starFilterType, paperProfileId = paperPid,
+            engineMode = effectiveMode, drMode = drMode, claritySteps = claritySteps,
+            spektraOverrides = spektraOv,
+        )
+    }
+    // Explicit Develop creates a new full-resolution JPEG. The worker saves
+    // this job's exact state on the NEW uri (never on the unchanged source).
+    val applyRedevelop: () -> Unit = {
+        val rotationCw = if (rotationIndex == 0) -1 else (rotationIndex - 1) * 90
+        onDevelop(selected, ev, gamutIndex, rotationCw, currentTweaks())
+    }
+
+    // Shared look snapshot/apply helpers: Copy look, Paste look, Reset all and
+    // Develop all read the same state representation (Prefs.RedevelopState).
+    fun snapshotState(): Prefs.RedevelopState {
+        val tw = currentTweaks()
+        return Prefs.RedevelopState(
+            filmProfileId = selected.profileId,
+            ev = ev,
+            gamut = gamutIndex.coerceIn(0, 1),
+            rotationIndex = rotationIndex.coerceIn(0, 4),
+            paperProfileId = tw.paperProfileId,
+            halationScale = tw.halationScale,
+            grainScale = tw.grainScale,
+            bloomScale = tw.bloomScale,
+            caScale = tw.caScale,
+            printExposureCompensationEv = tw.printExposureCompensationEv,
+            autoPrintExposure = tw.autoPrintExposure,
+            scatterScale = tw.scatterScale,
+            halationSize = tw.halationSize,
+            boostScale = tw.boostScale,
+            grainSize = tw.grainSize,
+            dirAmount = tw.dirAmount,
+            dirSpread = tw.dirSpread,
+            unsharpScale = tw.unsharpScale,
+            bwCorrection = tw.bwCorrection,
+            printGamma = tw.printGamma,
+            printGammaR = tw.printGammaR,
+            printGammaG = tw.printGammaG,
+            printGammaB = tw.printGammaB,
+            lensBlurUm = tw.lensBlurUm,
+            scannerBlurUm = tw.scannerBlurUm,
+            viewGlare = tw.viewGlare,
+            preflashExposure = tw.preflashExposure,
+            preflashM = tw.preflashM,
+            preflashY = tw.preflashY,
+            filtrationM = tw.filtrationM,
+            filtrationY = tw.filtrationY,
+            diffusionStrength = tw.diffusionStrength,
+            diffusionFamily = tw.diffusionFamily,
+            diffusionSize = tw.diffusionSize,
+            diffusionWarmth = tw.diffusionWarmth,
+            starFilterType = tw.starFilterType,
+            engineMode = tw.engineMode.name,
+            drMode = tw.drMode,
+            claritySteps = tw.claritySteps,
+            spektraOverrides = tw.spektraOverrides,
+        )
+    }
+
+    // Applies a look (or stock defaults for the current film/engine when null)
+    // to every sheet control. Paste keeps the target photo's rotation.
+    fun applyState(src: Prefs.RedevelopState?, keepRotation: Boolean) {
+        val film = if (src != null) {
+            Film.entries.firstOrNull { it.profileId == src.filmProfileId } ?: return
+        } else selected
+        val mode = if (src != null) {
+            runCatching { EngineMode.valueOf(src.engineMode) }.getOrDefault(EngineMode.SPEKTRAFILM)
+        } else effectiveMode
+        val s = src ?: stockRedevelopState(film, mode, Prefs.gamut, Prefs.drMode)
+        val keepRotationIndex = rotationIndex
+        selected = film
+        effectiveMode = mode
+        paperIndex = if (mode == EngineMode.SPEKTRAFILM) {
+            val opts = film.paperOptions()
+            if (s.paperProfileId.isBlank()) 0
+            else opts.indexOf(s.paperProfileId).takeIf { it >= 0 } ?: 0
+        } else 0
+        ev = s.ev
+        gamutIndex = s.gamut.coerceIn(0, 1)
+        drMode = s.drMode
+        claritySteps = s.claritySteps
+        rotationIndex = if (keepRotation) keepRotationIndex else s.rotationIndex.coerceIn(0, 4)
+        halationScale = s.halationScale
+        grainScale = s.grainScale
+        bloomScale = s.bloomScale
+        caScale = s.caScale
+        printExpEv = s.printExposureCompensationEv
+        autoPrint = s.autoPrintExposure
+        scatterScale = s.scatterScale
+        halationSize = s.halationSize
+        boostScale = s.boostScale
+        grainSize = s.grainSize
+        dirAmount = s.dirAmount
+        dirSpread = s.dirSpread
+        unsharpScale = s.unsharpScale
+        bwCorrection = s.bwCorrection
+        printGamma = s.printGamma
+        printGammaR = s.printGammaR
+        printGammaG = s.printGammaG
+        printGammaB = s.printGammaB
+        lensBlurUm = s.lensBlurUm
+        scannerBlurUm = s.scannerBlurUm
+        viewGlare = s.viewGlare
+        preflashExposure = s.preflashExposure
+        preflashM = s.preflashM
+        preflashY = s.preflashY
+        filtrationM = s.filtrationM
+        filtrationY = s.filtrationY
+        diffusionStrength = s.diffusionStrength
+        diffusionFamily = s.diffusionFamily
+        diffusionSize = s.diffusionSize
+        diffusionWarmth = s.diffusionWarmth
+        starFilterType = s.starFilterType
+        // lookSource drives the pack/overrides loader; null = stock sheet.
+        lookSource = src
+        stateRevision++
+        autoPreviewRev++
+    }
+
+    fun isStockState(): Boolean {
+        val cur = snapshotState()
+        val stock = stockRedevelopState(selected, effectiveMode, Prefs.gamut, Prefs.drMode)
+        if (cur.copy(spektraOverrides = "") != stock.copy(spektraOverrides = "")) return false
+        if (effectiveMode == EngineMode.SPEKTRAFILM) {
+            val defs = loadSpektraPackDefaults(context, selected, stock.paperProfileId, packDefaultsCache)
+            val expected = LinkedHashMap(defs)
+            if (expected.isNotEmpty()) expected["io.output_color_space"] = if (stock.gamut == 1) "Display P3" else "sRGB"
+            expected["workflow.auto_preview"] = "1"
+            if (spektraValues.toMap() != expected) return false
+        }
+        return true
+    }
+
+    val copyLookAction: () -> Unit = {
+        val look = snapshotState().copy(rotationIndex = 0)
+        Prefs.saveCopiedLook(context, look)
+        clipboard = look
+        if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        Toast.makeText(
+            context,
+            context.getString(R.string.look_copied, selected.displayLabel(effectiveMode == EngineMode.DIGITAL_SIM)),
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    val pasteLookAction: () -> Unit = {
+        val look = clipboard
+        if (look != null) {
+            val film = Film.entries.firstOrNull { it.profileId == look.filmProfileId }
+            val mode = runCatching { EngineMode.valueOf(look.engineMode) }.getOrDefault(EngineMode.SPEKTRAFILM)
+            var valid = film != null && film in Film.visibleFilms(mode == EngineMode.DIGITAL_SIM)
+            if (valid && film != null) {
+                valid = if (mode == EngineMode.DIGITAL_SIM) {
+                    runCatching {
+                        context.assets.open("packs_sim/${film.profileId}/pack.sha256")
+                            .use { it.readBytes().isNotEmpty() }
+                    }.getOrDefault(false)
+                } else {
+                    val opts = film.paperOptions()
+                    val paperOk = look.paperProfileId.isBlank() || look.paperProfileId in opts
+                    val paperPid = look.paperProfileId.takeIf { it.isNotBlank() }
+                        ?: opts.firstOrNull() ?: film.paperProfileId ?: ""
+                    val packId = if (paperPid.isBlank() || paperPid == film.paperProfileId) film.profileId
+                        else "${film.profileId}__$paperPid"
+                    paperOk && runCatching {
+                        context.assets.open("packs/$packId/defaults.kv").use { it.readBytes().isNotEmpty() }
+                    }.getOrDefault(false)
+                }
+            }
+            if (!valid || film == null) {
+                Toast.makeText(context, R.string.look_paste_unavailable, Toast.LENGTH_SHORT).show()
+            } else {
+                applyState(look, keepRotation = true)
+                if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.look_pasted, film.displayLabel(mode == EngineMode.DIGITAL_SIM)),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    val resetAllAction: () -> Unit = {
+        applyState(null, keepRotation = false)
+        if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        Toast.makeText(context, R.string.look_reset_done, Toast.LENGTH_SHORT).show()
+    }
+    val canResetAll = !isStockState()
+
+    val previewEngine = remember(context) { NativeFilmEngine(context.applicationContext) }
+    val previewMutex = remember { Mutex() }
+    var previewBusy by remember { mutableStateOf(false) }
+    var previewError by remember { mutableStateOf<String?>(null) }
+    val autoPreviewOn = effectiveMode == EngineMode.DIGITAL_SIM ||
+        SpektraDevelop.isBoolTrue(spektraValues["workflow.auto_preview"] ?: "0")
+    // Digital controls use the same live-preview path; one effect avoids
+    // touching every legacy slider callback individually.
+    LaunchedEffect(
+        effectiveMode, selected.profileId, halationScale, grainScale, bloomScale, caScale,
+        printExpEv, autoPrint, scatterScale, halationSize, boostScale, grainSize,
+        dirAmount, dirSpread, unsharpScale, bwCorrection,
+        printGamma, printGammaR, printGammaG, printGammaB,
+        lensBlurUm, scannerBlurUm, viewGlare,
+        preflashExposure, preflashM, preflashY, filtrationM, filtrationY,
+        diffusionStrength, diffusionFamily, diffusionSize, diffusionWarmth,
+        paperIndex, drMode, claritySteps,
+    ) {
+        if (effectiveMode == EngineMode.DIGITAL_SIM) {
+            autoPreviewRev++
+            autoPreviewInit = true
+        }
+    }
+    LaunchedEffect(autoPreviewOn, autoPreviewRev, isDeveloping) {
+        if (!autoPreviewOn || autoPreviewRev == 0 || autoPreviewRev == autoPreviewApplied) return@LaunchedEffect
+        val sourceDng = dngPath ?: return@LaunchedEffect
+        if (isDeveloping) return@LaunchedEffect
+        delay(350)
+        val requestRev = autoPreviewRev
+        previewMutex.withLock {
+            // A newer slider revision supersedes this request before native work starts.
+            if (autoPreviewRev != requestRev) return@withLock
+            autoPreviewApplied = requestRev
+            previewBusy = true
+            previewError = null
+            val out = File(context.cacheDir, "develop_preview_${photoKey.hashCode()}.jpg")
+            try {
+                val sidecar = runCatching {
+                    org.json.JSONObject(File(sourceDng.replace(".dng", ".json")).readText())
+                }.getOrNull()
+                val bias = sidecar?.optDouble("appliedAeBiasEv", Exposure.AE_BIAS_EV.toDouble())?.toFloat()
+                    ?.takeIf { it.isFinite() }?.coerceIn(-4f, 4f) ?: Exposure.AE_BIAS_EV
+                val sceneEv = sidecar?.optDouble("evCompensationEv", 0.0)?.toFloat()
+                    ?.takeIf { it.isFinite() }?.coerceIn(-4f, 4f) ?: 0f
+                val drGain = sidecar?.optDouble("drGainEv", 0.0)?.toFloat()
+                    ?.takeIf { it.isFinite() }?.coerceIn(0f, 2f) ?: 0f
+                val rotationCw = if (rotationIndex != 0) (rotationIndex - 1) * 90 else {
+                    if (sidecar == null || !sidecar.has("sensorRotation")) -1 else com.filmcamera.capture.DngCapture.sidecarRotationCw(sidecar)  // incl. teleconverter 180°
+                }
+                val tweaks = currentTweaks()
+                // Spektra only: merge the reference preview_mode overrides into the
+                // user's diff as a map (preview values win, no duplicate keys). Digital
+                // mode ignores Spektra overrides entirely.
+                val previewOverrides = if (effectiveMode == EngineMode.SPEKTRAFILM) {
+                    SpektraDevelop.withPreviewModeOverrides(tweaks.spektraOverrides)
+                } else ""
+                val previewTweaks = tweaks.copy(spektraOverrides = previewOverrides)
+                previewEngine.develop(
+                    DevelopRequest(
+                        dngFile = File(sourceDng),
+                        params = previewTweaks.toEngineParams(selected, ev, gamutIndex, rotationCw, drGain, previewScale = 0.18f),
+                        appliedAeBiasEv = bias,
+                        sceneEvCompensationEv = sceneEv,
+                        outputFile = out,
+                    ),
+                )
+                val rendered = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(out.absolutePath) }
+                if (autoPreviewRev == requestRev && rendered != null) {
+                    nativePreviewReady = true
+                    previewBmp = rendered
+                }
+                if (rendered == null) {
+                    CrashReporter.diag(context, "preview: decode returned null")
+                    previewError = "Preview unavailable"
+                }
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                CrashReporter.diag(context, "preview: ${e.javaClass.simpleName}: ${e.message}")
+                previewError = "Preview failed — Develop still uses full resolution"
+            } finally {
+                previewBusy = false
+                out.delete()
+                File(out.absolutePath + ".debug.json").delete()
+            }
+        }
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val ctx = LocalContext.current
+        // Fixed 94% bottom sheet: clears the status bar / display cutout instead
+        // of drawing edge-to-edge behind them.
+        val sheetHeight = maxHeight * 0.94f
+        val sheetHeightPx = with(LocalDensity.current) { sheetHeight.toPx() }
+        val handleInteraction = remember { MutableInteractionSource() }
+        val handleDragging by handleInteraction.collectIsDraggedAsState()
         // Scrim is a sibling *behind* the sheet, not a clickable parent: taps on
-        // the scrollable sheet (the wave controls at the bottom, the Develop
-        // button) can never fall through to it and silently dismiss the sheet.
+        // the scrollable sheet (the controls, the Develop button) can never fall
+        // through to it and silently dismiss the sheet.
         Box(
             modifier = Modifier.matchParentSize()
                 .background(Color.Black.copy(alpha = 0.45f))
@@ -935,391 +1660,988 @@ private fun RedevelopSheet(
                     onDismiss()
                 },
         )
-        // Sheet card: the blocking clickable sits on this fixed (non-scrolling)
-        // wrapper sized to the visible card, while the inner Column owns the
-        // scroll. All controls hit-test normally, and every touch inside the
-        // card is consumed here — never reaching the scrim behind it.
+        // Sheet card: fixed preview + pull strip, pinned film picker, scrollable
+        // category cards, pinned Develop button. The blocking clickable sits on
+        // this fixed wrapper so every touch inside the card is consumed and never
+        // reaches the scrim.
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .heightIn(max = maxHeight * 0.94f)
-                .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                .height(sheetHeight)
+                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
                 .background(Color(0xFF1C1C1E))
                 .clickable(
                     indication = null,
                     interactionSource = remember { MutableInteractionSource() },
                 ) {},
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp),
-            ) {
-            Box(
-                Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp, bottom = 2.dp)
-                    .size(width = 36.dp, height = 4.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(Color.White.copy(alpha = 0.3f)),
-            )
-            Text(
-                stringResource(R.string.redevelop_as),
-                fontFamily = FilmTokens.displayFont(), color = Color.White,
-                modifier = Modifier.padding(bottom = 8.dp), maxLines = 1, softWrap = false,
-            )
-            if (dngPath == null) {
-                Text(stringResource(R.string.redevelop_unavailable), color = Muted55, style = FilmTokens.CaptionStyle,
-                    modifier = Modifier.padding(vertical = 16.dp), maxLines = 2)
-            } else {
-                BoxWithConstraints(modifier = Modifier.fillMaxWidth().height(86.dp)) {
-                    val sidePad = ((maxWidth - 220.dp) / 2).coerceAtLeast(16.dp)
-                    HorizontalPager(
-                        state = pagerState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = sidePad),
-                        pageSpacing = 8.dp,
-                        flingBehavior = PagerDefaults.flingBehavior(
-                            state = pagerState,
-                            snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 400f),
-                        ),
-                    ) { page ->
-                        val f = films[page]
-                        val dist = abs(pagerState.currentPage - page + pagerState.currentPageOffsetFraction)
-                        val t = (1f - dist).coerceIn(0f, 1f)
-                        Column(
-                            modifier = Modifier.fillMaxSize().clickable { selected = f; scope.launch { pagerState.animateScrollToPage(page) } }
-                                .semantics { contentDescription = "Film ${f.label}" },
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
-                        ) {
-                            Text(
-                                f.label, fontFamily = FilmTokens.displayFont(),
-                                color = lerp(Muted55, Color(f.accentArgb), t),
-                                fontSize = (17.0 + 6.0 * t).sp, maxLines = 1, softWrap = false,
+            Column(modifier = Modifier.fillMaxSize()) {
+                // ---- Live preview zone: top of the bottom sheet ----
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(sheetHeight * previewHeightFraction)
+                        .background(Color.Black)
+                        .clipToBounds()
+                        .onSizeChanged { previewBoxW = it.width; previewBoxH = it.height }
+                        .pointerInput(photoKey) {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (previewZoom > 1.01f) {
+                                        previewZoom = 1f
+                                        previewPan = Offset.Zero
+                                    } else previewZoom = 2.5f
+                                },
                             )
-                            Text("ISO ${f.iso}", style = FilmTokens.DataTextStyle, color = Muted55.copy(alpha = t),
+                        }
+                        .pointerInput(photoKey) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val nextZoom = (previewZoom * zoom).coerceIn(1f, 6f)
+                                previewPan = clampPreviewPan(nextZoom, previewPan + pan)
+                                previewZoom = nextZoom
+                                previewPan = clampPreviewPan(nextZoom, previewPan)
+                            }
+                        },
+                ) {
+                    val pb = previewBmp
+                    if (pb != null) {
+                        Image(
+                            bitmap = pb.asImageBitmap(),
+                            contentDescription = "Developed photo preview. Pinch to zoom; double tap to reset.",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize().graphicsLayer {
+                                scaleX = previewZoom; scaleY = previewZoom
+                                translationX = previewPan.x; translationY = previewPan.y
+                            },
+                        )
+                    } else {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { }
+                    }
+                    // Minimal top-right controls only — no blocking title/caption pill.
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = RedevelopSheetPad, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        if (previewZoom > 1.01f) {
+                            Text(
+                                "Reset", color = Color.White, style = FilmTokens.CaptionStyle,
+                                modifier = Modifier.height(48.dp).glass(RoundedCornerShape(50))
+                                    .clickable { previewZoom = 1f; previewPan = Offset.Zero }
+                                    .padding(horizontal = 12.dp, vertical = 15.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(
+                            "Close", color = Color.White, style = FilmTokens.CaptionStyle,
+                            modifier = Modifier.height(48.dp).glass(RoundedCornerShape(50))
+                                .clickable { onDismiss() }
+                                .semantics { contentDescription = "Close Develop" }
+                                .padding(horizontal = 12.dp, vertical = 15.dp),
+                        )
+                    }
+                    previewError?.let {
+                        Text(
+                            it, color = Color.White, style = FilmTokens.CaptionStyle, maxLines = 2,
+                            modifier = Modifier.align(Alignment.BottomCenter).padding(RedevelopSheetPad)
+                                .glass(RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = isDeveloping || previewBusy,
+                        enter = fadeIn(), exit = fadeOut(),
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(RedevelopSheetPad),
+                    ) {
+                        Row(
+                            modifier = Modifier.glass(RoundedCornerShape(50)).padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(13.dp), color = accent, strokeWidth = 1.5.dp,
+                                trackColor = accent.copy(alpha = 0.25f),
+                            )
+                            Text(if (previewBusy) "Rendering preview" else "Developing", color = Color.White, style = FilmTokens.CaptionStyle, maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+                // Pull indicator: top of the controls panel (below the preview, above
+                // the film picker). Full-width 24dp grab strip; the boundary tracks
+                // the finger: drag down lowers the panel (taller preview), drag up
+                // pulls the panel up (shorter preview, more room for controls).
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(24.dp)
+                        .background(Color(0xFF1C1C1E))
+                        .draggable(
+                            orientation = Orientation.Vertical,
+                            state = rememberDraggableState { delta ->
+                                previewHeightFraction = (previewHeightFraction + delta / sheetHeightPx)
+                                    .coerceIn(0.15f, 0.60f)
+                            },
+                            interactionSource = handleInteraction,
+                            onDragStarted = {
+                                if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            },
+                        )
+                        .semantics { contentDescription = "Resize preview. Drag down to lower the controls panel, drag up to pull it up." },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 44.dp, height = 4.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(if (handleDragging) accent else Color.White.copy(alpha = 0.35f)),
+                    )
+                }
+                if (dngPath == null) {
+                    Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                        Text(
+                            stringResource(R.string.redevelop_unavailable), color = Muted55, style = FilmTokens.CaptionStyle,
+                            modifier = Modifier.padding(horizontal = RedevelopSheetPad), maxLines = 2,
+                        )
+                    }
+                    Box(modifier = Modifier.padding(bottom = bottomSystemInset() + 12.dp))
+                } else {
+                    // Film picker stays pinned so changing stock never loses your place.
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth().height(54.dp)) {
+                        val sidePad = ((maxWidth - 220.dp) / 2).coerceAtLeast(RedevelopSheetPad)
+                        HorizontalPager(
+                            state = pagerState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = sidePad),
+                            pageSpacing = 8.dp,
+                            flingBehavior = PagerDefaults.flingBehavior(
+                                state = pagerState,
+                                snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 400f),
+                            ),
+                        ) { page ->
+                            val f = films[page]
+                            val dist = abs(pagerState.currentPage - page + pagerState.currentPageOffsetFraction)
+                            val t = (1f - dist).coerceIn(0f, 1f)
+                            Column(
+                                modifier = Modifier.fillMaxSize().clickable { selected = f; scope.launch { pagerState.animateScrollToPage(page) } }
+                                    .semantics { contentDescription = "Film ${f.displayLabel(effectiveMode == EngineMode.DIGITAL_SIM)}" },
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                Text(
+                                    f.displayLabel(effectiveMode == EngineMode.DIGITAL_SIM), fontFamily = FilmTokens.displayFont(),
+                                    color = lerp(Muted55, Color(f.accentArgb), t),
+                                    fontSize = (15.0 + 4.0 * t).sp, maxLines = 1, softWrap = false,
+                                )
+                                Text("ISO ${f.iso}", style = FilmTokens.DataTextStyle.copy(fontSize = 9.sp), color = Muted55.copy(alpha = t),
+                                    maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                    // Look clipboard actions: slim pill row directly under the film picker.
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(horizontal = RedevelopSheetPad, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RedevelopLookPill(
+                            label = stringResource(R.string.look_copy),
+                            enabled = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = copyLookAction,
+                        )
+                        RedevelopLookPill(
+                            label = stringResource(R.string.look_paste),
+                            enabled = clipboard != null,
+                            modifier = Modifier.weight(1f),
+                            onClick = pasteLookAction,
+                        )
+                        RedevelopLookPill(
+                            label = stringResource(R.string.look_reset_all),
+                            enabled = canResetAll,
+                            modifier = Modifier.weight(1f),
+                            onClick = { if (canResetAll) showResetConfirm = true },
+                        )
+                    }
+                    val categories = if (effectiveMode == EngineMode.SPEKTRAFILM) listOf(
+                        "quick" to "Quick", "capture" to "Camera & Film", "print" to "Print",
+                        "finish" to "Scan & Output", "advanced" to "Advanced",
+                    ) else listOf(
+                        "quick" to "Quick", "look" to "Look", "print" to "Print", "optics" to "Optics",
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                            .padding(horizontal = RedevelopSheetPad, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for ((key, label) in categories) {
+                            RedevelopCategoryChip(label, activeCategory == key && filterQuery.isBlank(), accent) {
+                                activeCategory = key
+                                filterQuery = ""
+                                openSections = when (key) {
+                                    "quick" -> setOf("exposure")
+                                    "capture" -> setOf(if (effectiveMode == EngineMode.SPEKTRAFILM) "spk-camera" else "film")
+                                    "look" -> setOf("film")
+                                    "print" -> setOf(if (effectiveMode == EngineMode.SPEKTRAFILM) "spk-print" else "print")
+                                    "finish" -> setOf("spk-scan")
+                                    "optics" -> setOf("optics")
+                                    else -> if (effectiveMode == EngineMode.SPEKTRAFILM) setOf("spk-workflow") else emptySet()
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = RedevelopSheetPad, vertical = 4.dp)
+                            .height(48.dp).clip(RoundedCornerShape(14.dp)).background(Color(0xFF2C2C2E))
+                            .padding(horizontal = RedevelopSheetPad),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BasicTextField(
+                            value = filterQuery,
+                            onValueChange = { filterQuery = it },
+                            singleLine = true,
+                            textStyle = FilmTokens.BodyStyle.copy(color = Color.White),
+                            cursorBrush = SolidColor(accent),
+                            modifier = Modifier.weight(1f),
+                            decorationBox = { inner ->
+                                if (filterQuery.isEmpty()) Text("Filter settings — grain, gamma, blur…", color = Muted55, style = FilmTokens.BodyStyle, maxLines = 1)
+                                inner()
+                            },
+                        )
+                        if (filterQuery.isNotEmpty()) {
+                            Text(
+                                "Clear", color = accent, style = FilmTokens.CaptionStyle,
+                                modifier = Modifier.height(48.dp).clickable { filterQuery = "" }
+                                    .semantics { contentDescription = "Clear settings filter" }
+                                    .padding(start = RedevelopSheetPad, top = 15.dp, bottom = 15.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    // Scrollable stack of category cards.
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .verticalScroll(listScroll)
+                            .padding(horizontal = RedevelopSheetPad),
+                    ) {
+                        Spacer(Modifier.height(8.dp))
+
+                        val quickQuery = filterQuery.trim().lowercase(Locale.US)
+                        val showQuickCards = (activeCategory == "quick" && quickQuery.isEmpty()) ||
+                            (quickQuery.isNotEmpty() && "quick engine spektra digital exposure compensation ev colour color rotation dynamic range".contains(quickQuery))
+                        if (showQuickCards) {
+                        // ---- Engine (cross-mode re-develop toggle) ----
+                        RedevelopCard(
+                            title = "Engine",
+                            summary = if (effectiveMode == EngineMode.DIGITAL_SIM) "Digital" else "Spektra",
+                            expanded = filterQuery.isNotEmpty() || "engine" in openSections,
+                            hasChanges = false,
+                            accent = accent, reduceMotion = reduceMotion,
+                            onToggle = {
+                                openSections = if ("engine" in openSections) openSections - "engine" else openSections + "engine"
+                            },
+                        ) {
+                            RedevelopCardInset {
+                                IosSegmented(
+                                    options = EngineMode.entries.map { it.displayLabel() },
+                                    selected = if (effectiveMode == EngineMode.DIGITAL_SIM) 1 else 0,
+                                    accent = accent,
+                                    reduceMotion = reduceMotion,
+                                    description = "Engine mode",
+                                ) { idx ->
+                                    val target = if (idx == 1) EngineMode.DIGITAL_SIM else EngineMode.SPEKTRAFILM
+                                    if (target != effectiveMode) {
+                                        effectiveMode = target
+                                        if (target == EngineMode.DIGITAL_SIM) {
+                                            selected = selected.counterpartForMode(true)
+                                        } else if (selected.simOnly) {
+                                            selected = selected.counterpartForMode(false)
+                                        }
+                                        paperIndex = 0
+                                    }
+                                }
+                                Text(
+                                    when (effectiveMode) {
+                                        EngineMode.DIGITAL_SIM -> "Digital film recipes: measured color LUT cores on a neutral digital base — no virtual negative."
+                                        else -> "Physical film simulation: RAW exposes a virtual negative (measured film curves), then prints and scans — grain and halation formed in the negative."
+                                    },
+                                    color = Muted55, style = FilmTokens.CaptionStyle,
+                                    modifier = Modifier.padding(top = 8.dp),
+                                )
+                                if (modeMismatch) {
+                                    Text(
+                                        "Originally developed in ${if (savedMode == EngineMode.DIGITAL_SIM) "Digital" else "Spektra"} — engine-specific sliders reset",
+                                        color = Muted55, style = FilmTokens.CaptionStyle,
+                                        modifier = Modifier.padding(top = 4.dp), maxLines = 2,
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+
+                        // ---- Exposure ----
+                        RedevelopCard(
+                            title = "Exposure",
+                            summary = if (ev != 0f) evText else "Stock default",
+                            expanded = filterQuery.isNotEmpty() || "exposure" in openSections,
+                            hasChanges = ev != 0f,
+                            accent = accent, reduceMotion = reduceMotion,
+                            onToggle = {
+                                openSections = if ("exposure" in openSections) openSections - "exposure" else openSections + "exposure"
+                            },
+                        ) {
+                            RedevelopCardInset {
+                                Row(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        stringResource(R.string.redevelop_exposure),
+                                        style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false,
+                                        modifier = Modifier.alignByBaseline(),
+                                    )
+                                    Spacer(Modifier.weight(1f))
+                                    Text(
+                                        text = evText,
+                                        style = FilmTokens.DataTextStyle,
+                                        color = if (ev != 0f) accent else Muted55,
+                                        maxLines = 1, softWrap = false,
+                                        modifier = Modifier
+                                            .alignByBaseline()
+                                            .clickable(enabled = ev != 0f) { evReset() }
+                                            .semantics { contentDescription = evResetDesc }
+                                            .padding(vertical = 4.dp),
+                                    )
+                                }
+                                RedevelopEvSlider(
+                                    value = ev,
+                                    onValue = {
+                                        ev = it
+                                        spektraValues["camera.exposure_compensation_ev"] =
+                                            SpektraDevelop.formatNumber(it.toDouble())
+                                        autoPreviewRev++
+                                    },
+                                    accent = accent,
+                                    hapticsOn = Prefs.haptics,
+                                    description = evAnnounced,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    for (tick in listOf("-2", "0", "+2")) {
+                                        Text(
+                                            tick, style = FilmTokens.DataTextStyle.copy(fontSize = 10.sp),
+                                            color = Muted55.copy(alpha = 0.7f), maxLines = 1, softWrap = false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+
+                        // ---- Colour & rotation ----
+                        RedevelopCard(
+                            title = "Colour & rotation",
+                            summary = "${if (gamutIndex == 1) "Display P3" else "sRGB"} · ${rotationLabels[rotationIndex.coerceIn(0, 4)]}",
+                            expanded = filterQuery.isNotEmpty() || "colour" in openSections,
+                            hasChanges = rotationIndex != 0,
+                            accent = accent, reduceMotion = reduceMotion,
+                            onToggle = {
+                                openSections = if ("colour" in openSections) openSections - "colour" else openSections + "colour"
+                            },
+                        ) {
+                            RedevelopCardInset {
+                                Text("Colour space", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
+                                Spacer(Modifier.height(8.dp))
+                                IosSegmented(
+                                    options = listOf("sRGB", "Display P3"),
+                                    selected = gamutIndex,
+                                    accent = accent,
+                                    reduceMotion = reduceMotion,
+                                    description = "Colour space",
+                                ) {
+                                    gamutIndex = it.coerceIn(0, 1)
+                                    spektraValues["io.output_color_space"] =
+                                        if (gamutIndex == 1) "Display P3" else "sRGB"
+                                    autoPreviewRev++
+                                }
+                                if (effectiveMode == EngineMode.DIGITAL_SIM) {
+                                    Spacer(Modifier.height(14.dp))
+                                    Text("Dynamic range", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
+                                    Spacer(Modifier.height(8.dp))
+                                    IosSegmented(
+                                        options = listOf("DR100", "DR200", "DR400", "DR Auto"),
+                                        selected = listOf(0, 200, 400, -1).indexOf(drMode).coerceAtLeast(0),
+                                        accent = accent,
+                                        reduceMotion = reduceMotion,
+                                        description = "Dynamic range",
+                                    ) { val v = listOf(0, 200, 400, -1)[it.coerceIn(0, 3)]; drMode = v; Prefs.drMode = v }
+                                }
+                                Spacer(Modifier.height(14.dp))
+                                Text("Rotation", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
+                                Spacer(Modifier.height(8.dp))
+                                IosSegmented(
+                                    options = rotationLabels,
+                                    selected = rotationIndex,
+                                    accent = accent,
+                                    reduceMotion = reduceMotion,
+                                    description = "Rotation",
+                                ) { rotationIndex = it.coerceIn(0, 4); autoPreviewRev++ }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        }  // quick cards
+
+                        if (effectiveMode == EngineMode.SPEKTRAFILM) {
+                            // ---- Spektrafilm parity sections (manifest-driven) ----
+                            val scanFilmNow = SpektraDevelop.isBoolTrue(spektraValues["io.scan_film"] ?: "0")
+                            val paperPidNow = selected.paperOptions().getOrNull(paperIndex)
+                                ?: selected.paperProfileId ?: ""
+                            // Scan-film mode shows the developed film directly (no print
+                            // stage), so the paper picker has no effect and is hidden.
+                            val paperQuery = filterQuery.trim().lowercase(Locale.US)
+                            val paperFilterMatches = paperQuery.isNotEmpty() &&
+                                "print paper stock profile ${Film.paperLabel(paperPidNow).lowercase(Locale.US)}".contains(paperQuery)
+                            if (((activeCategory == "print" && paperQuery.isEmpty()) || paperFilterMatches) &&
+                                selected.path == FilmPath.NEGATIVE_PRINT && selected.paperOptions().size > 1 && !scanFilmNow) {
+                                val paperOptions = selected.paperOptions()
+                                val paperSel = paperIndex.coerceIn(0, paperOptions.size - 1)
+                                RedevelopCard(
+                                    title = "Print paper",
+                                    summary = Film.paperLabel(paperPidNow),
+                                    expanded = paperFilterMatches || "spk-paper" in openSections,
+                                    hasChanges = paperIndex != 0,
+                                    accent = accent, reduceMotion = reduceMotion,
+                                    onToggle = {
+                                        if (paperQuery.isEmpty()) {
+                                            openSections = if ("spk-paper" in openSections) openSections - "spk-paper" else openSections + "spk-paper"
+                                        }
+                                    },
+                                ) {
+                                    SpektraPillDropdown(
+                                        label = "Paper",
+                                        selectedValue = paperOptions[paperSel],
+                                        options = paperOptions,
+                                        display = { Film.paperLabel(it) },
+                                        accent = accent,
+                                        changed = paperIndex != 0,
+                                        onSelect = { pid ->
+                                            paperIndex = paperOptions.indexOf(pid).coerceAtLeast(0)
+                                        },
+                                    )
+                                }
+                                Spacer(Modifier.height(10.dp))
+                            }
+                            if (spektraSpecs.isEmpty() && (filterQuery.isNotBlank() || activeCategory != "quick")) {
+                                Text(
+                                    "Spektrafilm settings manifest unavailable in this build — reference defaults will be used.",
+                                    color = Muted55, style = FilmTokens.CaptionStyle, maxLines = 2,
+                                    modifier = Modifier.padding(horizontal = RedevelopSheetPad, vertical = 6.dp),
+                                )
+                            } else if (spektraSpecs.isNotEmpty()) {
+                                val query = filterQuery.trim().lowercase(Locale.US)
+                                val categorySections = when (activeCategory) {
+                                    "capture" -> setOf("camera", "film")
+                                    "print" -> setOf("print")
+                                    "finish" -> setOf("scan", "spectral", "output")
+                                    "advanced" -> setOf("workflow", "advanced")
+                                    else -> emptySet()
+                                }
+                                val visibleSpecs = spektraSpecs.filter { spec ->
+                                    val available = spec.path !in setOf(
+                                        "selection.film_stock", "selection.print_paper",
+                                        "io.input_color_space", "io.input_cctf_decoding",
+                                    ) && (!spec.negativeOnly || selected.path == FilmPath.NEGATIVE_PRINT || scanFilmNow)
+                                    val enumSearchText = spec.enum.joinToString(" ") { humanizeSpektraEnum(it) }
+                                    val matches = query.isEmpty() || listOf(spec.label, spec.group, spec.path, spec.tooltip, enumSearchText)
+                                        .any { it.lowercase(Locale.US).contains(query) }
+                                    available && matches && (query.isNotEmpty() || spec.section in categorySections)
+                                }
+                                val sectionOrder = listOf("camera", "film", "print", "scan", "spectral", "output", "workflow", "advanced")
+                                val sectionTitles = mapOf(
+                                    "camera" to "Camera", "film" to "Film", "print" to "Print",
+                                    "scan" to "Scan", "spectral" to "Spectral", "output" to "Output",
+                                    "workflow" to "Workflow", "advanced" to "Advanced",
+                                )
+                                for (section in sectionOrder) {
+                                    // Scan-film mode bypasses the print stage entirely:
+                                    // every enlarger/paper control is a no-op, hide the card.
+                                    if (section == "print" && scanFilmNow) continue
+                                    val sectionSpecs = visibleSpecs.filter { it.section == section }
+                                    if (sectionSpecs.isEmpty()) continue
+                                    val changedCount = sectionSpecs.count { spec ->
+                                        (spektraValues[spec.path] ?: spektraDefaults[spec.path]) != spektraDefaults[spec.path]
+                                    }
+                                    val key = "spk-$section"
+                                    RedevelopCard(
+                                        title = sectionTitles[section] ?: section,
+                                        summary = if (changedCount == 0) "Reference defaults" else "$changedCount changed",
+                                        expanded = query.isNotEmpty() || key in openSections,
+                                        hasChanges = changedCount > 0,
+                                        accent = accent, reduceMotion = reduceMotion,
+                                        onToggle = {
+                                            if (query.isEmpty()) {
+                                                openSections = if (key in openSections) openSections - key else openSections + key
+                                            }
+                                        },
+                                    ) {
+                                        val groups = LinkedHashMap<String, MutableList<SpektraSpecUi>>()
+                                        for (spec in sectionSpecs) groups.getOrPut(spec.group) { mutableListOf() }.add(spec)
+                                        for ((groupName, groupSpecs) in groups) {
+                                            SpektraGroup(
+                                                groupName = groupName,
+                                                specs = groupSpecs,
+                                                values = spektraValues,
+                                                defaults = spektraDefaults,
+                                                accent = accent,
+                                                expandDev = query.isNotEmpty(),
+                                                onChange = { path, value ->
+                                                    spektraValues[path] = value
+                                                    if (path == "workflow.auto_preview") {
+                                                        if (SpektraDevelop.isBoolTrue(value)) autoPreviewRev++
+                                                    } else {
+                                                        autoPreviewRev++
+                                                    }
+                                                    if (path == "camera.exposure_compensation_ev") {
+                                                        ev = value.toDoubleOrNull()?.toFloat() ?: ev
+                                                    }
+                                                    if (path == "io.output_color_space") {
+                                                        gamutIndex = if (value == "Display P3") 1 else 0
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                }
+                                if (query.isNotEmpty() && visibleSpecs.isEmpty()) {
+                                    Text("No settings match “$filterQuery”.", color = Muted55, style = FilmTokens.BodyStyle,
+                                        modifier = Modifier.padding(horizontal = RedevelopSheetPad, vertical = 16.dp))
+                                }
+                            }
+                        } else {
+                        val digitalQuery = filterQuery.trim().lowercase(Locale.US)
+                        fun digitalMatches(keywords: String): Boolean = digitalQuery.isNotEmpty() &&
+                            digitalQuery.split(Regex("\\s+")).filter { it.isNotBlank() }.all { keywords.contains(it) }
+                        val showFilmCard = (activeCategory == "look" && digitalQuery.isEmpty()) ||
+                            digitalMatches("film halation grain bloom chromatic aberration scatter size highlight tone lut dir couplers color chrome chemistry light texture")
+                        val showPrintCard = (activeCategory == "print" && digitalQuery.isEmpty()) ||
+                            digitalMatches("print paper exposure auto gamma red green blue filtration magenta yellow preflash scan veiling glare")
+                        val showOpticsCard = (activeCategory == "optics" && digitalQuery.isEmpty()) ||
+                            digitalMatches("optics scanner lens blur sharpening unsharp clarity correction")
+                        // ---- Film ----
+                        if (showFilmCard) {
+                        RedevelopCard(
+                            title = "Film",
+                            summary = summarize(filmChanges),
+                            expanded = digitalQuery.isNotEmpty() || "film" in openSections,
+                            hasChanges = filmChanges.isNotEmpty(),
+                            accent = accent, reduceMotion = reduceMotion,
+                            onToggle = {
+                                openSections = if ("film" in openSections) openSections - "film" else openSections + "film"
+                            },
+                        ) {
+                            RedevelopCardInset {
+                                RedevelopGroupLabel("Light & texture")
+                                RedevelopLabelRow("Halation", "%.1f×".format(halationScale))
+                                RedevelopScaleSlider(halationScale, { halationScale = it }, accent, Prefs.haptics, "Halation ${"%.1f".format(halationScale)} times", max = 4f)
+                                RedevelopLabelRow("Grain", "%.1f×".format(grainScale))
+                                RedevelopScaleSlider(grainScale, { grainScale = it }, accent, Prefs.haptics, "Grain ${"%.1f".format(grainScale)} times", max = 3f)
+                                RedevelopLabelRow("Bloom", "%.1f×".format(bloomScale))
+                                RedevelopScaleSlider(bloomScale, { bloomScale = it }, accent, Prefs.haptics, "Bloom ${"%.1f".format(bloomScale)} times")
+                                RedevelopLabelRow("Chromatic aberration", "%.1f×".format(caScale))
+                                RedevelopScaleSlider(caScale, { caScale = it }, accent, Prefs.haptics, "Chromatic aberration ${"%.1f".format(caScale)} times")
+                                RedevelopGroupLabel("Chemistry")
+                                // Dynamic per mode (beta.76): Scatter is Physics-only (Digital glow tail uses it internally at fixed weight).
+                                if (effectiveMode == EngineMode.SPEKTRAFILM) {
+                                    RedevelopLabelRow("Scatter", "%.1f×".format(scatterScale))
+                                    RedevelopScaleSlider(scatterScale, { scatterScale = it }, accent, Prefs.haptics, "Scatter ${"%.1f".format(scatterScale)} times")
+                                }
+                                RedevelopLabelRow("Halation size", "%.2f×".format(halationSize))
+                                RedevelopRangeSlider(halationSize, 0.25f, 3f, 55, { halationSize = it }, accent, Prefs.haptics, "Halation size ${"%.2f".format(halationSize)}")
+                                RedevelopLabelRow(if (effectiveMode == EngineMode.DIGITAL_SIM) "Highlight tone" else "Highlight boost", "%.1f×".format(boostScale))
+                                RedevelopScaleSlider(boostScale, { boostScale = it }, accent, Prefs.haptics, "Highlight boost ${"%.1f".format(boostScale)} times")
+                                RedevelopLabelRow(if (effectiveMode == EngineMode.DIGITAL_SIM) "LUT amount" else "DIR couplers", "%.2f×".format(dirAmount))
+                                RedevelopRangeSlider(dirAmount, 0f, 1f, 20, { dirAmount = it }, accent, Prefs.haptics, "DIR couplers ${"%.2f".format(dirAmount)}")
+                                RedevelopLabelRow(if (effectiveMode == EngineMode.DIGITAL_SIM) "Color Chrome" else "DIR spread", "%.2f×".format(dirSpread))
+                                RedevelopRangeSlider(dirSpread, 0.25f, 3f, 55, { dirSpread = it }, accent, Prefs.haptics, "DIR spread ${"%.2f".format(dirSpread)}")
+                                RedevelopLabelRow("Grain size", "%.2f×".format(grainSize))
+                                RedevelopRangeSlider(grainSize, 0.5f, 3f, 50, { grainSize = it }, accent, Prefs.haptics, "Grain size ${"%.2f".format(grainSize)}")
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        }
+
+                        // ---- Print (negative stocks only; always in Digital Sim, beta.64) ----
+                        if (showPrintCard && (selected.path == FilmPath.NEGATIVE_PRINT || effectiveMode == EngineMode.DIGITAL_SIM)) {
+                            RedevelopCard(
+                                title = "Print",
+                                summary = summarize(printChanges),
+                                expanded = digitalQuery.isNotEmpty() || "print" in openSections,
+                                hasChanges = printChanges.isNotEmpty() || paperIndex != 0,
+                                accent = accent, reduceMotion = reduceMotion,
+                                onToggle = {
+                                    openSections = if ("print" in openSections) openSections - "print" else openSections + "print"
+                                },
+                            ) {
+                                val papers = selected.paperOptions()
+                                if (papers.size > 1) {
+                                    val paperSel = paperIndex.coerceIn(0, papers.size - 1)
+                                    Spacer(Modifier.height(12.dp))
+                                    SpektraPillDropdown(
+                                        label = "Paper",
+                                        selectedValue = papers[paperSel],
+                                        options = papers,
+                                        display = { Film.paperLabel(it) },
+                                        accent = accent,
+                                        changed = paperIndex != 0,
+                                        onSelect = { pid ->
+                                            CrashReporter.diag(ctx, "sheet: paper pick $pid")
+                                            paperIndex = papers.indexOf(pid).coerceAtLeast(0)
+                                        },
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                }
+                                RedevelopCardInset {
+                                    RedevelopGroupLabel("Exposure & tone")
+                                    RedevelopLabelRow("Print exposure", when {
+                                        printExpEv > 0.01f -> "EV +${"%.1f".format(printExpEv)}"
+                                        printExpEv < -0.01f -> "EV ${"%.1f".format(printExpEv)}"
+                                        else -> "EV 0.0"
+                                    })
+                                    RedevelopEvSlider(
+                                        value = printExpEv,
+                                        onValue = { printExpEv = it },
+                                        accent = accent,
+                                        hapticsOn = Prefs.haptics,
+                                        description = "Print exposure ${"%.1f".format(printExpEv)} EV",
+                                    )
+                                    RedevelopToggleRow("Auto print exposure", autoPrint, accent, "Auto print exposure") { autoPrint = it }
+                                    RedevelopGroupLabel("Gamma")
+                                    RedevelopLabelRow("Print gamma", "%.2f×".format(printGamma))
+                                    RedevelopRangeSlider(printGamma, 0.5f, 1.5f, 100, { printGamma = it }, accent, Prefs.haptics, "Print gamma ${"%.2f".format(printGamma)}")
+                                    RedevelopLabelRow("Red gamma", "%.2f×".format(printGammaR))
+                                    RedevelopRangeSlider(printGammaR, 0.5f, 1.5f, 100, { printGammaR = it }, accent, Prefs.haptics, "Red gamma ${"%.2f".format(printGammaR)}")
+                                    RedevelopLabelRow("Green gamma", "%.2f×".format(printGammaG))
+                                    RedevelopRangeSlider(printGammaG, 0.5f, 1.5f, 100, { printGammaG = it }, accent, Prefs.haptics, "Green gamma ${"%.2f".format(printGammaG)}")
+                                    RedevelopLabelRow("Blue gamma", "%.2f×".format(printGammaB))
+                                    RedevelopRangeSlider(printGammaB, 0.5f, 1.5f, 100, { printGammaB = it }, accent, Prefs.haptics, "Blue gamma ${"%.2f".format(printGammaB)}")
+                                    RedevelopGroupLabel("Filtration")
+                                    RedevelopLabelRow("Magenta filtration", "${filtrationM.toInt()} CC")
+                                    RedevelopRangeSlider(filtrationM, -100f, 100f, 200, { filtrationM = it }, accent, Prefs.haptics, "Magenta filtration ${filtrationM.toInt()} CC")
+                                    RedevelopLabelRow("Yellow filtration", "${filtrationY.toInt()} CC")
+                                    RedevelopRangeSlider(filtrationY, -100f, 100f, 200, { filtrationY = it }, accent, Prefs.haptics, "Yellow filtration ${filtrationY.toInt()} CC")
+                                    RedevelopGroupLabel("Pre-flash")
+                                    RedevelopLabelRow("Preflash exposure", "%.2f".format(preflashExposure))
+                                    RedevelopRangeSlider(preflashExposure, 0f, 0.5f, 50, { preflashExposure = it }, accent, Prefs.haptics, "Preflash exposure ${"%.2f".format(preflashExposure)}")
+                                    RedevelopLabelRow("Preflash magenta", "${preflashM.toInt()} CC")
+                                    RedevelopRangeSlider(preflashM, -100f, 100f, 200, { preflashM = it }, accent, Prefs.haptics, "Preflash magenta ${preflashM.toInt()} CC")
+                                    RedevelopLabelRow("Preflash yellow", "${preflashY.toInt()} CC")
+                                    RedevelopRangeSlider(preflashY, -100f, 100f, 200, { preflashY = it }, accent, Prefs.haptics, "Preflash yellow ${preflashY.toInt()} CC")
+                                    RedevelopGroupLabel("Scan")
+                                    RedevelopLabelRow("Veiling glare", String.format(Locale.US, "%.1f%%", viewGlare * 100))
+                                    RedevelopRangeSlider(viewGlare, 0f, 0.02f, 20, { viewGlare = it }, accent, Prefs.haptics, String.format(Locale.US, "Veiling glare %.1f percent", viewGlare * 100))
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                        }
+
+                        // ---- Optics & scanner ----
+                        if (showOpticsCard) {
+                        RedevelopCard(
+                            title = "Optics & scanner",
+                            summary = summarize(opticsChanges),
+                            expanded = digitalQuery.isNotEmpty() || "optics" in openSections,
+                            hasChanges = opticsChanges.isNotEmpty(),
+                            accent = accent, reduceMotion = reduceMotion,
+                            onToggle = {
+                                openSections = if ("optics" in openSections) openSections - "optics" else openSections + "optics"
+                            },
+                        ) {
+                            RedevelopCardInset {
+                                RedevelopGroupLabel("Lens & scanner")
+                                RedevelopLabelRow("Lens blur", "${lensBlurUm.toInt()} µm")
+                                RedevelopRangeSlider(lensBlurUm, 0f, 40f, 40, { lensBlurUm = it }, accent, Prefs.haptics, "Lens blur ${lensBlurUm.toInt()} micrometers")
+                                RedevelopLabelRow("Scanner blur", "${scannerBlurUm.toInt()} µm")
+                                RedevelopRangeSlider(scannerBlurUm, 0f, 40f, 40, { scannerBlurUm = it }, accent, Prefs.haptics, "Scanner blur ${scannerBlurUm.toInt()} micrometers")
+                                RedevelopGroupLabel("Sharpening")
+                                if (effectiveMode == EngineMode.DIGITAL_SIM) {
+                                    RedevelopLabelRow("Clarity", "%+.1f".format(claritySteps))
+                                    RedevelopRangeSlider(claritySteps, -5f, 5f, 50, { claritySteps = it }, accent, Prefs.haptics, "Clarity ${"%+.1f".format(claritySteps)}")
+                                    RedevelopLabelRow("Sharpening", "%.1f×".format(unsharpScale))
+                                    RedevelopScaleSlider(unsharpScale, { unsharpScale = it }, accent, Prefs.haptics, "Sharpening ${"%.1f".format(unsharpScale)} times")
+                                } else {
+                                    RedevelopLabelRow("Unsharp mask", "%.1f×".format(unsharpScale))
+                                    RedevelopScaleSlider(unsharpScale, { unsharpScale = it }, accent, Prefs.haptics, "Unsharp mask ${"%.1f".format(unsharpScale)} times")
+                                }
+                                // Dynamic per mode (beta.76): B/W correction is Physics-only (verified Digital packs have bwEnabled=0).
+                                if (effectiveMode == EngineMode.SPEKTRAFILM) {
+                                    RedevelopToggleRow("Scanner B/W correction", bwCorrection, accent, "Scanner B/W correction") { bwCorrection = it }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        }
+                        if (digitalQuery.isNotEmpty() && !showFilmCard && !showPrintCard && !showOpticsCard && !showQuickCards) {
+                            Text("No settings match “$filterQuery”.", color = Muted55, style = FilmTokens.BodyStyle,
+                                modifier = Modifier.padding(horizontal = RedevelopSheetPad, vertical = 16.dp))
+                        }
+                        }  // legacy Film/Print/Optics cards (Digital mode)
+
+                        Spacer(Modifier.height(8.dp))
+                    }
+                    // Pinned primary action: always reachable without scrolling to the end.
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = RedevelopSheetPad, end = RedevelopSheetPad, top = 10.dp)
+                            .padding(bottom = bottomSystemInset() + 12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .clickable(enabled = !previewBusy && !isDeveloping) {
+                                    CrashReporter.diag(ctx, "sheet: Develop tap")
+                                    applyRedevelop()
+                                }
+                                .background(accent.copy(alpha = if (previewBusy || isDeveloping) 0.45f else 1f), RoundedCornerShape(50))
+                                .semantics { contentDescription = developDesc },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("Develop Full Resolution", color = Color.Black, style = FilmTokens.BodyStyle,
                                 maxLines = 1, softWrap = false)
                         }
                     }
                 }
-                // Develop EV — same language as the camera EV chip: ±2 EV, 1/3-stop steps,
-                // accent follows the selected film, value tap resets to 0.
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 20.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+            }
+        }
+
+        if (showResetConfirm) {
+            Box(
+                modifier = Modifier.matchParentSize()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable { showResetConfirm = false },
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .padding(horizontal = 40.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color(0xFF1C1C1E))
+                        .clickable(
+                            indication = null,
+                            interactionSource = remember { MutableInteractionSource() },
+                        ) {}
+                        .padding(20.dp),
                 ) {
                     Text(
-                        stringResource(R.string.redevelop_exposure),
-                        style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false,
+                        stringResource(R.string.look_reset_confirm_title),
+                        color = Color.White, style = FilmTokens.BodyStyle, maxLines = 1,
                     )
                     Text(
-                        text = when {
-                            ev > 0.01f -> "EV +${"%.1f".format(ev)}"
-                            ev < -0.01f -> "EV ${"%.1f".format(ev)}"
-                            else -> "EV 0.0"
-                        },
-                        style = FilmTokens.DataTextStyle,
-                        color = if (ev != 0f) Color(selected.accentArgb) else Muted55,
-                        maxLines = 1, softWrap = false,
-                        modifier = Modifier
-                            .clickable(enabled = ev != 0f) { evReset() }
-                            .semantics { contentDescription = evResetDesc }
-                            .padding(vertical = 6.dp),
+                        stringResource(
+                            R.string.look_reset_confirm_message,
+                            selected.displayLabel(effectiveMode == EngineMode.DIGITAL_SIM),
+                        ),
+                        color = Muted55, style = FilmTokens.CaptionStyle,
+                        modifier = Modifier.padding(top = 8.dp),
                     )
-                }
-                RedevelopEvSlider(
-                    value = ev,
-                    onValue = { ev = it },
-                    accent = Color(selected.accentArgb),
-                    hapticsOn = Prefs.haptics,
-                    description = evAnnounced,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    for (tick in listOf("-2", "0", "+2")) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            tick, style = FilmTokens.DataTextStyle.copy(fontSize = 10.sp),
-                            color = Muted55.copy(alpha = 0.7f), maxLines = 1, softWrap = false,
+                            stringResource(R.string.cancel), color = accent,
+                            modifier = Modifier.clickable { showResetConfirm = false }.padding(12.dp),
+                            maxLines = 1, softWrap = false,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            stringResource(R.string.reset), color = accent,
+                            modifier = Modifier.clickable {
+                                showResetConfirm = false
+                                resetAllAction()
+                            }.padding(12.dp),
+                            maxLines = 1, softWrap = false,
                         )
                     }
                 }
-                Spacer(Modifier.height(18.dp))
-                Text(
-                    "Colour space", style = FilmTokens.BodyStyle, color = Color.White,
-                    maxLines = 1, softWrap = false,
-                )
-                Spacer(Modifier.height(8.dp))
-                IosSegmented(
-                    options = listOf("sRGB", "Display P3"),
-                    selected = gamutIndex,
-                    accent = Color(selected.accentArgb),
-                    reduceMotion = rememberReduceMotionFromSettings(),
-                    description = "Colour space",
-                ) { gamutIndex = it.coerceIn(0, 1) }
-                Spacer(Modifier.height(16.dp))
-                Text(
-                    "Rotation", style = FilmTokens.BodyStyle, color = Color.White,
-                    maxLines = 1, softWrap = false,
-                )
-                Spacer(Modifier.height(8.dp))
-                IosSegmented(
-                    options = listOf("Auto", "0°", "90°", "180°", "270°"),
-                    selected = rotationIndex,
-                    accent = Color(selected.accentArgb),
-                    reduceMotion = rememberReduceMotionFromSettings(),
-                    description = "Rotation",
-                ) { rotationIndex = it.coerceIn(0, 4) }
-                Spacer(Modifier.height(16.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Halation", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
-                    Text("%.1f×".format(halationScale), style = FilmTokens.DataTextStyle, color = Muted55)
-                }
-                RedevelopScaleSlider(
-                    value = halationScale,
-                    onValue = { halationScale = it },
-                    accent = Color(selected.accentArgb),
-                    hapticsOn = Prefs.haptics,
-                    description = "Halation ${"%.1f".format(halationScale)} times",
-                )
-                Spacer(Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Grain", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
-                    Text("%.1f×".format(grainScale), style = FilmTokens.DataTextStyle, color = Muted55)
-                }
-                RedevelopScaleSlider(
-                    value = grainScale,
-                    onValue = { grainScale = it },
-                    accent = Color(selected.accentArgb),
-                    hapticsOn = Prefs.haptics,
-                    description = "Grain ${"%.1f".format(grainScale)} times",
-                )
-                Spacer(Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Bloom", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
-                    Text("%.1f×".format(bloomScale), style = FilmTokens.DataTextStyle, color = Muted55)
-                }
-                RedevelopScaleSlider(
-                    value = bloomScale,
-                    onValue = { bloomScale = it },
-                    accent = Color(selected.accentArgb),
-                    hapticsOn = Prefs.haptics,
-                    description = "Bloom ${"%.1f".format(bloomScale)} times",
-                )
-                Spacer(Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Chromatic aberration", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
-                    Text("%.1f×".format(caScale), style = FilmTokens.DataTextStyle, color = Muted55)
-                }
-                RedevelopScaleSlider(
-                    value = caScale,
-                    onValue = { caScale = it },
-                    accent = Color(selected.accentArgb),
-                    hapticsOn = Prefs.haptics,
-                    description = "Chromatic aberration ${"%.1f".format(caScale)} times",
-                )
-                Spacer(Modifier.height(20.dp))
-                if (selected.path == FilmPath.NEGATIVE_PRINT) {
-                    RedevelopSectionTitle("Print", Color(selected.accentArgb))
-                    if (selected.paperOptions().size > 1) {
-                        Spacer(Modifier.height(10.dp))
-                        Text("Paper", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
-                        Spacer(Modifier.height(8.dp))
-                        IosSegmented(
-                            options = selected.paperOptions().map { Film.paperLabel(it) },
-                            selected = paperIndex.coerceIn(0, selected.paperOptions().size - 1),
-                            accent = Color(selected.accentArgb),
-                            reduceMotion = rememberReduceMotionFromSettings(),
-                            description = "Paper",
-                        ) {
-                            CrashReporter.diag(ctx, "sheet: paper segment $it")
-                            paperIndex = it
-                        }
-                        Spacer(Modifier.height(16.dp))
-                    }
-                    RedevelopLabelRow("Print exposure", when {
-                        printExpEv > 0.01f -> "EV +${"%.1f".format(printExpEv)}"
-                        printExpEv < -0.01f -> "EV ${"%.1f".format(printExpEv)}"
-                        else -> "EV 0.0"
-                    })
-                    RedevelopEvSlider(
-                        value = printExpEv,
-                        onValue = { printExpEv = it },
-                        accent = Color(selected.accentArgb),
-                        hapticsOn = Prefs.haptics,
-                        description = "Print exposure ${"%.1f".format(printExpEv)} EV",
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    RedevelopToggleRow("Auto print exposure", autoPrint, Color(selected.accentArgb), "Auto print exposure") { autoPrint = it }
-                    Spacer(Modifier.height(14.dp))
-                    RedevelopLabelRow("Print gamma", "%.2f×".format(printGamma))
-                    RedevelopRangeSlider(printGamma, 0.5f, 1.5f, 100, { printGamma = it }, Color(selected.accentArgb), Prefs.haptics, "Print gamma ${"%.2f".format(printGamma)}")
-                    RedevelopLabelRow("Red gamma", "%.2f×".format(printGammaR))
-                    RedevelopRangeSlider(printGammaR, 0.5f, 1.5f, 100, { printGammaR = it }, Color(selected.accentArgb), Prefs.haptics, "Red gamma ${"%.2f".format(printGammaR)}")
-                    RedevelopLabelRow("Green gamma", "%.2f×".format(printGammaG))
-                    RedevelopRangeSlider(printGammaG, 0.5f, 1.5f, 100, { printGammaG = it }, Color(selected.accentArgb), Prefs.haptics, "Green gamma ${"%.2f".format(printGammaG)}")
-                    RedevelopLabelRow("Blue gamma", "%.2f×".format(printGammaB))
-                    RedevelopRangeSlider(printGammaB, 0.5f, 1.5f, 100, { printGammaB = it }, Color(selected.accentArgb), Prefs.haptics, "Blue gamma ${"%.2f".format(printGammaB)}")
-                    Spacer(Modifier.height(14.dp))
-                    RedevelopLabelRow("Magenta filtration", "${filtrationM.toInt()} CC")
-                    RedevelopRangeSlider(filtrationM, -100f, 100f, 200, { filtrationM = it }, Color(selected.accentArgb), Prefs.haptics, "Magenta filtration ${filtrationM.toInt()} CC")
-                    RedevelopLabelRow("Yellow filtration", "${filtrationY.toInt()} CC")
-                    RedevelopRangeSlider(filtrationY, -100f, 100f, 200, { filtrationY = it }, Color(selected.accentArgb), Prefs.haptics, "Yellow filtration ${filtrationY.toInt()} CC")
-                    Spacer(Modifier.height(14.dp))
-                    RedevelopLabelRow("Preflash exposure", "%.2f".format(preflashExposure))
-                    RedevelopRangeSlider(preflashExposure, 0f, 0.5f, 50, { preflashExposure = it }, Color(selected.accentArgb), Prefs.haptics, "Preflash exposure ${"%.2f".format(preflashExposure)}")
-                    RedevelopLabelRow("Preflash magenta", "${preflashM.toInt()} CC")
-                    RedevelopRangeSlider(preflashM, -100f, 100f, 200, { preflashM = it }, Color(selected.accentArgb), Prefs.haptics, "Preflash magenta ${preflashM.toInt()} CC")
-                    RedevelopLabelRow("Preflash yellow", "${preflashY.toInt()} CC")
-                    RedevelopRangeSlider(preflashY, -100f, 100f, 200, { preflashY = it }, Color(selected.accentArgb), Prefs.haptics, "Preflash yellow ${preflashY.toInt()} CC")
-                    Spacer(Modifier.height(14.dp))
-                    RedevelopLabelRow("Viewing glare", "${(viewGlare * 100).toInt()}%")
-                    RedevelopRangeSlider(viewGlare, 0f, 0.1f, 50, { viewGlare = it }, Color(selected.accentArgb), Prefs.haptics, "Viewing glare ${(viewGlare * 100).toInt()} percent")
-                    Spacer(Modifier.height(20.dp))
-                }
-                RedevelopSectionTitle("Film chemistry", Color(selected.accentArgb))
-                Spacer(Modifier.height(10.dp))
-                RedevelopLabelRow("Scatter", "%.1f×".format(scatterScale))
-                RedevelopScaleSlider(scatterScale, { scatterScale = it }, Color(selected.accentArgb), Prefs.haptics, "Scatter ${"%.1f".format(scatterScale)} times")
-                RedevelopLabelRow("Halation size", "%.2f×".format(halationSize))
-                RedevelopRangeSlider(halationSize, 0.25f, 3f, 55, { halationSize = it }, Color(selected.accentArgb), Prefs.haptics, "Halation size ${"%.2f".format(halationSize)}")
-                RedevelopLabelRow("Highlight boost", "%.1f×".format(boostScale))
-                RedevelopScaleSlider(boostScale, { boostScale = it }, Color(selected.accentArgb), Prefs.haptics, "Highlight boost ${"%.1f".format(boostScale)} times")
-                RedevelopLabelRow("DIR couplers", "%.2f×".format(dirAmount))
-                RedevelopRangeSlider(dirAmount, 0f, 1f, 20, { dirAmount = it }, Color(selected.accentArgb), Prefs.haptics, "DIR couplers ${"%.2f".format(dirAmount)}")
-                RedevelopLabelRow("DIR spread", "%.2f×".format(dirSpread))
-                RedevelopRangeSlider(dirSpread, 0.25f, 3f, 55, { dirSpread = it }, Color(selected.accentArgb), Prefs.haptics, "DIR spread ${"%.2f".format(dirSpread)}")
-                RedevelopLabelRow("Grain size", "%.2f×".format(grainSize))
-                RedevelopRangeSlider(grainSize, 0.5f, 2f, 30, { grainSize = it }, Color(selected.accentArgb), Prefs.haptics, "Grain size ${"%.2f".format(grainSize)}")
-                Spacer(Modifier.height(20.dp))
-                RedevelopSectionTitle("Optics & scanner", Color(selected.accentArgb))
-                Spacer(Modifier.height(10.dp))
-                RedevelopLabelRow("Lens blur", "${lensBlurUm.toInt()} µm")
-                RedevelopRangeSlider(lensBlurUm, 0f, 40f, 40, { lensBlurUm = it }, Color(selected.accentArgb), Prefs.haptics, "Lens blur ${lensBlurUm.toInt()} micrometers")
-                RedevelopLabelRow("Scanner blur", "${scannerBlurUm.toInt()} µm")
-                RedevelopRangeSlider(scannerBlurUm, 0f, 40f, 40, { scannerBlurUm = it }, Color(selected.accentArgb), Prefs.haptics, "Scanner blur ${scannerBlurUm.toInt()} micrometers")
-                RedevelopLabelRow("Unsharp mask", "%.1f×".format(unsharpScale))
-                RedevelopScaleSlider(unsharpScale, { unsharpScale = it }, Color(selected.accentArgb), Prefs.haptics, "Unsharp mask ${"%.1f".format(unsharpScale)} times")
-                Spacer(Modifier.height(8.dp))
-                RedevelopToggleRow("Scanner B/W correction", bwCorrection, Color(selected.accentArgb), "Scanner B/W correction") { bwCorrection = it }
-                Spacer(Modifier.height(14.dp))
-                RedevelopLabelRow("Diffusion filter", "${(diffusionStrength * 100).toInt()}%")
-                RedevelopRangeSlider(diffusionStrength, 0f, 1f, 50, { diffusionStrength = it }, Color(selected.accentArgb), Prefs.haptics, "Diffusion filter ${(diffusionStrength * 100).toInt()} percent")
-                Spacer(Modifier.height(8.dp))
-                IosSegmented(
-                    options = listOf("Blk Pro-Mist", "Pro-Mist", "Glimmerglass", "CineBloom"),
-                    selected = diffusionFamily,
-                    accent = Color(selected.accentArgb),
-                    reduceMotion = rememberReduceMotionFromSettings(),
-                    description = "Diffusion filter type",
-                ) {
-                    CrashReporter.diag(ctx, "sheet: diffusion segment $it")
-                    diffusionFamily = it.coerceIn(0, 3)
-                }
-                RedevelopLabelRow("Diffusion size", "%.2f×".format(diffusionSize))
-                RedevelopRangeSlider(diffusionSize, 0.25f, 3f, 55, { diffusionSize = it }, Color(selected.accentArgb), Prefs.haptics, "Diffusion size ${"%.2f".format(diffusionSize)}")
-                RedevelopLabelRow("Diffusion warmth", "%+.1f".format(diffusionWarmth))
-                RedevelopRangeSlider(diffusionWarmth, -1.5f, 1.5f, 60, { diffusionWarmth = it }, Color(selected.accentArgb), Prefs.haptics, "Diffusion warmth ${"%.1f".format(diffusionWarmth)}")
-                Box(modifier = Modifier.height(16.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .clickable {
-                            CrashReporter.diag(ctx, "sheet: Develop tap")
-                            onDevelop(
-                                selected, ev, gamutIndex,
-                                if (rotationIndex == 0) -1 else (rotationIndex - 1) * 90,
-                                RedevelopTweaks(
-                                    halationScale = halationScale,
-                                    grainScale = grainScale,
-                                    bloomScale = bloomScale,
-                                    caScale = caScale,
-                                    printExposureCompensationEv = printExpEv,
-                                    autoPrintExposure = autoPrint,
-                                    scatterScale = scatterScale,
-                                    halationSize = halationSize,
-                                    boostScale = boostScale,
-                                    grainSize = grainSize,
-                                    dirAmount = dirAmount,
-                                    dirSpread = dirSpread,
-                                    unsharpScale = unsharpScale,
-                                    bwCorrection = bwCorrection,
-                                    printGamma = printGamma,
-                                    printGammaR = printGammaR,
-                                    printGammaG = printGammaG,
-                                    printGammaB = printGammaB,
-                                    lensBlurUm = lensBlurUm,
-                                    scannerBlurUm = scannerBlurUm,
-                                    viewGlare = viewGlare,
-                                    preflashExposure = preflashExposure,
-                                    preflashM = preflashM,
-                                    preflashY = preflashY,
-                                    filtrationM = filtrationM,
-                                    filtrationY = filtrationY,
-                                    diffusionStrength = diffusionStrength,
-                                    diffusionFamily = diffusionFamily,
-                                    diffusionSize = diffusionSize,
-                                    diffusionWarmth = diffusionWarmth,
-                                    paperProfileId = selected.paperOptions().getOrNull(paperIndex) ?: selected.paperProfileId ?: "",
-                                ),
-                            )
-                        }
-                        .background(Color(selected.accentArgb), RoundedCornerShape(50))
-                        .semantics { contentDescription = developDesc },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(stringResource(R.string.develop), color = Color.Black, style = FilmTokens.BodyStyle,
-                        maxLines = 1, softWrap = false)
-                }
-            }
-            Box(modifier = Modifier.padding(bottom = bottomSystemInset() + 12.dp))
             }
         }
     }
 }
 
-/** Section header inside the re-develop sheet. */
 @Composable
-private fun RedevelopSectionTitle(text: String, accent: Color) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(text.uppercase(), style = FilmTokens.CaptionStyle, color = accent, maxLines = 1, softWrap = false)
-        Box(
-            modifier = Modifier.padding(start = 10.dp).weight(1f).height(3.dp)
-                .background(accent.copy(alpha = 0.35f), RoundedCornerShape(2.dp)),
+private fun RedevelopLookPill(
+    label: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFF2C2C2E))
+            .clickable(enabled = enabled, onClick = onClick)
+            .semantics { contentDescription = label }
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = if (enabled) Color.White else Muted55.copy(alpha = 0.45f),
+            style = FilmTokens.CaptionStyle,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
 
-/** Label + current value row above a re-develop slider. */
+@Composable
+private fun RedevelopCategoryChip(label: String, selected: Boolean, accent: Color, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier.height(48.dp).clip(RoundedCornerShape(50))
+            .background(if (selected) accent else Color(0xFF2C2C2E))
+            .clickable(onClick = onClick)
+            .semantics { contentDescription = "$label settings category" }
+            .padding(horizontal = RedevelopSheetPad),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = if (selected) Color.Black else Color.White, style = FilmTokens.BodyStyle, maxLines = 1, softWrap = false)
+    }
+}
+
+/** Apple-style grouped card: rounded fill, tap header with title + value summary and
+ *  a rotating disclosure chevron; the controls expand/collapse below the header. */
+@Composable
+private fun RedevelopCard(
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    hasChanges: Boolean,
+    accent: Color,
+    reduceMotion: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val reveal = remember { BringIntoViewRequester() }
+    val chevron by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = if (reduceMotion) tween(0) else spring(dampingRatio = 0.85f, stiffness = 500f),
+        label = "redevelopCardChevron",
+    )
+    // Reveal the expanded body after the expand animation, but never on first
+    // composition (cards start already open without stealing scroll position).
+    var wasExpanded by remember { mutableStateOf(expanded) }
+    LaunchedEffect(expanded) {
+        val opened = expanded && !wasExpanded
+        wasExpanded = expanded
+        if (opened) {
+            delay(if (reduceMotion) 32L else 360L)
+            reveal.bringIntoView()
+        }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (pressed) Color(0xFF3A3A3C) else Color(0xFF2C2C2E)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(interactionSource = interaction, indication = null, onClick = onToggle)
+                .semantics { contentDescription = "$title, $summary" }
+                .padding(horizontal = RedevelopSheetPad, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
+                Text(
+                    summary,
+                    style = FilmTokens.CaptionStyle,
+                    color = if (hasChanges) accent else Muted55,
+                    maxLines = 1, softWrap = false,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            com.filmcamera.ui.AppIcon(
+                com.filmcamera.ui.AppIcons.ChevronDown,
+                Color(0xFF8E8E93),
+                Modifier
+                    .padding(start = RedevelopSheetPad)
+                    .size(16.dp)
+                    .graphicsLayer { rotationZ = chevron },
+            )
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(
+                animationSpec = if (reduceMotion) tween(0) else spring(dampingRatio = 0.9f, stiffness = 500f),
+                expandFrom = Alignment.Top,
+            ) + fadeIn(),
+            exit = shrinkVertically(
+                animationSpec = if (reduceMotion) tween(0) else spring(dampingRatio = 0.9f, stiffness = 500f),
+                shrinkTowards = Alignment.Top,
+            ) + fadeOut(),
+        ) {
+            // Controls manage their own 8dp horizontal inset so pills can span the
+            // full card width and their labels sit on the same 16dp text line as
+            // card titles and group captions.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .bringIntoViewRequester(reveal)
+                    .padding(bottom = 12.dp),
+            ) {
+                content()
+            }
+        }
+    }
+}
+
+/** Uniform 8dp inset for non-pill card content so every label/control starts on
+ *  the same 16dp text line as card titles and pill labels (8dp sheet gutter +
+ *  8dp inset). Pills span the full card width and pad their own text by 8dp. */
+@Composable
+private fun RedevelopCardInset(content: @Composable () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = RedevelopSheetPad),
+    ) {
+        content()
+    }
+}
+
+/** Small muted sub-group caption inside an Apple-style re-develop card. */
+@Composable
+private fun RedevelopGroupLabel(text: String) {
+    Text(
+        text, style = FilmTokens.CaptionStyle, color = Muted55,
+        maxLines = 1, softWrap = false,
+        modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
+    )
+}
+
+/** Label + current value row above a re-develop slider. Label left, value right
+ *  on the same baseline; the value uses tabular (tnum) digits so it never jitters
+ *  while dragging. Row edges match the slider track edges (same column padding). */
 @Composable
 private fun RedevelopLabelRow(label: String, valueText: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(label, style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
-        Text(valueText, style = FilmTokens.DataTextStyle, color = Muted55, maxLines = 1, softWrap = false)
+    Row(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            label, style = FilmTokens.BodyStyle, color = Color.White,
+            maxLines = 1, softWrap = false, modifier = Modifier.alignByBaseline(),
+        )
+        Spacer(Modifier.weight(1f))
+        Text(
+            valueText, style = FilmTokens.DataTextStyle, color = Muted55,
+            maxLines = 1, softWrap = false, modifier = Modifier.alignByBaseline(),
+        )
     }
 }
 
@@ -1327,7 +2649,7 @@ private fun RedevelopLabelRow(label: String, valueText: String) {
 @Composable
 private fun RedevelopToggleRow(label: String, checked: Boolean, accent: Color, description: String, onChange: (Boolean) -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1337,6 +2659,21 @@ private fun RedevelopToggleRow(label: String, checked: Boolean, accent: Color, d
             reduceMotion = rememberReduceMotionFromSettings(),
             description = description, onChange = onChange,
         )
+    }
+}
+
+/** 44dp tap target for the − / + stepper glyphs flanking a slider. */
+@Composable
+private fun RedevelopStepGlyph(symbol: String, description: String, accent: Color, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(width = 40.dp, height = 44.dp)
+            .clip(RoundedCornerShape(50))
+            .semantics { contentDescription = description }
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(symbol, style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false)
     }
 }
 
@@ -1364,7 +2701,7 @@ private fun RedevelopRangeSlider(
     )
 }
 
-/** Unipolar 0..2x scale slider (0.1 steps) for halation/grain amounts in the re-develop sheet. */
+/** Unipolar 0..max scale slider (0.1 steps) for halation/grain amounts in the re-develop sheet. */
 @Composable
 private fun RedevelopScaleSlider(
     value: Float,
@@ -1372,15 +2709,16 @@ private fun RedevelopScaleSlider(
     accent: Color,
     hapticsOn: Boolean,
     description: String,
+    max: Float = 2f,
 ) {
     AppleSlider(
         value = value,
-        valueRange = 0f..2f,
+        valueRange = 0f..max,
         onValue = onValue,
         accent = accent,
         hapticsOn = hapticsOn,
         description = description,
-        steps = 20,
+        steps = (max * 10f).toInt(),
         reduceMotion = rememberReduceMotionFromSettings(),
     )
 }
@@ -1408,4 +2746,875 @@ private fun RedevelopEvSlider(
         bipolar = true,
         reduceMotion = rememberReduceMotionFromSettings(),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Spektrafilm parity sheet (manifest-driven, Mode A only).
+// Specs come from assets/spektra/develop_manifest.json (pinned reference GUI
+// manifest); values/defaults come from the selected pack's defaults.kv.
+// ---------------------------------------------------------------------------
+
+private data class SpektraSpecUi(
+    val path: String,
+    val section: String,
+    val group: String,
+    val label: String,
+    val tooltip: String,
+    val tier: String,
+    val kind: String,
+    val min: Double?,
+    val max: Double?,
+    val step: Double?,
+    val decimals: Int?,
+    val enum: List<String>,
+    val components: List<String>,
+    val negativeOnly: Boolean,
+)
+
+/** Display-only label cleanup: units, acronyms and a few readable words.
+ *  Never changes the parameter path or stored value. */
+private fun humanizeSpektraLabel(raw: String): String {
+    var s = raw.trim().replaceFirstChar { if (it.isLowerCase()) it.uppercaseChar() else it }
+    s = s.replace(" um2", " µm²")
+    s = s.replace(" um", " µm")
+    s = s.replace(" rgb", " RGB")
+    s = s.replace(" ev", " EV")
+    s = s.replace("hanatos2025", "Hanatos 2025")
+    return s
+}
+
+/** Display-only enum label humanizer (raw enum strings are still what we save/send). */
+private val spektraEnumDisplay: Map<String, String> = mapOf(
+    "sRGB" to "sRGB",
+    "center_weighted" to "Center weighted",
+    "multi_zone" to "Multi-zone",
+    "highlight_weighted" to "Highlight weighted",
+    "glimmerglass" to "Glimmerglass",
+    "black_pro_mist" to "Black Pro-Mist",
+    "pro_mist" to "Pro-Mist",
+    "cinebloom" to "CineBloom",
+    "oklch" to "OKLCH",
+    "aces_rgc" to "ACES RGC",
+    "oklrab" to "OKLrAB",
+    "jzazbz" to "Jzazbz",
+    "cam16ucs" to "CAM16-UCS",
+    "hanatos2025" to "Hanatos 2025",
+    "mallett2019" to "Mallett 2019",
+    "xy" to "xy",
+)
+
+private fun humanizeSpektraEnum(raw: String): String =
+    spektraEnumDisplay[raw] ?: raw.replace('_', ' ')
+        .replaceFirstChar { if (it.isLowerCase()) it.uppercaseChar() else it }
+
+private fun loadSpektraManifestSpecs(context: android.content.Context): List<SpektraSpecUi> = runCatching {
+    val txt = context.assets.open("spektra/develop_manifest.json").bufferedReader().use { it.readText() }
+    val arr = org.json.JSONObject(txt).getJSONArray("parameters")
+    buildList {
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            fun dOrNull(k: String): Double? = if (o.isNull(k)) null else o.optDouble(k).takeIf { it.isFinite() }
+            fun listStr(k: String): List<String> {
+                val a = o.optJSONArray(k) ?: return emptyList()
+                return List(a.length()) { a.optString(it) }
+            }
+            add(
+                SpektraSpecUi(
+                    path = o.optString("path"),
+                    section = o.optString("section"),
+                    group = o.optString("group").replaceFirstChar { if (it.isLowerCase()) it.uppercaseChar() else it },
+                    label = humanizeSpektraLabel(o.optString("label")),
+                    tooltip = o.optString("tooltip"),
+                    tier = o.optString("tier", "basic"),
+                    kind = o.optString("kind"),
+                    min = dOrNull("min"),
+                    max = dOrNull("max"),
+                    step = dOrNull("step"),
+                    decimals = if (o.isNull("decimals")) null else o.optInt("decimals"),
+                    enum = listStr("enum"),
+                    components = listStr("components"),
+                    negativeOnly = o.optBoolean("negativeOnly"),
+                ),
+            )
+        }
+    }
+}.getOrDefault(emptyList())
+
+/** Load (and cache) a pack's reference defaults.kv; empty when the pack is absent. */
+private fun loadSpektraPackDefaults(
+    context: android.content.Context,
+    film: Film,
+    paperPid: String,
+    cache: MutableMap<String, Map<String, String>>,
+): Map<String, String> {
+    val packId = if (paperPid.isBlank() || paperPid == film.paperProfileId) film.profileId
+        else "${film.profileId}__$paperPid"
+    return cache.getOrPut(packId) {
+        runCatching {
+            context.assets.open("packs/$packId/defaults.kv").bufferedReader().use { it.readText() }
+        }.map { SpektraDevelop.parseKv(it) }.getOrDefault(emptyMap())
+    }
+}
+
+/** Stock defaults for a film in the given engine mode (Reset all / sheet compare). */
+private fun stockRedevelopState(
+    film: Film,
+    mode: EngineMode,
+    gamut: Int,
+    drMode: Int,
+): Prefs.RedevelopState {
+    val base = Prefs.RedevelopState(
+        filmProfileId = film.profileId,
+        gamut = gamut.coerceIn(0, 1),
+        rotationIndex = 0,
+        paperProfileId = film.paperOptions().firstOrNull() ?: film.paperProfileId ?: "",
+        starFilterType = STAR_FILTER_OFF,
+        engineMode = mode.name,
+        drMode = drMode,
+    )
+    return if (mode == EngineMode.DIGITAL_SIM) {
+        val d = DigitalSimDefaults.forFilm(film)
+        base.copy(
+            halationScale = film.digitalHalationScaleEff,
+            grainScale = d.grainScale,
+            grainSize = d.grainSize,
+            autoPrintExposure = false,
+            scannerBlurUm = 0f,
+            viewGlare = 0f,
+        )
+    } else {
+        base.copy(
+            halationScale = film.halationScaleDefault,
+            grainScale = film.grainScaleDefault,
+            grainSize = film.grainSizeDefault,
+            scatterScale = film.scatterScaleDefault,
+            printGamma = film.printGammaDefault,
+            printGammaR = film.printGammaRDefault,
+            printGammaG = film.printGammaGDefault,
+            printGammaB = film.printGammaBDefault,
+        )
+    }
+}
+
+/** Translate a pre-parity saved sheet state into reference parameter values. */
+private fun applyLegacySavedToSpektra(values: MutableMap<String, String>, s: Prefs.RedevelopState) {
+    fun num(k: String): Double? = values[k]?.toDoubleOrNull()
+    fun set(k: String, v: Double) {
+        if (values.containsKey(k)) values[k] = SpektraDevelop.formatNumber(v)
+    }
+    fun mul(k: String, f: Double) {
+        num(k)?.let { set(k, it * f) }
+    }
+    set("camera.exposure_compensation_ev", s.ev.toDouble())
+    mul("film_render.halation.halation_amount", s.halationScale.toDouble())
+    num("film_render.halation.scatter_amount")?.let {
+        set("film_render.halation.scatter_amount", minOf(1.0, it * s.scatterScale.toDouble()))
+    }
+    mul("film_render.halation.scatter_spatial_scale", s.halationSize.toDouble())
+    mul("film_render.halation.halation_spatial_scale", s.halationSize.toDouble())
+    num("film_render.halation.boost_ev")?.let { cur ->
+        if (s.boostScale != 1.0f) {
+            set("film_render.halation.boost_ev", Math.log(1.0 + (Math.pow(2.0, cur) - 1.0) * s.boostScale.toDouble()) / Math.log(2.0))
+        }
+    }
+    mul("film_render.grain.particle_area_um2", s.grainScale.toDouble() * s.grainSize.toDouble() * s.grainSize.toDouble())
+    set("film_render.dir_couplers.amount", s.dirAmount.toDouble())
+    mul("film_render.dir_couplers.diffusion_size_um", s.dirSpread.toDouble())
+    mul("film_render.dir_couplers.diffusion_tail_um", s.dirSpread.toDouble())
+    set("camera.lens_blur_um", s.lensBlurUm.toDouble())
+    set("enlarger.y_filter_shift", s.filtrationY.toDouble())
+    set("enlarger.m_filter_shift", s.filtrationM.toDouble())
+    set("enlarger.preflash_exposure", s.preflashExposure.toDouble())
+    set("enlarger.preflash_m_filter_shift", s.preflashM.toDouble())
+    set("enlarger.preflash_y_filter_shift", s.preflashY.toDouble())
+    values["scanner.unsharp_mask"]?.let { cur ->
+        val parts = SpektraDevelop.splitComponents(cur)
+        if (parts.size >= 2) {
+            val amt = parts[1].toDoubleOrNull() ?: return@let
+            values["scanner.unsharp_mask"] = parts[0] + "," + SpektraDevelop.formatNumber(amt * s.unsharpScale.toDouble())
+        }
+    }
+    if (s.printGamma != 1.0f || s.printGammaR != 1.0f || s.printGammaG != 1.0f || s.printGammaB != 1.0f) {
+        values["print_render.density_curves_morph.active"] = "1"
+        set("print_render.density_curves_morph.gamma_factor", s.printGamma.toDouble())
+        set("print_render.density_curves_morph.gamma_factor_red", s.printGammaR.toDouble())
+        set("print_render.density_curves_morph.gamma_factor_green", s.printGammaG.toDouble())
+        set("print_render.density_curves_morph.gamma_factor_blue", s.printGammaB.toDouble())
+    }
+}
+
+@Composable
+private fun SpektraGroup(
+    groupName: String,
+    specs: List<SpektraSpecUi>,
+    values: MutableMap<String, String>,
+    defaults: Map<String, String>,
+    accent: Color,
+    expandDev: Boolean = false,
+    onChange: (String, String) -> Unit,
+) {
+    val basic = specs.filter { it.tier != "dev" }
+    val dev = specs.filter { it.tier == "dev" }
+    RedevelopCardInset { RedevelopGroupLabel(groupName) }
+    for (spec in basic) {
+        SpektraControl(spec, values[spec.path] ?: defaults[spec.path] ?: "", defaults[spec.path], accent, false, onChange)
+    }
+    if (dev.isNotEmpty()) {
+        // Compact pills: everything stays visible (no "Advanced details" toggle).
+        // Dev numerics/vectors start collapsed and expand inline on tap, or
+        // automatically while a search query is active.
+        RedevelopCardInset {
+            Text(
+                "Advanced",
+                style = FilmTokens.CaptionStyle,
+                color = Muted55,
+                maxLines = 1, softWrap = false,
+                modifier = Modifier.padding(top = 10.dp, bottom = 3.dp),
+            )
+        }
+        for (spec in dev) {
+            SpektraControl(spec, values[spec.path] ?: defaults[spec.path] ?: "", defaults[spec.path], accent, expandDev, onChange)
+        }
+    }
+}
+
+@Composable
+private fun SpektraControl(
+    spec: SpektraSpecUi,
+    value: String,
+    defaultValue: String?,
+    accent: Color,
+    expandDev: Boolean,
+    onChange: (String, String) -> Unit,
+) {
+    val isDev = spec.tier == "dev"
+    val changed = defaultValue != null && value != defaultValue
+    when (spec.kind) {
+        "bool" -> {
+            if (isDev) {
+                SpektraPillToggle(
+                    label = spec.label,
+                    checked = SpektraDevelop.isBoolTrue(value),
+                    changed = changed,
+                    accent = accent,
+                    onChange = { onChange(spec.path, if (it) "1" else "0") },
+                )
+            } else {
+                RedevelopCardInset {
+                    RedevelopToggleRow(spec.label, SpektraDevelop.isBoolTrue(value), accent, spec.label) { onChange(spec.path, if (it) "1" else "0") }
+                }
+            }
+        }
+        "enum" -> {
+            when {
+                spec.enum.size > 2 -> {
+                    SpektraPillDropdown(
+                        label = spec.label,
+                        selectedValue = value,
+                        options = spec.enum,
+                        display = { humanizeSpektraEnum(it) },
+                        accent = accent,
+                        changed = changed,
+                        onSelect = { onChange(spec.path, it) },
+                    )
+                }
+                spec.enum.size <= 1 -> {
+                    SpektraStaticPill(
+                        label = spec.label,
+                        valueText = humanizeSpektraEnum(value.ifBlank { spec.enum.firstOrNull().orEmpty() }),
+                        changed = changed,
+                        accent = accent,
+                    )
+                }
+                else -> {
+                    RedevelopCardInset {
+                        RedevelopLabelRow(spec.label, humanizeSpektraEnum(value))
+                        IosSegmented(
+                            options = spec.enum.map { humanizeSpektraEnum(it) },
+                            selected = spec.enum.indexOf(value).coerceAtLeast(0),
+                            accent = accent,
+                            reduceMotion = rememberReduceMotionFromSettings(),
+                            description = spec.label,
+                        ) { idx -> onChange(spec.path, spec.enum.getOrElse(idx) { value }) }
+                    }
+                }
+            }
+        }
+        "floatvec", "intvec" -> {
+            val parts = SpektraDevelop.splitComponents(value)
+            val defParts = SpektraDevelop.splitComponents(defaultValue ?: value)
+            val labels = if (spec.components.size == parts.size) spec.components
+                else (0 until parts.size).map { "Component ${it + 1}" }
+            if (isDev) {
+                SpektraDevVectorPill(
+                    spec = spec,
+                    parts = parts,
+                    defParts = defParts,
+                    labels = labels,
+                    accent = accent,
+                    changed = changed,
+                    forceExpanded = expandDev,
+                    onChange = { onChange(spec.path, it) },
+                )
+            } else {
+                RedevelopCardInset {
+                    for (i in parts.indices) {
+                        SpektraNumericControl(
+                            label = "${spec.label} · ${labels.getOrElse(i) { "" }}".trimEnd('·', ' '),
+                            valueText = parts[i],
+                            defaultText = defParts.getOrNull(i),
+                            min = spec.min, max = spec.max, step = spec.step,
+                            isInt = spec.kind == "intvec",
+                            isComponent = true,
+                            accent = accent,
+                            onChange = { newPart ->
+                                val next = parts.toMutableList()
+                                next[i] = newPart
+                                onChange(spec.path, SpektraDevelop.joinComponents(next))
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        else -> {
+            if (isDev) {
+                SpektraDevNumericPill(
+                    spec = spec,
+                    valueText = value,
+                    defaultText = defaultValue,
+                    isInt = spec.kind == "int",
+                    accent = accent,
+                    changed = changed,
+                    forceExpanded = expandDev,
+                    onChange = { onChange(spec.path, it) },
+                )
+            } else {
+                RedevelopCardInset {
+                    SpektraNumericControl(
+                        label = spec.label,
+                        valueText = value,
+                        defaultText = defaultValue,
+                        min = spec.min, max = spec.max, step = spec.step,
+                        isInt = spec.kind == "int",
+                        isComponent = false,
+                        accent = accent,
+                        onChange = { onChange(spec.path, it) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Shared range/step/formatting model for the manifest-driven numeric controls. */
+private class SpektraNumericModel(
+    valueText: String,
+    defaultText: String?,
+    private val minValue: Double?,
+    private val maxValue: Double?,
+    stepValue: Double?,
+    val isInt: Boolean,
+) {
+    val step: Double = (stepValue ?: if (isInt) 1.0 else 0.05).takeIf { it > 0.0 } ?: if (isInt) 1.0 else 0.05
+    val def: Double = defaultText?.toDoubleOrNull() ?: valueText.toDoubleOrNull() ?: 0.0
+    val cur: Double = valueText.toDoubleOrNull() ?: def
+    val low: Double
+    val high: Double
+
+    init {
+        var lo = minValue ?: if (def >= 0.0) 0.0 else def - maxOf(kotlin.math.abs(def), step * 10.0)
+        var hi = maxValue ?: maxOf(def + step * 50.0, if (def > 0.0) def * 3.0 else step * 100.0, lo + step * 10.0)
+        if (hi <= lo) hi = lo + step * 10.0
+        lo = minOf(lo, cur)
+        hi = maxOf(hi, cur)
+        low = lo
+        high = hi
+    }
+
+    fun format(v: Double): String {
+        val snapped = kotlin.math.round(v / step) * step
+        val clamped = when {
+            minValue != null && snapped < minValue -> minValue
+            maxValue != null && snapped > maxValue -> maxValue
+            else -> snapped
+        }
+        return if (isInt) kotlin.math.round(clamped).toLong().toString() else SpektraDevelop.formatNumber(clamped)
+    }
+
+    val intervals: Int get() = ((high - low) / step).toInt()
+}
+
+@Composable
+private fun SpektraNumericControl(
+    label: String,
+    valueText: String,
+    defaultText: String?,
+    min: Double?,
+    max: Double?,
+    step: Double?,
+    isInt: Boolean,
+    isComponent: Boolean,
+    accent: Color,
+    onChange: (String) -> Unit,
+) {
+    val m = SpektraNumericModel(valueText, defaultText, min, max, step, isInt)
+    val changed = defaultText != null && valueText != defaultText
+    Row(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            label, style = FilmTokens.BodyStyle, color = Color.White,
+            maxLines = 1, softWrap = false, modifier = Modifier.alignByBaseline(),
+        )
+        Spacer(Modifier.weight(1f))
+        Text(
+            m.format(m.cur) + if (changed) " *" else "",
+            style = FilmTokens.DataTextStyle,
+            color = if (changed) accent else Muted55,
+            maxLines = 1, softWrap = false,
+            modifier = Modifier
+                .alignByBaseline()
+                .clickable(enabled = changed) { defaultText?.let(onChange) }
+                .padding(vertical = 4.dp),
+        )
+    }
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        RedevelopStepGlyph("−", "Decrease $label", accent) { onChange(m.format(m.cur - m.step)) }
+        Box(modifier = Modifier.weight(1f)) {
+            RedevelopRangeSlider(
+                value = m.cur.toFloat().coerceIn(m.low.toFloat(), m.high.toFloat()),
+                min = m.low.toFloat(),
+                max = m.high.toFloat(),
+                totalSteps = if (m.intervals in 1..240) m.intervals else 0,
+                onValue = { onChange(m.format(it.toDouble())) },
+                accent = accent,
+                hapticsOn = Prefs.haptics,
+                description = label,
+            )
+        }
+        RedevelopStepGlyph("+", "Increase $label", accent) { onChange(m.format(m.cur + m.step)) }
+    }
+    if (isComponent) Spacer(Modifier.height(2.dp))
+}
+
+// ---- Compact Spektra pills (Advanced controls, enums, paper dropdown) ----
+
+@Composable
+private fun PillChevron(up: Boolean, tint: Color) {
+    val reduceMotion = rememberReduceMotionFromSettings()
+    val rotation by animateFloatAsState(
+        targetValue = if (up) 180f else 0f,
+        animationSpec = if (reduceMotion) tween(0) else spring(dampingRatio = 0.85f, stiffness = 500f),
+        label = "pillChevron",
+    )
+    com.filmcamera.ui.AppIcon(
+        com.filmcamera.ui.AppIcons.ChevronDown,
+        tint,
+        Modifier.size(16.dp).graphicsLayer { rotationZ = rotation },
+    )
+}
+
+/**
+ * Compact 44dp pill row: label left, humanized value + chevron right. Tapping
+ * opens an anchored Material3 dropdown; the original enum string is emitted.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SpektraPillDropdown(
+    label: String,
+    selectedValue: String,
+    options: List<String>,
+    display: (String) -> String,
+    accent: Color,
+    changed: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 3.dp)
+                .height(44.dp)
+                .clip(RoundedCornerShape(50))
+                .background(Color(0xFF2C2C2E))
+                .border(1.dp, Color(0xFF3A3A3C), RoundedCornerShape(50))
+                .clickable { open = true }
+                .padding(start = RedevelopSheetPad, end = RedevelopSheetPad)
+                .semantics { contentDescription = "$label: ${display(selectedValue)}" },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                label + if (changed) " *" else "",
+                style = FilmTokens.BodyStyle,
+                color = if (changed) accent else Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                display(selectedValue),
+                style = FilmTokens.CaptionStyle,
+                color = if (changed) accent else Muted55,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 150.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            PillChevron(up = open, tint = if (changed) accent else Muted55)
+        }
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            modifier = Modifier.heightIn(max = 360.dp).widthIn(min = 220.dp),
+            containerColor = Color(0xFF2C2C2E),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            for (option in options) {
+                val selected = option == selectedValue
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .clickable {
+                            open = false
+                            if (!selected) onSelect(option)
+                        }
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        display(option),
+                        style = FilmTokens.BodyStyle,
+                        color = if (selected) Color.White else Color.White.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (selected) {
+                        Spacer(Modifier.width(12.dp))
+                        Text("✓", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Collapsed 44dp pill header for an expandable Advanced numeric/vector control. */
+@Composable
+private fun SpektraPillHeader(
+    label: String,
+    valueText: String,
+    changed: Boolean,
+    accent: Color,
+    expanded: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp)
+            .height(44.dp)
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFF2C2C2E))
+            .border(1.dp, Color(0xFF3A3A3C), RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(start = RedevelopSheetPad, end = RedevelopSheetPad)
+            .semantics { contentDescription = "$label: $valueText" },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label + if (changed) " *" else "",
+            style = FilmTokens.BodyStyle,
+            color = if (changed) accent else Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            valueText,
+            style = FilmTokens.DataTextStyle,
+            color = if (changed) accent else Muted55,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 150.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        PillChevron(up = expanded, tint = if (changed) accent else Muted55)
+    }
+}
+
+/** Compact 44dp pill toggle row for an Advanced boolean control. */
+@Composable
+private fun SpektraPillToggle(
+    label: String,
+    checked: Boolean,
+    changed: Boolean,
+    accent: Color,
+    onChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp)
+            .height(44.dp)
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFF2C2C2E))
+            .border(1.dp, Color(0xFF3A3A3C), RoundedCornerShape(50))
+            .clickable { onChange(!checked) }
+            .padding(start = RedevelopSheetPad, end = RedevelopSheetPad),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label + if (changed) " *" else "",
+            style = FilmTokens.BodyStyle,
+            color = if (changed) accent else Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        com.filmcamera.ui.IosToggle(
+            checked = checked,
+            accent = accent,
+            reduceMotion = rememberReduceMotionFromSettings(),
+            description = label,
+            onChange = onChange,
+        )
+    }
+}
+
+/** Non-interactive pill row for a single-option enum (e.g. Print illuminant). */
+@Composable
+private fun SpektraStaticPill(
+    label: String,
+    valueText: String,
+    changed: Boolean,
+    accent: Color,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp)
+            .height(44.dp)
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFF2C2C2E))
+            .border(1.dp, Color(0xFF3A3A3C), RoundedCornerShape(50))
+            .padding(horizontal = RedevelopSheetPad),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label + if (changed) " *" else "",
+            style = FilmTokens.BodyStyle,
+            color = if (changed) accent else Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            valueText,
+            style = FilmTokens.DataTextStyle,
+            color = if (changed) accent else Muted55,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+/** Expanded Advanced scalar editor: existing slider + − / + stepper and Default reset. */
+@Composable
+private fun SpektraDevNumericPill(
+    spec: SpektraSpecUi,
+    valueText: String,
+    defaultText: String?,
+    isInt: Boolean,
+    accent: Color,
+    changed: Boolean,
+    forceExpanded: Boolean,
+    onChange: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val reveal = remember { BringIntoViewRequester() }
+    var expanded by remember(spec.path) { mutableStateOf(false) }
+    val open = forceExpanded || expanded
+    val m = SpektraNumericModel(valueText, defaultText, spec.min, spec.max, spec.step, isInt)
+    SpektraPillHeader(
+        label = spec.label,
+        valueText = m.format(m.cur),
+        changed = changed,
+        accent = accent,
+        expanded = open,
+        onClick = {
+            if (open) {
+                if (!forceExpanded) expanded = false
+            } else {
+                expanded = true
+                scope.launch {
+                    delay(40L)
+                    if (expanded) reveal.bringIntoView()
+                }
+            }
+        },
+    )
+    if (open) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .bringIntoViewRequester(reveal)
+                .padding(start = RedevelopSheetPad, end = RedevelopSheetPad, top = 1.dp, bottom = 4.dp),
+        ) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                RedevelopStepGlyph("−", "Decrease ${spec.label}", accent) { onChange(m.format(m.cur - m.step)) }
+                Box(modifier = Modifier.weight(1f)) {
+                    RedevelopRangeSlider(
+                        value = m.cur.toFloat().coerceIn(m.low.toFloat(), m.high.toFloat()),
+                        min = m.low.toFloat(),
+                        max = m.high.toFloat(),
+                        totalSteps = if (m.intervals in 1..240) m.intervals else 0,
+                        onValue = { onChange(m.format(it.toDouble())) },
+                        accent = accent,
+                        hapticsOn = Prefs.haptics,
+                        description = spec.label,
+                    )
+                }
+                RedevelopStepGlyph("+", "Increase ${spec.label}", accent) { onChange(m.format(m.cur + m.step)) }
+            }
+            if (changed && defaultText != null) {
+                Text(
+                    "Default: ${m.format(m.def)}",
+                    style = FilmTokens.CaptionStyle,
+                    color = accent,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .clickable { onChange(defaultText) }
+                        .padding(vertical = 4.dp)
+                        .semantics { contentDescription = "Reset ${spec.label} to default" },
+                )
+            }
+        }
+    }
+}
+
+/** Expanded Advanced vector pill: one compact stepper row per component. */
+@Composable
+private fun SpektraDevVectorPill(
+    spec: SpektraSpecUi,
+    parts: List<String>,
+    defParts: List<String>,
+    labels: List<String>,
+    accent: Color,
+    changed: Boolean,
+    forceExpanded: Boolean,
+    onChange: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val reveal = remember { BringIntoViewRequester() }
+    var expanded by remember(spec.path) { mutableStateOf(false) }
+    val open = forceExpanded || expanded
+    SpektraPillHeader(
+        label = spec.label,
+        valueText = parts.joinToString(", "),
+        changed = changed,
+        accent = accent,
+        expanded = open,
+        onClick = {
+            if (open) {
+                if (!forceExpanded) expanded = false
+            } else {
+                expanded = true
+                scope.launch {
+                    delay(40L)
+                    if (expanded) reveal.bringIntoView()
+                }
+            }
+        },
+    )
+    if (open) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .bringIntoViewRequester(reveal)
+                .padding(start = RedevelopSheetPad, end = RedevelopSheetPad, top = 1.dp, bottom = 6.dp),
+        ) {
+            for (i in parts.indices) {
+                val label = labels.getOrElse(i) { "Component ${i + 1}" }
+                SpektraCompactComponentEditor(
+                    label = label,
+                    valueText = parts[i],
+                    defaultText = defParts.getOrNull(i),
+                    min = spec.min,
+                    max = spec.max,
+                    step = spec.step,
+                    isInt = spec.kind == "intvec",
+                    accent = accent,
+                    onChange = { newPart ->
+                        val next = parts.toMutableList()
+                        if (i in next.indices) next[i] = newPart
+                        onChange(SpektraDevelop.joinComponents(next))
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpektraCompactComponentEditor(
+    label: String,
+    valueText: String,
+    defaultText: String?,
+    min: Double?,
+    max: Double?,
+    step: Double?,
+    isInt: Boolean,
+    accent: Color,
+    onChange: (String) -> Unit,
+) {
+    val m = SpektraNumericModel(valueText, defaultText, min, max, step, isInt)
+    val changed = defaultText != null && valueText != defaultText
+    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        Row(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                label,
+                style = FilmTokens.CaptionStyle,
+                color = Muted55,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).alignByBaseline(),
+            )
+            Text(
+                m.format(m.cur) + if (changed) " *" else "",
+                style = FilmTokens.DataTextStyle,
+                color = if (changed) accent else Color.White,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier
+                    .alignByBaseline()
+                    .clickable(enabled = changed) { defaultText?.let(onChange) }
+                    .semantics { contentDescription = "Reset $label to default" },
+            )
+        }
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            RedevelopStepGlyph("−", "Decrease $label", accent) { onChange(m.format(m.cur - m.step)) }
+            Box(modifier = Modifier.weight(1f)) {
+                RedevelopRangeSlider(
+                    value = m.cur.toFloat().coerceIn(m.low.toFloat(), m.high.toFloat()),
+                    min = m.low.toFloat(),
+                    max = m.high.toFloat(),
+                    totalSteps = if (m.intervals in 1..240) m.intervals else 0,
+                    onValue = { onChange(m.format(it.toDouble())) },
+                    accent = accent,
+                    hapticsOn = Prefs.haptics,
+                    description = label,
+                )
+            }
+            RedevelopStepGlyph("+", "Increase $label", accent) { onChange(m.format(m.cur + m.step)) }
+        }
+    }
 }

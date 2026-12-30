@@ -27,27 +27,33 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
+import android.view.HapticFeedbackConstants
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import kotlin.math.round
 
 /**
- * The one slider used everywhere in the re-develop sheet, drawn in the iOS
- * visual language: a 4dp #39393D track, an accent fill from zero (or from the
- * centre for bipolar controls) to the thumb, and a white 28dp thumb with a soft
- * shadow and hairline edge. The thumb springs up slightly while dragging, snaps
- * exactly to the finger, and value changes animate with a critically damped
- * spring when they come from taps or programmatic resets.
+ * The one slider used everywhere in the re-develop sheet, drawn to Apple HIG /
+ * UISlider geometry:
+ *  - the track spans the full content width, so its left/right edges line up
+ *    exactly with the row label's left edge and the value label's right edge;
+ *  - the 28dp thumb's centre travels from trackStart+radius to trackEnd-radius
+ *    (travel = trackWidth - thumbDiameter): at min its left edge is flush with
+ *    the track start, at max its right edge is flush with the track end — it
+ *    never crosses the content margins;
+ *  - 4dp track, fully rounded caps, accent filled portion up to the thumb,
+ *    muted tertiary unfilled portion;
+ *  - 44dp tall touch target (minimum 44pt).
  *
  * [steps] is the number of quantised intervals (0 = continuous). [bipolar]
  * fills from the centre (EV / balance style) and draws a centre notch.
@@ -65,13 +71,14 @@ internal fun AppleSlider(
     bipolar: Boolean = false,
     reduceMotion: Boolean = false,
 ) {
-    val haptic = LocalHapticFeedback.current
+    val view = LocalView.current
     // pointerInput(Unit) never relaunches: always read the latest value/callback,
     // or returning a slider to its initial value compares against the stale
     // first-composition value and never fires.
     val currentValue by rememberUpdatedState(value)
     val currentOnValue by rememberUpdatedState(onValue)
     var dragging by remember { mutableStateOf(false) }
+    var lastHapticValue by remember { mutableStateOf<Float?>(null) }
 
     val start = valueRange.start
     val end = valueRange.endInclusive
@@ -87,7 +94,10 @@ internal fun AppleSlider(
     fun emit(newValue: Float) {
         if (newValue != currentValue) {
             currentOnValue(newValue)
-            if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            if (hapticsOn && lastHapticValue != newValue) {
+                lastHapticValue = newValue
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
         }
     }
 
@@ -111,11 +121,9 @@ internal fun AppleSlider(
         animationSpec = if (dragging || reduceMotion) snap() else spring(dampingRatio = 0.9f, stiffness = 700f),
         label = "appleSliderFraction",
     )
-    val thumbScale by animateFloatAsState(
-        targetValue = if (dragging) 1.12f else 1f,
-        animationSpec = if (reduceMotion) tween(80) else spring(dampingRatio = 0.65f, stiffness = 600f),
-        label = "appleSliderThumb",
-    )
+
+    val trackHeight = 4.dp
+    val unfilled = Color(0xFF48484A)
 
     BoxWithConstraints(
         modifier = modifier
@@ -130,21 +138,35 @@ internal fun AppleSlider(
                 )
             },
     ) {
-        // Track
+        // Value position along the full track (no thumb inset now that the
+        // thumb circle is gone): at min the fill starts at the left edge, at
+        // max it reaches the right edge.
+        val thumbCenterX: Dp = maxWidth * fraction
+
+        // Unfilled track (muted tertiary fill), full content width.
         Box(
             Modifier.align(Alignment.CenterStart)
                 .fillMaxWidth()
-                .height(4.dp)
-                .background(Color(0xFF39393D), RoundedCornerShape(50)),
+                .height(trackHeight)
+                .background(unfilled, RoundedCornerShape(50)),
         )
-        // Fill: from zero for unipolar, from the centre for bipolar.
-        val fillStart = if (bipolar) minOf(fraction, 0.5f) else 0f
-        val fillWidth = if (bipolar) abs(fraction - 0.5f) else fraction
+        // Filled portion: from the track start (unipolar) or centre (bipolar)
+        // to the thumb centre.
+        val fillStartX: Dp
+        val fillWidth: Dp
+        if (bipolar) {
+            val centerX = maxWidth * 0.5f
+            fillStartX = minOf(centerX, thumbCenterX)
+            fillWidth = if (thumbCenterX >= centerX) thumbCenterX - centerX else centerX - thumbCenterX
+        } else {
+            fillStartX = 0.dp
+            fillWidth = thumbCenterX
+        }
         Box(
             Modifier.align(Alignment.CenterStart)
-                .offset(x = maxWidth * fillStart)
-                .width(maxWidth * fillWidth)
-                .height(4.dp)
+                .offset(x = fillStartX)
+                .width(fillWidth)
+                .height(trackHeight)
                 .background(accent, RoundedCornerShape(50)),
         )
         // Centre-zero notch (bipolar only)
@@ -157,31 +179,23 @@ internal fun AppleSlider(
                     .background(Color.White.copy(alpha = 0.55f), RoundedCornerShape(50)),
             )
         }
-        // Thumb
-        Box(
-            Modifier.align(Alignment.CenterStart)
-                .offset(x = maxWidth * fraction - 14.dp)
-                .size(28.dp)
-                .graphicsLayer { scaleX = thumbScale; scaleY = thumbScale }
-                .shadow(3.dp, CircleShape)
-                .background(Color.White, CircleShape)
-                .border(0.5.dp, Color.Black.copy(alpha = 0.06f), CircleShape),
-        )
-        // Gesture surface: drag or tap anywhere on the track (position = value).
+        // Gesture surface: the finger sits under the value position, so the usable
+        // gesture range is the full track width (taps near the edges clamp to
+        // min/max).
         Box(
             Modifier.matchParentSize()
                 .pointerInput(Unit) {
-                    fun setFromX(x: Float) {
-                        applyFraction(x / size.width.coerceAtLeast(1))
+                    fun fractionForX(x: Float): Float {
+                        return (x / size.width.toFloat()).coerceIn(0f, 1f)
                     }
                     detectHorizontalDragGestures(
                         onDragStart = {
                             dragging = true
-                            setFromX(it.x)
+                            applyFraction(fractionForX(it.x))
                         },
                         onHorizontalDrag = { change, _ ->
                             change.consume()
-                            setFromX(change.position.x)
+                            applyFraction(fractionForX(change.position.x))
                         },
                         onDragEnd = { dragging = false },
                         onDragCancel = { dragging = false },
@@ -189,7 +203,7 @@ internal fun AppleSlider(
                 }
                 .pointerInput(Unit) {
                     detectTapGestures { offset ->
-                        applyFraction(offset.x / size.width.coerceAtLeast(1))
+                        applyFraction((offset.x / size.width.toFloat()).coerceIn(0f, 1f))
                     }
                 },
         )

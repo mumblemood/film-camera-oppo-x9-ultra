@@ -26,29 +26,30 @@ object FilmPreviewLut {
         true
     }.getOrDefault(false)
 
-    private external fun nativeBakePreviewLut(packDir: String, size: Int, filmEv: Float, sceneEv: Float): ByteArray?
+    private external fun nativeBakePreviewLut(packDir: String, size: Int, filmEv: Float, sceneEv: Float, digitalSim: Boolean): ByteArray?
 
-    private val cache = ConcurrentHashMap<Film, ByteArray>()
-    private val failed = ConcurrentHashMap.newKeySet<Film>()
+    private val cache = ConcurrentHashMap<Pair<Film, EngineMode>, ByteArray>()
+    private val failed = ConcurrentHashMap.newKeySet<Pair<Film, EngineMode>>()
     /** One bake at a time: each bake loads a full pack (several MB) for a moment. */
     private val bakeLock = Mutex()
 
     /** Returns the film's preview LUT, baking it on first use; null when the pack is missing. */
-    suspend fun lutFor(context: Context, film: Film): ByteArray? {
-        cache[film]?.let { return it }
-        if (!loaded || film in failed) return null
+    suspend fun lutFor(context: Context, film: Film, mode: EngineMode): ByteArray? {
+        val key = film to mode
+        cache[key]?.let { return it }
+        if (!loaded || key in failed) return null
         return bakeLock.withLock {
-            cache[film] ?: withContext(Dispatchers.IO) {
+            cache[key] ?: withContext(Dispatchers.IO) {
                 val engine = NativeFilmEngine(context.applicationContext)
-                val dir = engine.ensurePack(film.profileId)
+                val dir = engine.ensurePack(film.profileId, mode)
                 // Same exposure the develop applies on every shot (baseline lift); viewfinder
                 // brightness already contains the metered exposure and the EV wheel.
                 val lut = dir?.let {
                     runCatching {
-                        nativeBakePreviewLut(it.absolutePath, SIZE, Exposure.DEFAULT_DEVELOP_EV, 0f)
+                        nativeBakePreviewLut(it.absolutePath, SIZE, Exposure.DEFAULT_DEVELOP_EV, 0f, mode == EngineMode.DIGITAL_SIM)
                     }.getOrNull()
                 }?.takeIf { it.size == SIZE * SIZE * SIZE * 3 }
-                if (lut != null) cache[film] = lut else failed += film
+                if (lut != null) cache[key] = lut else failed += key
                 lut
             }
         }

@@ -7,6 +7,7 @@ packs are missing entirely. Profile ids are read from Film.kt so a newly added
 stock is covered automatically."""
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -15,12 +16,21 @@ ROOT = Path(__file__).resolve().parent.parent
 UNIVERSAL = [
     "pack.bin", "pack.sha256", "lut_a.f16", "film_curves.f32",
     "film_curves0.f32", "film_layers.f32", "scalars.json", "wires.json",
+    "spectral.bin", "defaults.kv",
 ]
 
 
 def main() -> int:
     filmKt = (ROOT / "app/src/main/java/com/filmcamera/domain/Film.kt").read_text(encoding="utf-8")
-    profile_ids = re.findall(r'profileId = "([^"]+)"', filmKt)
+    # Digital-only sim entries (beta.82: bastibe_* simOnly) have packs_sim
+    # packs only - never expect a physics pack for them.
+    _matches = list(re.finditer(r'profileId = "([^"]+)"', filmKt))
+    profile_ids = []
+    for i, m in enumerate(_matches):
+        end = _matches[i + 1].start() if i + 1 < len(_matches) else len(filmKt)
+        if "simOnly = true" in filmKt[m.start():end]:
+            continue
+        profile_ids.append(m.group(1))
     if not profile_ids:
         print("check_packs: no profile ids parsed from Film.kt", file=sys.stderr)
         return 1
@@ -55,6 +65,54 @@ def main() -> int:
             print(f"  {m}", file=sys.stderr)
         return 1
     print(f"check_packs: all {len(expected)} film packs complete ({len(profile_ids)} films + {len(alt_packs)} alt-paper)")
+    # Shared develop-parity manifest + spectral core. Keep this independent of
+    # the packs cache: a stale cache must never silently drop the new runtime.
+    shared = ROOT / "app/src/main/assets/spektra"
+    for name in ("develop_manifest.json", "spectral_core.bin"):
+        f = shared / name
+        if not f.exists() or f.stat().st_size == 0:
+            print(f"check_packs: MISSING shared Spektrafilm asset {f}", file=sys.stderr)
+            return 1
+    manifest = json.loads((shared / "develop_manifest.json").read_text(encoding="utf-8"))
+    if (len(manifest.get("films", [])) != 20 or len(manifest.get("papers", [])) != 8
+            or len(manifest.get("parameters", [])) != 111):
+        print("check_packs: stale/invalid Spektrafilm develop manifest "
+              f"(films={len(manifest.get('films', []))} papers={len(manifest.get('papers', []))} "
+              f"parameters={len(manifest.get('parameters', []))}; expected 20/8/111)", file=sys.stderr)
+        return 1
+    # Digital-sim packs (beta.61): same 18 profile ids, sim file set + exact LUT size.
+    SIM_UNIVERSAL = ["sim_lut.f16", "sim.bin", "scalars.json", "PROVENANCE.txt", "pack.sha256"]
+    sim_missing = []
+    # Physics and Digital lineups are independent: new physics-only stocks (e.g.
+    # Portra 800 +1/+2) must not silently require a nonexistent Digital recipe.
+    sim_sources = json.loads((ROOT / "bake/sim_sources.json").read_text(encoding="utf-8"))
+    sim_profile_ids = [pid for pid in profile_ids if pid in sim_sources]
+    for pid in sim_profile_ids:
+        d = ROOT / "app/src/main/assets/packs_sim" / pid
+        for name in SIM_UNIVERSAL:
+            f = d / name
+            if not f.exists() or f.stat().st_size == 0:
+                sim_missing.append(f"packs_sim/{pid}/{name}")
+        lut = d / "sim_lut.f16"
+        # beta.74: per-slot LUT res (header-driven, engine accepts 16..64;
+        # gold warp10 slot bakes 64^3). Read res from sim.bin header.
+        want_res = 33
+        sb_hdr = d / "sim.bin"
+        if sb_hdr.exists() and sb_hdr.stat().st_size >= 20:
+            import struct as _st
+            want_res = _st.unpack_from("<8sIII", sb_hdr.read_bytes()[:20])[2]
+        if lut.exists() and lut.stat().st_size != want_res ** 3 * 3 * 2:
+            sim_missing.append(f"packs_sim/{pid}/sim_lut.f16 (bad size {lut.stat().st_size}, want {want_res**3*6} for res={want_res})")
+        sb = d / "sim.bin"
+        if sb.exists() and sb.stat().st_size != 20 + 96 * 4:
+            sim_missing.append(f"packs_sim/{pid}/sim.bin (bad size {sb.stat().st_size})")
+    if sim_missing:
+        print("check_packs: MISSING sim pack files:", file=sys.stderr)
+        for m in sim_missing:
+            print(f"  {m}", file=sys.stderr)
+        return 1
+    print(f"check_packs: all {len(sim_profile_ids)} digital-sim packs complete "
+          f"({len(profile_ids) - len(sim_profile_ids)} physics-only stocks correctly skipped)")
     return 0
 
 

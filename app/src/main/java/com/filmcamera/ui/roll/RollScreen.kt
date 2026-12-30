@@ -31,7 +31,9 @@ import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridS
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
 import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -87,6 +89,8 @@ data class PhotoItem(
     val heightPx: Int = 0,
     /** Effective focal length in mm from EXIF (0 = unknown). */
     val focalMm: Int = 0,
+    /** Engine mode label from EXIF description segment 4 (null = legacy photo). */
+    val modeLabel: String? = null,
 )
 
 /** One in-flight develop job (running or queued). One Roll loading tile is shown per job. */
@@ -100,10 +104,24 @@ data class PendingJobUi(
     val running: Boolean,
     /** True for Viewer re-develop jobs (tile shows the re-develop glyph). */
     val isRedevelop: Boolean = false,
+    /** True for re-develops that create a NEW photo (save-as-new): the Roll shows
+     *  a pending tile here because the new image will land at the top when done. */
+    val isNewPhoto: Boolean = false,
+    /** Non-null for in-place re-develop jobs: the photo already has a Roll tile,
+     *  so no extra pending tile is shown; the existing tile refreshes on finish.
+     *  New-photo re-develops also carry the source URI (progress key) here, but
+     *  [isNewPhoto] keeps their pending tile visible. */
+    val targetUri: String? = null,
 )
 
 fun parseFilmLabel(description: String?): String? =
     description?.split(Regex("[·?|]"))?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+
+/** Engine mode label from EXIF description segment 4 (post-beta.85 writes). */
+fun parseModeLabel(description: String?): String? {
+    val seg = description?.split(Regex("[·?|]"))?.getOrNull(4)?.trim()
+    return seg?.takeIf { it == "Spektra" || it == "Digital" || it == "Spektra Beta" }
+}
 
 /** Effective focal length (mm) from EXIF FocalLength rational, falling back to LensModel digits. */
 private fun parseFocalMm(exif: androidx.exifinterface.media.ExifInterface): Int {
@@ -129,30 +147,38 @@ private fun queryPhotosInner(context: android.content.Context): List<PhotoItem> 
         MediaStore.Images.Media.DATE_ADDED,
         MediaStore.Images.Media.WIDTH,
         MediaStore.Images.Media.HEIGHT,
+        MediaStore.Images.Media.DISPLAY_NAME,
     )
     val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
     val out = mutableListOf<PhotoItem>()
     context.contentResolver.query(
         uri, projection,
-        "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?",
-        arrayOf("%DCIM/FilmCamera%"),
+        "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Images.Media.MIME_TYPE} IN (?, ?) AND ${MediaStore.Images.Media.DISPLAY_NAME} NOT LIKE ?",
+        arrayOf("%DCIM/FilmCamera%", "image/jpeg", "image/png", "%.dng"),
         "${MediaStore.Images.Media.DATE_ADDED} DESC",
     )?.use { cur ->
         val idCol = cur.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
         val dateCol = cur.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
         val wCol = cur.getColumnIndex(MediaStore.Images.Media.WIDTH)
         val hCol = cur.getColumnIndex(MediaStore.Images.Media.HEIGHT)
+        val nameCol = cur.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
         while (cur.moveToNext()) {
+            // Belt-and-braces: exported DNGs share DCIM/FilmCamera since beta.38
+            // (Images collection); the Roll shows JPEGs only.
+            if (nameCol >= 0 && cur.getString(nameCol)?.endsWith(".dng", ignoreCase = true) == true) continue
             val id = cur.getLong(idCol)
             val itemUri = Uri.withAppendedPath(uri, id.toString())
             var film: String? = null
+            var modeLabel: String? = null
             var focalMm = 0
             var exifW = 0
             var exifH = 0
             runCatching {
                 context.contentResolver.openInputStream(itemUri)?.use { input ->
                     val exif = androidx.exifinterface.media.ExifInterface(input)
-                    film = parseFilmLabel(exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_DESCRIPTION))
+                    val desc = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_DESCRIPTION)
+                    film = parseFilmLabel(desc)
+                    modeLabel = parseModeLabel(desc)
                     focalMm = parseFocalMm(exif)
                     exifW = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_WIDTH, 0)
                     exifH = exif.getAttributeInt(androidx.exifinterface.media.ExifInterface.TAG_IMAGE_LENGTH, 0)
@@ -167,6 +193,7 @@ private fun queryPhotosInner(context: android.content.Context): List<PhotoItem> 
                 widthPx = if (mediaW > 0) mediaW else exifW,
                 heightPx = if (mediaH > 0) mediaH else exifH,
                 focalMm = focalMm,
+                modeLabel = modeLabel,
             )
         }
     }
@@ -177,9 +204,9 @@ fun latestThumbUri(context: android.content.Context): Uri? =
     queryPhotos(context).firstOrNull()?.uri
 
 @Composable
-fun loadThumbnail(uri: Uri, w: Int = 480, h: Int = 480): Bitmap? {
+fun loadThumbnail(uri: Uri, w: Int = 480, h: Int = 480, refreshKey: Int = 0): Bitmap? {
     val context = LocalContext.current
-    val state by produceState<Bitmap?>(initialValue = null, uri, w, h) {
+    val state by produceState<Bitmap?>(initialValue = null, uri, w, h, refreshKey) {
         value = withContext(Dispatchers.IO) {
             runCatching {
                 if (android.os.Build.VERSION.SDK_INT >= 29) {
@@ -326,18 +353,48 @@ fun RollScreen(
                     if (pendingJobs.isNotEmpty()) {
                         // One tile per queued/running job (oldest first), each with its own
                         // progress: the running job shows real progress, queued jobs sit at 0.
-                        itemsIndexed(pendingJobs, key = { _, job -> job.id }) { _, job ->
+                        // In-place re-develop jobs target an existing photo tile (hidden here);
+                        // save-as-new re-develops get a tile so the user sees the new image coming.
+                        val visiblePending = pendingJobs.filter { it.targetUri.isNullOrEmpty() || it.isNewPhoto }
+                        itemsIndexed(visiblePending, key = { _, job -> job.id }) { _, job ->
                             Box(
                                 modifier = Modifier.aspectRatio(0.75f)
                                     .clip(androidx.compose.foundation.shape.RoundedCornerShape(6.dp))
                                     .background(FilmTokens.SurfaceHigh)
-                                    .semantics { contentDescription = "Developing photo ${job.frame}" },
+                                    .semantics {
+                                        contentDescription = if (job.isNewPhoto) {
+                                            "Developing a new photo from this image. It will appear here when done."
+                                        } else {
+                                            "Developing photo ${job.frame}"
+                                        }
+                                    },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                CircularProgressIndicator(
-                                    progress = { job.progress.coerceIn(0f, 1f) },
-                                    modifier = Modifier.size(34.dp), color = accent, strokeWidth = 2.dp,
-                                )
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    CircularProgressIndicator(
+                                        progress = { job.progress.coerceIn(0f, 1f) },
+                                        modifier = Modifier.size(34.dp), color = accent, strokeWidth = 2.dp,
+                                    )
+                                    if (job.isNewPhoto) {
+                                        Text(
+                                            text = "New photo",
+                                            style = FilmTokens.CaptionStyle,
+                                            color = Color.White,
+                                            maxLines = 1, softWrap = false,
+                                            modifier = Modifier.padding(top = 8.dp),
+                                        )
+                                        Text(
+                                            text = "will appear when done",
+                                            style = FilmTokens.DataTextStyle.copy(fontSize = 10.sp),
+                                            color = Muted55,
+                                            maxLines = 1, softWrap = false,
+                                            modifier = Modifier.padding(top = 2.dp),
+                                        )
+                                    }
+                                }
                                 if (job.frame > 0) {
                                     Text(
                                         text = "${job.frame}",
@@ -356,10 +413,10 @@ fun RollScreen(
                         }
                     }
                         itemsIndexed(photos, key = { _, p -> p.uri.toString() }) { index, photo ->
-                            val bmp = loadThumbnail(photo.uri, 800, 800)
+                            val bmp = loadThumbnail(photo.uri, 800, 800, reloadTick)
                             val isSel = photo.uri in selected
                             val filmEntry = remember(photo.filmLabel) {
-                                Film.entries.firstOrNull { it.label == photo.filmLabel }
+                                Film.fromLabel(photo.filmLabel)
                             }
                             val barColor = filmEntry?.let { Color(it.accentArgb) } ?: Color(0xFF123C3A)
                             val itemAspect = if (photo.widthPx > 0 && photo.heightPx > 0)
@@ -385,6 +442,7 @@ fun RollScreen(
                                     )
                                     .semantics {
                                         contentDescription = "Photo ${index + 1}, ${photo.filmLabel ?: "Film Camera"}" +
+                                            (photo.modeLabel?.let { ", $it" } ?: "") +
                                             if (photo.focalMm > 0) ", ${photo.focalMm}mm" else ""
                                         this.selected = isSel
                                     },
@@ -398,12 +456,12 @@ fun RollScreen(
                                     Box(Modifier.fillMaxSize().background(FilmTokens.SurfaceHigh))
                                 }
                                 // Slim film bar: solid film colour strip with the stock name
-                                // and shooting focal length in white handwriting (Caveat).
+                                // and shooting focal length in white sans (DataTextStyle).
                                 Row(
                                     modifier = Modifier
                                         .align(Alignment.BottomCenter)
                                         .fillMaxWidth()
-                                        .height(26.dp)
+                                        .height(22.dp)
                                         .background(barColor)
                                         .padding(horizontal = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -411,16 +469,14 @@ fun RollScreen(
                                 ) {
                                     Text(
                                         text = photo.filmLabel ?: "Film Camera",
-                                        fontFamily = FilmTokens.displayFont(),
-                                        fontSize = 14.sp,
+                                        style = FilmTokens.DataTextStyle.copy(fontSize = 10.sp),
                                         color = Color.White,
                                         maxLines = 1, softWrap = false,
                                     )
-                                    if (photo.focalMm > 0) {
+                                    if (photo.modeLabel != null) {
                                         Text(
-                                            text = "${photo.focalMm}mm",
-                                            fontFamily = FilmTokens.displayFont(),
-                                            fontSize = 14.sp,
+                                            text = photo.modeLabel,
+                                            style = FilmTokens.DataTextStyle.copy(fontSize = 10.sp),
                                             color = Color.White,
                                             maxLines = 1, softWrap = false,
                                         )
@@ -457,6 +513,7 @@ fun RollScreen(
                                 toDelete.forEach {
                                     context.contentResolver.delete(it, null, null)
                                     com.filmcamera.work.ClearCopy.deleteFor(context, it)
+                                    Prefs.removeRedevelopState(context, it.toString())
                                 }
                                 reloadTick++
                             }
@@ -483,7 +540,7 @@ fun RollScreen(
                 ) {
                     SelectionAction(stringResource(R.string.share), accent, Modifier.weight(1f)) {
                         val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                            type = "image/jpeg"
+                            type = "image/*"
                             putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(selected))
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }

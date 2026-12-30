@@ -352,8 +352,19 @@ class MainActivity : ComponentActivity() {
                         progress = info.progress.getFloat(DevelopWorker.KEY_PROGRESS, 0f).coerceIn(0f, 1f),
                         running = info.state == WorkInfo.State.RUNNING,
                         isRedevelop = info.tags.contains(DevelopWorker.TAG_REDEVELOP),
+                        isNewPhoto = DevelopWorker.isNewPhoto(info),
+                        targetUri = DevelopWorker.targetOf(info),
                     )
                 }
+                // Per-photo progress for in-place re-develops (Viewer shows a pill on
+                // the current photo and refreshes it when the job succeeds).
+                val redevelopProgress = developing
+                    .filter { it.tags.contains(DevelopWorker.TAG_REDEVELOP) }
+                    .mapNotNull { info ->
+                        val target = DevelopWorker.targetOf(info) ?: return@mapNotNull null
+                        target to info.progress.getFloat(DevelopWorker.KEY_PROGRESS, 0f).coerceIn(0f, 1f)
+                    }
+                    .toMap()
 
                 // Single always-enabled back handler: splitting this by destination with
                 // enabled flags left a brief window during navigation transitions where
@@ -377,6 +388,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 var succeededCount by remember { mutableIntStateOf(0) }
+                var viewerRefresh by remember { mutableIntStateOf(0) }
                 var seenFailedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
                 var failedSeenInit by remember { mutableStateOf(false) }
                 LaunchedEffect(dest) {
@@ -414,6 +426,9 @@ class MainActivity : ComponentActivity() {
                     val succeeded = workInfos.count { it.state == WorkInfo.State.SUCCEEDED }
                     if (succeeded > succeededCount) {
                         succeededCount = succeeded
+                        // In-place re-develop overwrote the photo in Viewer; bump the
+                        // refresh key so the viewer re-decodes the new JPEG/EXIF now.
+                        viewerRefresh++
                         thumbUri = withContext(Dispatchers.IO) { queryPhotos(applicationContext).firstOrNull()?.uri }
                     }
                     failedJobs = withContext(Dispatchers.IO) {
@@ -483,6 +498,10 @@ class MainActivity : ComponentActivity() {
                                 lensMm = viewModel.captureLensMm(),
                                 opticRotation = if (tcActive) com.filmcamera.domain.Teleconverter.OPTIC_ROTATION_DEG else 0,
                                 lensModel = if (tcActive) viewModel.lensMm.value[state.lens]?.let { "${viewModel.captureLensMm()}mm Hasselblad Teleconverter (${it}mm x4.28)" } else null,
+                                // HDR bracket toggle (post-beta.85 local, default off):
+                                // 3-frame -2/0/+2 EV burst merged to one DNG.
+                                bracketEv = if (runCatching { Prefs.hdrBracket }.getOrDefault(false)) listOf(-2f, 0f, 2f) else null,
+                                captureBracket = viewModel::captureBracket,
                             )
                             // Keep the counter in step with the file actually written
                             // (DngCapture may have advanced past an occupied frame).
@@ -495,7 +514,12 @@ class MainActivity : ComponentActivity() {
                                 filmEv = com.filmcamera.domain.Exposure.DEFAULT_DEVELOP_EV,  // baseline only; wheel EV already applied by camera (no double-count)
                                 rotationCw = com.filmcamera.domain.Exposure.displayRotationCw(state.sensorRotationDegrees, rotation)
                                     .let { if (tcActive) com.filmcamera.domain.Teleconverter.correctedRotationCw(it) else it },
-                                sceneEv = state.evComp,  // wheel EV keys auto print-exposure compensation in the engine
+                                sceneEv = state.evComp,  // wheel EV only; metering bias is capture-side only (beta.41: excluded from sceneEv — printFactor double-compensated placement-renormalized prints ~1.2EV dark at +2EV bias)
+                                starFilterType = com.filmcamera.engine.DEFAULT_STAR_FILTER_TYPE,  // automatic star filter on normal shots
+                                engineMode = Prefs.engineMode.ordinal,
+                                autoPrintExposure = Prefs.engineMode != com.filmcamera.engine.EngineMode.DIGITAL_SIM,  // capture default: Auto print exposure ON (Spektrafilm/legacy physics); opt-out via sheet
+                                drMode = Prefs.drMode,  // beta.82 T2
+                                drGainEv = raw.drGainEv,
                             )
                         } catch (e: CancellationException) {
                             throw e
@@ -513,15 +537,34 @@ class MainActivity : ComponentActivity() {
                     cameraKeyFocusAction = { viewModel.focusAtDisplay(0.5f, 0.5f) }
                 }
 
-                fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, tweaks: RedevelopTweaks = RedevelopTweaks()) {
+                fun redevelop(film: com.filmcamera.domain.Film, dngPath: String, extraEv: Float = 0f, gamutInt: Int = Prefs.gamut, rotationOverride: Int = -1, tweaks: RedevelopTweaks = RedevelopTweaks(), targetUri: String? = null, saveAsNew: Boolean = false) {
                     try {
-                    CrashReporter.diag(applicationContext, "redevelop: enter film=${film.profileId} dng=$dngPath")
+                    CrashReporter.diag(applicationContext, "redevelop: enter film=${film.profileId} dng=$dngPath target=$targetUri")
                     if (!java.io.File(dngPath).exists()) {
                         // JPEG-only photo (Keep RAW was off): no DNG to re-develop from.
                         Toast.makeText(applicationContext, getString(R.string.redevelop_need_keep_raw), Toast.LENGTH_LONG).show()
                         return
                     }
-                    val frame = Prefs.nextFrame(applicationContext)
+                    // saveAsNew allocates a fresh frame so the JPEG name cannot
+                    // collide with the source photo. Legacy in-place callers keep
+                    // their original frame; targetUri remains the progress/source key.
+                    val frame = if (saveAsNew || targetUri == null) Prefs.nextFrame(applicationContext) else
+                        Regex("frame_(\\d+)\\.dng$").find(dngPath)?.groupValues?.get(1)?.toIntOrNull()
+                        ?: targetUri.let { uriStr ->
+                            runCatching {
+                                applicationContext.contentResolver.query(
+                                    Uri.parse(uriStr),
+                                    arrayOf(android.provider.MediaStore.Images.Media.DISPLAY_NAME),
+                                    null, null, null,
+                                )?.use { c ->
+                                    if (c.moveToFirst()) {
+                                        Regex("_(\\d+)\\.(jpe?g|png)$", RegexOption.IGNORE_CASE)
+                                            .find(c.getString(0))?.groupValues?.get(1)?.toIntOrNull()
+                                    } else null
+                                }
+                            }.getOrNull()
+                        }
+                        ?: Prefs.nextFrame(applicationContext)
                     // One sidecar parse for all recorded values. Parse failure / missing
                     // rotation fields fall back to -1 (use the DNG's own orientation tag)
                     // instead of assuming a 90° sensor; bias/scene are finite-clamped.
@@ -530,13 +573,21 @@ class MainActivity : ComponentActivity() {
                     }.getOrNull()
                     val bias = sidecarJson?.optDouble("appliedAeBiasEv", Exposure.AE_BIAS_EV.toDouble())?.toFloat()
                         ?.takeIf { it.isFinite() }?.coerceIn(-4f, 4f) ?: Exposure.AE_BIAS_EV
-                    val capturedSceneEv = sidecarJson?.optDouble("evCompensationEv", 0.0)?.toFloat()
+                    val capturedWheelSceneEv = sidecarJson?.optDouble("evCompensationEv", 0.0)?.toFloat()
                         ?.takeIf { it.isFinite() }?.coerceIn(-4f, 4f) ?: 0f
+                    // Metering bias (sidecar meteringBiasEv) is deliberately NOT added
+                    // here (beta.41, D1b triggered by owner beta.39/40 test: every film
+                    // looked same-EV and dark): placement already renormalizes capture
+                    // exposure, and sceneEv->printFactor compensated a second time
+                    // (~1.18EV dark at +2EV metering bias, near-identical pf ratios
+                    // across packs). Metering now protects highlights at capture only.
+                    val capturedSceneEv = capturedWheelSceneEv
+                    val capturedDrGainEv = sidecarJson?.optDouble("drGainEv", 0.0)?.toFloat()?.takeIf { it.isFinite() }?.coerceIn(0f, 2f) ?: 0f  // beta.82 T2
                     val rotationCw = if (rotationOverride >= 0) rotationOverride else {
                         if (sidecarJson == null || !sidecarJson.has("sensorRotation")) -1
                         else DngCapture.sidecarRotationCw(sidecarJson)  // incl. teleconverter 180°
                     }
-                    CrashReporter.diag(applicationContext, "redevelop: enqueue frame=$frame bias=$bias rot=$rotationCw")
+                    CrashReporter.diag(applicationContext, "redevelop: enqueue frame=$frame bias=$bias rot=$rotationCw newPhoto=$saveAsNew")
                     DevelopWorker.enqueue(
                         applicationContext, java.io.File(dngPath), film, frame, gamutInt, true,
                         queueCount = developing.size + 1,
@@ -578,12 +629,19 @@ class MainActivity : ComponentActivity() {
                         diffusionFamily = tweaks.diffusionFamily,
                         diffusionSize = tweaks.diffusionSize,
                         diffusionWarmth = tweaks.diffusionWarmth,
+                        starFilterType = tweaks.starFilterType,
                         paperProfileId = tweaks.paperProfileId,
+                        targetUri = if (saveAsNew) null else targetUri,
+                        progressUri = targetUri,
+                        engineMode = tweaks.engineMode.ordinal,
+                        drMode = tweaks.drMode,
+                        drGainEv = capturedDrGainEv,
+                        claritySteps = tweaks.claritySteps,
+                        spektraOverrides = tweaks.spektraOverrides,
                     )
-                    // Land on Roll so the pending tile (ring + frame + re-develop glyph)
-                    // is the visible indicator that background developing is running.
-                    dest = Dest.Roll
-                    CrashReporter.diag(applicationContext, "redevelop: enqueued -> Roll")
+                    // The worker inserts a new full-resolution JPEG when targetUri is
+                    // null, sharing (never copying) the source DNG for future develops.
+                    CrashReporter.diag(applicationContext, "redevelop: enqueued target=$targetUri")
                     } catch (e: Throwable) {
                         // Never die silently on the main thread: a throw here previously
                         // killed the process and relaunched straight back to the Viewer
@@ -674,7 +732,16 @@ class MainActivity : ComponentActivity() {
                                             diffusionFamily = failed.diffusionFamily,
                                             diffusionSize = failed.diffusionSize,
                                             diffusionWarmth = failed.diffusionWarmth,
+                                            starFilterType = failed.starFilterType,
                                             paperProfileId = failed.paperProfileId,
+                                            drMode = Prefs.drMode,
+                                            drGainEv = runCatching { org.json.JSONObject(java.io.File(failed.dngPath.replace(".dng", ".json")).readText()).optDouble("drGainEv", 0.0).toFloat() }.getOrDefault(0f),
+                                            claritySteps = failed.claritySteps,
+                                            spektraOverrides = failed.spektraOverrides,
+                                            targetUri = failed.targetUri.takeIf { it.isNotBlank() },
+                                            engineMode = runCatching {
+                                                com.filmcamera.engine.EngineMode.valueOf(failed.engineMode)
+                                            }.getOrDefault(com.filmcamera.engine.EngineMode.SPEKTRAFILM).ordinal,
                                         )
                                     } else {
                                         Prefs.removeFailedJob(applicationContext, failed.jobKey)
@@ -691,8 +758,10 @@ class MainActivity : ComponentActivity() {
                                 uris = d.uris,
                                 initialIndex = d.index,
                                 onBack = { dest = Dest.Roll },
-                                onRedevelop = { film, dng, ev, gamutInt, rotationOverride, tweaks ->
-                                    redevelop(film, dng, ev, gamutInt, rotationOverride, tweaks)
+                                refreshKey = viewerRefresh,
+                                redevelopProgress = redevelopProgress,
+                                onRedevelop = { targetUri, film, dng, ev, gamutInt, rotationOverride, tweaks, saveAsNew ->
+                                    redevelop(film, dng, ev, gamutInt, rotationOverride, tweaks, targetUri.toString(), saveAsNew)
                                 },
                             )
                         }

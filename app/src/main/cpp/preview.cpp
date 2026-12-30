@@ -152,4 +152,34 @@ int bakePreviewLut(const std::string& packDir, int size, float filmEv, float sce
   return 0;
 }
 
+int bakeSimPreviewLut(const std::string& packDir, int size, float filmEv, std::vector<uint8_t>& out) {
+  if (size < 2 || size > 65) return -2;
+  SimPack sim;
+  if (!loadSimPack(packDir, sim)) return -1;
+  const float range = sim.logMax - sim.logMin;
+  if (sim.lutRes < 2 || !(range > 0.f) || !(sim.refLum > 0.f)) return -1;
+
+  const Mat3 pp2srgb = proPhotoToSrgb();
+  const Mat3 srgb2pp = inverse(pp2srgb);
+  const float exposure = std::pow(2.f, filmEv + sim.anchorEv);
+  out.assign((size_t)size * size * size * 3, 0);
+  const float step = 1.f / (float)(size - 1);
+  size_t idx = 0;
+  for (int ri = 0; ri < size; ++ri)
+    for (int gi = 0; gi < size; ++gi)
+      for (int bi = 0; bi < size; ++bi, idx += 3) {
+        std::array<float, 3> s{srgbDecode(ri * step), srgbDecode(gi * step), srgbDecode(bi * step)};
+        auto pp = matVec(srgb2pp, s);
+        float u[3], v[3];
+        for (int c = 0; c < 3; ++c) {
+          u[c] = (std::log2(std::max(pp[c] * exposure / sim.refLum, 1e-10f)) - sim.logMin) / range;
+          if (sim.coreType != 1 && u[c] > 0.9f) u[c] = 0.9f + 0.1f * (1.f - std::exp(-(u[c] - 0.9f) / 0.1f));
+        }
+        tetra(sim.lut.data(), (int)sim.lutRes, u[0], u[1], u[2], v);
+        auto o = matVec(pp2srgb, {v[0], v[1], v[2]});
+        for (int c = 0; c < 3; ++c) out[idx + c] = srgbEncodeByte(o[c]);
+      }
+  return 0;
+}
+
 }  // namespace fc

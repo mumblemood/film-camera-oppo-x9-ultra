@@ -1,5 +1,6 @@
 package com.filmcamera.domain
 
+import kotlin.math.log2
 import kotlin.math.pow
 
 /**
@@ -15,12 +16,12 @@ object Exposure {
     const val AE_BIAS_EV = -0.3f
 
     /**
-     * Default develop-stage EV applied automatically on every shot (owner: photos too dark,
-     * don't want to crank EV each time). Reference auto print-exposure deliberately holds
-     * print density constant, so scene-exposure lift at develop is the reliable brightness lever.
-     * User wheel (±2 EV) adds on top of this baseline.
+     * Default develop-stage EV applied automatically on every shot. Owner decision
+     * (beta.29 reset follow-up): baseline is 0 — brightness comes from the scene-HDR
+     * percentile placement (calibrated at this same filmEv), not a blanket +1 EV lift.
+     * The re-develop sheet's rescue EV still adds on top when a shot needs it.
      */
-    const val DEFAULT_DEVELOP_EV = 1.0f
+    const val DEFAULT_DEVELOP_EV = 0.0f
 
     /** User EV compensation range from tap sun handle (§11.4): −2…+2 EV. */
     const val EV_COMP_MIN = -2f
@@ -112,6 +113,82 @@ object Exposure {
             return ((n + 45) / 90 * 90) % 360
         }
         return (snap90(sensorRotationDegrees) + snap90(deviceDegrees)) % 360
+    }
+
+    // ---- RAW metering (beta.35 ladder; beta.39 v3 comp-delta still) ----
+    // Pure helper (JVM-testable): the capture-side bias ladder. The manual
+    // sensor split (beta.35 splitExposure) was REMOVED in beta.39 v3 -- the
+    // metered still now uses an AE-compensation delta on the converged AE
+    // state (beta.20-proven), so no shutter/ISO split is computed any more.
+    // The metering bias reaches develop ONLY via sceneEv (see design §5);
+    // appliedAeBiasEv/filmEv/evSteps are never touched by metering.
+
+    /** Highlight target for negative packs (fraction of sensor white). */
+    const val RAW_METER_TARGET_NEG = 0.88f
+    /** Highlight target for slide/positive packs (no placement shoulder to save them). */
+    const val RAW_METER_TARGET_SLIDE = 0.70f
+    /** Hard clamp on the intended metering bias (EV). */
+    const val RAW_METER_CLAMP_EV = 2f
+    /** |bias| below this is not worth metering (legacy AE wins). */
+    const val RAW_METER_DEADBAND_EV = 0.25f
+    /** Soft shadow-floor guard (dual-anchor): highlight anchor still computed first,
+     *  then negative bias is softly capped so shadows are not pushed arbitrarily
+     *  dark by a tiny highlight. Negatives are stricter than slides. */
+    const val RAW_METER_SHADOW_FLOOR_NEG_EV = -1.25f
+    const val RAW_METER_SHADOW_FLOOR_SLIDE_EV = -1.75f
+    /** Asymptotic knee: guarded bias approaches floor - knee, never goes below it. */
+    const val RAW_METER_SHADOW_FLOOR_KNEE_EV = 0.25f
+
+    /**
+     * Bias ladder (§3.3), clamped to ±[RAW_METER_CLAMP_EV], WITHOUT the
+     * deadband (caller applies |bias| < deadband ⇒ legacy). Saturated-tail
+     * branches: p98-based estimate with −0.5 EV fudge, else hard protect
+     * −1.5 EV at the negative target (slide: −1.5 + log2(0.70/0.88) ≈ −1.83).
+     */
+    fun meteringBiasEv(p999: Float, p98: Float, target: Float): Float {
+        if (!p999.isFinite() || p999 <= 0f || !target.isFinite() || target <= 0f) return 0f
+        val bias = when {
+            p999 < 0.97f -> log2((target / p999).toDouble())
+            p98.isFinite() && p98 > 0f && p98 < 0.97f -> log2((target / p98).toDouble()) - 0.5
+            else -> -1.5 + log2((target / RAW_METER_TARGET_NEG).toDouble())
+        }
+        return bias.toFloat().coerceIn(-RAW_METER_CLAMP_EV, RAW_METER_CLAMP_EV)
+    }
+
+    /**
+     * Shadow-floor soft guard (post-highlight anchor). [biasEv] is the raw highlight
+     * bias; [pathTarget] is the path's rawMeterTarget (slide 0.70 / negative 0.88).
+     * Positive biases and biases above the floor are untouched. Deeper negative
+     * biases approach floor - knee asymptotically (C1 continuous, monotonic), so a
+     * small bright specular cannot force unlimited shadow underexposure while the
+     * hard negative cap becomes floor - knee (approx -1.5 EV neg / -2.0 EV slide).
+     */
+    fun shadowFloorBias(biasEv: Float, pathTarget: Float): Float {
+        if (!biasEv.isFinite()) return 0f
+        val floor = if (pathTarget <= RAW_METER_TARGET_SLIDE + 1e-3f) {
+            RAW_METER_SHADOW_FLOOR_SLIDE_EV
+        } else {
+            RAW_METER_SHADOW_FLOOR_NEG_EV
+        }
+        if (biasEv >= floor) return biasEv
+        val excess = (floor - biasEv).toDouble()
+        val guarded = floor - RAW_METER_SHADOW_FLOOR_KNEE_EV * (1.0 - kotlin.math.exp(-excess / RAW_METER_SHADOW_FLOOR_KNEE_EV))
+        return guarded.toFloat().coerceIn(-RAW_METER_CLAMP_EV, RAW_METER_CLAMP_EV)
+    }
+
+    /**
+     * beta.64 Stage 8a (Mode B only): sensor-fraction metering target from a
+     * pack's whiteEv probe (EV re 18% grey where the neutral reaches pack
+     * white). The ladder places p999 1.5 EV below film white (headroom for
+     * the shoulder): target = clamp(0.18 * 2^(whiteEv-1.5), 0.60, 0.95),
+     * in the same sensor-normalized units as p999 (18% grey ~= 0.18 at
+     * converged AE). whiteEv >= 8.9 (probe unavailable) or <= 0 -> legacy
+     * targets (caller checks).
+     */
+    fun whiteMeterTarget(whiteEv: Float): Float {
+        if (!whiteEv.isFinite() || whiteEv <= 0f || whiteEv >= 8.9f) return 0f
+        val t = 0.18 * Math.pow(2.0, (whiteEv - 1.5f).toDouble())
+        return t.toFloat().coerceIn(0.60f, 0.95f)
     }
 
     /** Pixel size in µm for a frame of [imageWidthPx] treated as 36mm long edge. Port helper for native spatial passes. */

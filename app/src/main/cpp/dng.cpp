@@ -7,10 +7,15 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <thread>
+#include <vector>
 
 namespace fc {
 namespace {
@@ -127,13 +132,322 @@ void applyPredictor(std::vector<uint16_t>& data, int width, int rows, int predic
   });
 }
 
+// --- Lens shading map sidecar (Camera2 STATISTICS_LENS_SHADING_CORRECTION_MAP) ---
+// Written by Camera2Controller as `frame_####.lsm` next to the DNG: magic "FLSM",
+// int32 version=1, int32 cols (N), int32 rows (M), all big-endian, then rows*cols*4
+// big-endian float32 gains row-major per sample [R, Geven, Godd, B]. The map spans
+// the whole active pixel array (unaffected by crop); sample (x,y) sits at pixel
+// ((W-1)/(N-1)*x, (H-1)/(M-1)*y), bilinearly interpolated. Missing/corrupt map is
+// non-fatal: the DNG still develops unchanged (no shading correction).
+struct LensShading {
+  int cols = 0, rows = 0;
+  std::vector<float> gains;  // rows*cols*4, order R, Geven, Godd, B
+  bool valid = false;
+};
+
+uint32_t rd32be(const std::vector<uint8_t>& b, size_t o) {
+  return ((uint32_t)b[o] << 24) | ((uint32_t)b[o + 1] << 16) | ((uint32_t)b[o + 2] << 8) | (uint32_t)b[o + 3];
+}
+float rdF32be(const std::vector<uint8_t>& b, size_t o) {
+  uint32_t u = rd32be(b, o);
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+LensShading loadLensShading(const std::string& dngPath) {
+  LensShading m;
+  std::string lsmPath;
+  if (dngPath.size() > 4 && dngPath.compare(dngPath.size() - 4, 4, ".dng") == 0)
+    lsmPath = dngPath.substr(0, dngPath.size() - 4) + ".lsm";
+  else
+    return m;
+  std::ifstream in(lsmPath, std::ios::binary);
+  if (!in) return m;
+  std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (buf.size() < 16) return m;
+  if (!(buf[0] == 'F' && buf[1] == 'L' && buf[2] == 'S' && buf[3] == 'M')) return m;
+  if (rd32be(buf, 4) != 1) return m;
+  uint32_t cols = rd32be(buf, 8), rows = rd32be(buf, 12);
+  if (cols == 0 || rows == 0 || cols > 256 || rows > 256) return m;
+  size_t count = (size_t)cols * rows * 4;
+  if (buf.size() != 16 + count * 4) return m;
+  std::vector<float> gains(count);
+  for (size_t i = 0; i < count; ++i) {
+    float g = rdF32be(buf, 16 + i * 4);
+    if (!std::isfinite(g) || g <= 0.f) return LensShading{};
+    gains[i] = std::min(g, 64.f);
+  }
+  m.gains = std::move(gains);
+  m.cols = (int)cols;
+  m.rows = (int)rows;
+  m.valid = true;
+  return m;
+}
+
+// --- OpcodeList2 GainMap fallback (beta.37) ---
+// DNG GainMap opcodes (id 9) carry per-CFA-site lens-shading gains inside the
+// DNG itself (Android DngCreator writes them from the same CaptureResult
+// shading map as the .lsm sidecar). Layout verified on vivo DNGs (0120/0129):
+// count u32BE, then per opcode id/version/flags/paramBytes u32BE, then params:
+// Area{Top,Left,Bottom,Right,Plane,Planes,RowPitch,ColPitch} u32BE x8,
+// MapPointsV/H u32BE, SpacingV/H float64BE, OriginV/H float64BE, MapPlanes
+// u32BE (76 bytes), then MapPointsV*MapPointsH*MapPlanes float32BE gains.
+// Applied ONLY when no valid .lsm sidecar exists (never both: double-apply
+// would corner-correct ~x16). Any parse failure => no shading (legacy).
+double rdF64be(const std::vector<uint8_t>& b, size_t o) {
+  uint64_t u = 0;
+  for (int i = 0; i < 8; ++i) u = (u << 8) | b[o + i];
+  double d;
+  std::memcpy(&d, &u, 8);
+  return d;
+}
+
+struct OpcodeGainMap {
+  uint32_t top = 0, left = 0, bottom = 0, right = 0;
+  uint32_t plane = 0, planes = 1, rowPitch = 1, colPitch = 1;
+  uint32_t mapPointsV = 0, mapPointsH = 0, mapPlanes = 0;
+  double spacingV = 0, spacingH = 0, originV = 0, originH = 0;
+  std::vector<float> gains;  // mapPlanes * mapPointsV * mapPointsH, row-major
+};
+
+std::vector<OpcodeGainMap> loadOpcodeGainMaps(const Tags& tags) {
+  std::vector<OpcodeGainMap> out;
+  auto it = tags.bytes.find(51009);  // OpcodeList2 (type 7 -> bytes map)
+  if (it == tags.bytes.end()) return out;
+  const std::vector<uint8_t>& op = it->second;
+  if (op.size() < 4) return out;
+  uint32_t count = rd32be(op, 0);
+  if (count == 0 || count > 64) return out;
+  size_t pos = 4;
+  for (uint32_t k = 0; k < count; ++k) {
+    if (pos + 16 > op.size()) return {};
+    uint32_t id = rd32be(op, pos);
+    uint32_t pbytes = rd32be(op, pos + 12);
+    if (pos + 16 + (size_t)pbytes > op.size()) return {};
+    if (id == 9) {  // GainMap: strict parse, any inconsistency voids the source
+      if (pbytes < 76) return {};
+      OpcodeGainMap g;
+      size_t pp = pos + 16;
+      g.top = rd32be(op, pp); g.left = rd32be(op, pp + 4);
+      g.bottom = rd32be(op, pp + 8); g.right = rd32be(op, pp + 12);
+      g.plane = rd32be(op, pp + 16); g.planes = rd32be(op, pp + 20);
+      g.rowPitch = rd32be(op, pp + 24); g.colPitch = rd32be(op, pp + 28);
+      g.mapPointsV = rd32be(op, pp + 32); g.mapPointsH = rd32be(op, pp + 36);
+      g.spacingV = rdF64be(op, pp + 40); g.spacingH = rdF64be(op, pp + 48);
+      g.originV = rdF64be(op, pp + 56); g.originH = rdF64be(op, pp + 64);
+      g.mapPlanes = rd32be(op, pp + 72);
+      size_t ng = (size_t)g.mapPointsV * g.mapPointsH * g.mapPlanes;
+      if (g.mapPointsV < 2 || g.mapPointsV > 256 || g.mapPointsH < 2 || g.mapPointsH > 256 ||
+          g.mapPlanes < 1 || g.mapPlanes > 8 || g.rowPitch < 1 || g.colPitch < 1 ||
+          !(g.right > g.left) || !(g.bottom > g.top) ||
+          !(g.spacingV > 0) || !(g.spacingH > 0) ||
+          !std::isfinite(g.spacingV) || !std::isfinite(g.spacingH) ||
+          !std::isfinite(g.originV) || !std::isfinite(g.originH) ||
+          pbytes < 76 + ng * 4) {
+        return {};
+      }
+      g.gains.resize(ng);
+      for (size_t i = 0; i < ng; ++i) {
+        float v = rdF32be(op, pp + 76 + i * 4);
+        if (!std::isfinite(v) || !(v > 0.f) || v > 64.f) return {};
+        g.gains[i] = v;
+      }
+      out.push_back(std::move(g));
+    }
+    pos += 16 + (size_t)pbytes;
+  }
+  return out;
+}
+
+// Bilinear sample of one GainMap at full-image coords (gx, gy): area-relative
+// fractional position, origin/spacing in area fractions, clamped to the map.
+float sampleOpcodeGain(const OpcodeGainMap& g, int gx, int gy, int siteColor) {
+  double vRel = (double)(gy - (int)g.top) / (double)(g.bottom - g.top);
+  double uRel = (double)(gx - (int)g.left) / (double)(g.right - g.left);
+  double fv = (vRel - g.originV) / g.spacingV;
+  double fu = (uRel - g.originH) / g.spacingH;
+  fv = std::clamp(fv, 0.0, (double)g.mapPointsV - 1.0);
+  fu = std::clamp(fu, 0.0, (double)g.mapPointsH - 1.0);
+  int iy0 = (int)std::floor(fv), ix0 = (int)std::floor(fu);
+  int iy1 = std::min(iy0 + 1, (int)g.mapPointsV - 1);
+  int ix1 = std::min(ix0 + 1, (int)g.mapPointsH - 1);
+  float fy = (float)(fv - iy0), fx = (float)(fu - ix0);
+  int planeIdx = 0;
+  if (g.planes > 1) {
+    int pi = siteColor - (int)g.plane;
+    planeIdx = std::clamp(pi, 0, (int)g.mapPlanes - 1);
+  }
+  const float* base = &g.gains[(size_t)planeIdx * g.mapPointsV * g.mapPointsH];
+  auto at = [&](int y, int x) -> float { return base[(size_t)y * g.mapPointsH + x]; };
+  float top = at(iy0, ix0) * (1.f - fx) + at(iy0, ix1) * fx;
+  float bot = at(iy1, ix0) * (1.f - fx) + at(iy1, ix1) * fx;
+  return top * (1.f - fy) + bot * fy;
+}
+
+float sampleLensShading(const LensShading& m, int chan, float u, float v) {
+  u = std::clamp(u, 0.f, (float)(m.cols - 1));
+  v = std::clamp(v, 0.f, (float)(m.rows - 1));
+  int x0 = (int)u, y0 = (int)v;
+  int x1 = std::min(x0 + 1, m.cols - 1), y1 = std::min(y0 + 1, m.rows - 1);
+  float fx = u - (float)x0, fy = v - (float)y0;
+  auto at = [&](int x, int y) -> float {
+    return m.gains[((size_t)y * m.cols + x) * 4 + chan];
+  };
+  float top = at(x0, y0) * (1.f - fx) + at(x1, y0) * fx;
+  float bot = at(x0, y1) * (1.f - fx) + at(x1, y1) * fx;
+  return top * (1.f - fy) + bot * fy;
+}
+
 }  // namespace
 
-LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
+
+// --- Sensor noise profile denoise (beta.51 C3) ---
+// Model: sigma(x) = sqrt(S*x + O) on the normalized mosaic plane (Android
+// CaptureResult.SENSOR_NOISE_PROFILE pairs). Primary source: sidecar JSON
+// "noiseProfile" (4 pairs, CFA raster order, captured per-frame). Fallback:
+// DNG tag 51041 (3 pairs by colour plane, written by DngCreator when the HAL
+// supplies a profile; vivo verified present with O=0). Calibration constant
+// measured on vivo DNGs 0147/0149/0088 (predicted vs flat-patch sigma ratios
+// 0.53-1.12 across ISO 72-1562): kNoiseCalib=0.85, gate sigma(0.18)>=0.0085
+// keeps low-ISO frames byte-identical to the legacy path.
+struct NoiseProfile {
+  float S[4] = {0.f, 0.f, 0.f, 0.f};  // by raster index (n==4) or colour (n<=3)
+  float O[4] = {0.f, 0.f, 0.f, 0.f};
+  int n = 0;      // 0 invalid, 1 mono, 3 colour, 4 raster
+  int src = 0;    // 1 sidecar, 2 DNG tag
+  bool valid() const { return n > 0; }
+};
+
+NoiseProfile loadNoiseProfile(const std::string& dngPath, const Tags& tags) {
+  NoiseProfile np;
+  auto accept = [&](const std::vector<std::pair<double, double>>& pairs, int src) -> bool {
+    if (pairs.size() != 1 && pairs.size() != 3 && pairs.size() != 4) return false;
+    for (auto& pr : pairs) {
+      if (!std::isfinite(pr.first) || !std::isfinite(pr.second)) return false;
+      if (pr.first < 0.0 || pr.second < 0.0) return false;
+      if (std::sqrt(pr.first + pr.second) > 0.25) return false;
+    }
+    np.n = (int)pairs.size();
+    np.src = src;
+    for (size_t i = 0; i < pairs.size(); ++i) {
+      np.S[i] = (float)pairs[i].first;
+      np.O[i] = (float)pairs[i].second;
+    }
+    return true;
+  };
+  // Primary: sidecar JSON written at capture ("noiseProfile":[[S,O],...]).
+  if (dngPath.size() > 4 && dngPath.compare(dngPath.size() - 4, 4, ".dng") == 0) {
+    const std::string jpath = dngPath.substr(0, dngPath.size() - 4) + ".json";
+    std::ifstream in(jpath);
+    if (in) {
+      std::string txt((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      if (txt.size() > 64 * 1024) txt.resize(64 * 1024);
+      const size_t kpos = txt.find("\"noiseProfile\"");
+      if (kpos != std::string::npos) {
+        const char* cur = txt.c_str() + kpos;
+        const char* arr = std::strchr(cur, '[');
+        std::vector<std::pair<double, double>> pairs;
+        if (arr) {
+          ++arr;
+          while (*arr && *arr != ']') {
+            if (*arr == '[') {
+              ++arr;
+              char* e1 = nullptr; char* e2 = nullptr;
+              const double a = std::strtod(arr, &e1);
+              if (e1 == arr) break;
+              const char* comma = std::strchr(e1, ',');
+              if (!comma) break;
+              const double b = std::strtod(comma + 1, &e2);
+              if (e2 == comma + 1) break;
+              pairs.emplace_back(a, b);
+              arr = e2;
+            } else {
+              ++arr;
+            }
+          }
+        }
+        if (accept(pairs, 1)) return np;
+      }
+    }
+  }
+  // Fallback: DNG NoiseProfile tag 51041 (doubles; 6 = 3 colour pairs,
+  // 7 = sensitivity + 3 pairs by colour).
+  if (auto* v = tags.arr(51041)) {
+    std::vector<std::pair<double, double>> pairs;
+    size_t off = (v->size() == 7) ? 1 : 0;
+    if (v->size() == 6 || v->size() == 7) {
+      for (size_t i = off; i + 1 < v->size(); i += 2) pairs.emplace_back((*v)[i], (*v)[i + 1]);
+      if (accept(pairs, 2)) return np;
+    }
+  }
+  return np;
+}
+
+// A-trous B3 wavelet soft-threshold denoise on one CFA subplane (stride-2
+// extracted). Signal-dependent sigma from the lowpass estimate; details
+// below threshold are shrunk, approximation untouched beyond that.
+void denoiseSubplane(std::vector<float>& a, int w, int h, float S, float O,
+                     const float kLev[3], float calib) {
+  static const float kNu[3] = {0.891f, 0.201f, 0.086f};
+  static const float kB3[5] = {1.f / 16.f, 4.f / 16.f, 6.f / 16.f, 4.f / 16.f, 1.f / 16.f};
+  std::vector<float> blur((size_t)w * h), tmp((size_t)w * h);
+  auto at = [&](const std::vector<float>& v, int x, int y) -> float {
+    return v[(size_t)std::clamp(y, 0, h - 1) * w + std::clamp(x, 0, w - 1)];
+  };
+  for (int lev = 0; lev < 3; ++lev) {
+    const int step = 1 << lev;
+    // Horizontal dilated B3.
+    parallelBlocks(h, [&](int y0, int y1) {
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < w; ++x) {
+          float s = 0.f;
+          for (int t = -2; t <= 2; ++t) s += kB3[t + 2] * at(a, x + t * step, y);
+          tmp[(size_t)y * w + x] = s;
+        }
+    });
+    // Vertical dilated B3.
+    parallelBlocks(h, [&](int y0, int y1) {
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < w; ++x) {
+          float s = 0.f;
+          for (int t = -2; t <= 2; ++t) s += kB3[t + 2] * at(tmp, x, y + t * step);
+          blur[(size_t)y * w + x] = s;
+        }
+    });
+    const float kT = kLev[lev] * kNu[lev] * calib;
+    parallelBlocks(h, [&](int y0, int y1) {
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < w; ++x) {
+          const size_t i = (size_t)y * w + x;
+          const float sig = std::sqrt(S * std::clamp(blur[i], 0.f, 1.f) + O);
+          const float T = kT * sig;
+          const float d = a[i] - blur[i];
+          const float ad = std::fabs(d);
+          a[i] = blur[i] + (ad > T ? (d > 0.f ? ad - T : T - ad) : 0.f);
+        }
+    });
+  }
+}
+
+LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees, bool measureNoise) {
   LinearImage result;
-  std::ifstream in(path, std::ios::binary);
-  if (!in) { result.error = "cannot open DNG"; return result; }
-  std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  // fread load (beta.34): same bytes as the old istreambuf read, no per-byte
+  // iterator overhead on multi-MB DNGs.
+  std::vector<uint8_t> buf;
+  {
+    std::FILE* fin = std::fopen(path.c_str(), "rb");
+    if (!fin) { result.error = "cannot open DNG"; return result; }
+    bool rdOk = std::fseek(fin, 0, SEEK_END) == 0;
+    long fsz = rdOk ? std::ftell(fin) : -1;
+    rdOk = rdOk && fsz >= 0 && std::fseek(fin, 0, SEEK_SET) == 0;
+    if (rdOk) {
+      buf.resize((size_t)fsz);
+      rdOk = fsz == 0 || std::fread(buf.data(), 1, (size_t)fsz, fin) == (size_t)fsz;
+    }
+    std::fclose(fin);
+    if (!rdOk) { result.error = "cannot read DNG"; return result; }
+  }
   if (buf.size() < 8) { result.error = "DNG too small"; return result; }
   bool le;
   if (buf[0] == 'I' && buf[1] == 'I') le = true;
@@ -259,10 +573,64 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
         return result;
       }
       decoded = true;
-      for (size_t s = 0; s < required && decoded; ++s) {
-        int y0 = (int)s * rowsPerStrip;
-        int bh = std::min(rowsPerStrip, H - y0);
-        decoded = decodeBlock((size_t)(*offs)[s], (size_t)(*counts)[s], 0, y0, W, bh, W, samples, W);
+      // Beta.34 strip fast paths (bit-identical results):
+      // - Uncompressed 16-bit: validate all strips, then memcpy each strip's
+      //   rows straight into the sample plane in parallel (strips are full
+      //   width, dst rows contiguous); predictor 2 then runs over the whole
+      //   plane (row-independent, same as per-strip when stride == W).
+      // - Compressed (deflate): parallel over strips (disjoint dst rows;
+      //   decodeBlock writes result.error only for unsupported compression,
+      //   which is excluded by the branch condition).
+      bool fastDone = false;
+      if (compression == 1 && bits == 16) {
+        bool allOk = true;
+        for (size_t s = 0; s < required && allOk; ++s) {
+          int y0 = (int)s * rowsPerStrip;
+          int bh = std::min(rowsPerStrip, H - y0);
+          size_t off = (size_t)(*offs)[s], cnt = (size_t)(*counts)[s];
+          allOk = bh > 0 && off <= buf.size() && cnt <= buf.size() - off &&
+                  cnt >= (size_t)bh * (size_t)W * 2;
+        }
+        if (allOk) {
+          parallelBlocks((int)required, [&](int s0, int s1) {
+            for (int s = s0; s < s1; ++s) {
+              int y0 = s * rowsPerStrip;
+              int bh = std::min(rowsPerStrip, H - y0);
+              const uint8_t* src = buf.data() + (size_t)(*offs)[(size_t)s];
+              uint16_t* dst = &samples[(size_t)y0 * (size_t)W];
+              std::memcpy(dst, src, (size_t)bh * (size_t)W * 2);
+              if (!le) {
+                for (size_t i = 0; i < (size_t)bh * (size_t)W; ++i) {
+                  uint16_t v = dst[i];
+                  dst[i] = (uint16_t)((v << 8) | (v >> 8));
+                }
+              }
+            }
+          });
+          if (predictor == 2) applyPredictor(samples, W, H, predictor, bits);
+          fastDone = true;
+        }
+      }
+      if (!fastDone && (compression == 32946 || compression == 8)) {
+        std::atomic<bool> okAll{true};
+        parallelBlocks((int)required, [&](int s0, int s1) {
+          for (int s = s0; s < s1; ++s) {
+            if (!okAll.load(std::memory_order_relaxed)) return;
+            int y0 = s * rowsPerStrip;
+            int bh = std::min(rowsPerStrip, H - y0);
+            if (!decodeBlock((size_t)(*offs)[(size_t)s], (size_t)(*counts)[(size_t)s], 0, y0, W, bh, W, samples, W))
+              okAll.store(false, std::memory_order_relaxed);
+          }
+        });
+        decoded = okAll.load(std::memory_order_relaxed);
+        fastDone = true;
+      }
+      if (!fastDone) {
+        for (size_t s = 0; s < required && decoded; ++s) {
+          int y0 = (int)s * rowsPerStrip;
+          int bh = std::min(rowsPerStrip, H - y0);
+          decoded = decodeBlock((size_t)(*offs)[s], (size_t)(*counts)[s], 0, y0, W, bh, W, samples, W);
+        }
       }
     }
   }
@@ -348,14 +716,57 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
   }
   int cw = aRight - aLeft, ch = aBottom - aTop;
   std::vector<float> plane((size_t)cw * ch);
-  for (int y = 0; y < ch; ++y)
-    for (int x = 0; x < cw; ++x) {
-      int gx = aLeft + x, gy = aTop + y;
-      double bl = levelAt(blackVals, x, y);
-      double wl = shifted ? 65535.0 : levelAt(whiteVals, x, y);
-      double v = ((double)samples[(size_t)gy * W + gx] - bl) / std::max(wl - bl, 1.0);
-      plane[(size_t)y * cw + x] = (float)std::max(v, 0.0);
+  // Row-parallel normalize (beta.34): per-pixel double math identical to the
+  // serial loop; levelAt reads only immutable level vectors.
+  parallelBlocks(ch, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < cw; ++x) {
+        int gx = aLeft + x, gy = aTop + y;
+        double bl = levelAt(blackVals, x, y);
+        double wl = shifted ? 65535.0 : levelAt(whiteVals, x, y);
+        double v = ((double)samples[(size_t)gy * W + gx] - bl) / std::max(wl - bl, 1.0);
+        plane[(size_t)y * cw + x] = (float)std::max(v, 0.0);
+      }
+  });
+
+  // --- Sensor-space zero-padding trim (vivo-class inactive borders) ---
+  // Inactive padding beyond ActiveArea carries digital-zero samples (raw == 0,
+  // pre black-level clamp). Trim all-zero border rows/cols from each edge
+  // (cap 1/4 of the dimension per side), rounding each edge trim down to even
+  // so plane-local CFA parity (colorAt below) is preserved. No-op when no
+  // zero borders exist.
+  {
+    auto rowZero = [&](int y) {
+      const int gy = aTop + y;
+      for (int x = 0; x < cw; ++x)
+        if (samples[(size_t)gy * W + (aLeft + x)] != 0) return false;
+      return true;
+    };
+    auto colZero = [&](int x) {
+      const int gx = aLeft + x;
+      for (int y = 0; y < ch; ++y)
+        if (samples[(size_t)(aTop + y) * W + gx] != 0) return false;
+      return true;
+    };
+    const int capY = ch / 4, capX = cw / 4;
+    int tT = 0, tB = 0, tL = 0, tR = 0;
+    while (tT < capY && ch - tT > 8 && rowZero(tT)) ++tT;
+    while (tB < capY && ch - tT - tB > 8 && rowZero(ch - 1 - tB)) ++tB;
+    while (tL < capX && cw - tL > 8 && colZero(tL)) ++tL;
+    while (tR < capX && cw - tL - tR > 8 && colZero(cw - 1 - tR)) ++tR;
+    tT &= ~1; tB &= ~1; tL &= ~1; tR &= ~1;
+    if (tT + tB > 0 || tL + tR > 0) {
+      const int nw = cw - tL - tR, nh = ch - tT - tB;
+      if (nw > 8 && nh > 8) {
+        std::vector<float> trimmed((size_t)nw * nh);
+        for (int y = 0; y < nh; ++y)
+          for (int x = 0; x < nw; ++x)
+            trimmed[(size_t)y * nw + x] = plane[(size_t)(y + tT) * cw + (x + tL)];
+        plane = std::move(trimmed);
+        cw = nw; ch = nh;
+      }
     }
+  }
 
   // --- White balance from AsShotNeutral ---
   // DNG spec: count==3 => one value per CFA plane (CFAPaneColor order);
@@ -410,12 +821,36 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
   if (haveNeutral && patRows == 2 && patCols == 2 && pattern.size() == 4) {
     double m[4] = {0, 0, 0, 0};
     size_t mc[4] = {0, 0, 0, 0};
-    for (int y = 0; y < ch; ++y)
-      for (int x = 0; x < cw; ++x) {
-        int k = (((y & 1) << 1) | (x & 1));
-        m[k] += plane[(size_t)y * cw + x];
-        mc[k]++;
+    // Parallel per-parity means (beta.34): 8 fixed row chunks, per-chunk
+    // double partials combined in chunk order by the caller thread.
+    // Summation association differs from serial in the last ulps only;
+    // phase-choice margins on real DNGs are decisive (declared-dim-green
+    // 0.92x + cost*0.5 gates below), verified on 0120.
+    {
+      const int nChunks = 8;
+      double partM[8][4] = {};
+      size_t partC[8][4] = {};
+      const int chunkRows = (ch + nChunks - 1) / nChunks;
+      auto runChunk = [&](int ci) {
+        int yy0 = ci * chunkRows, yy1 = std::min(ch, yy0 + chunkRows);
+        for (int y = yy0; y < yy1; ++y)
+          for (int x = 0; x < cw; ++x) {
+            int k = (((y & 1) << 1) | (x & 1));
+            partM[ci][k] += plane[(size_t)y * cw + x];
+            partC[ci][k]++;
+          }
+      };
+      if (ch >= 256) {
+        std::vector<std::thread> th;
+        for (int ci = 1; ci < nChunks; ++ci) th.emplace_back(runChunk, ci);
+        runChunk(0);
+        for (auto& t : th) t.join();
+      } else {
+        for (int ci = 0; ci < nChunks; ++ci) runChunk(ci);
       }
+      for (int ci = 0; ci < nChunks; ++ci)
+        for (int k = 0; k < 4; ++k) { m[k] += partM[ci][k]; mc[k] += partC[ci][k]; }
+    }
     for (int k = 0; k < 4; ++k) m[k] = mc[k] ? m[k] / (double)mc[k] : 0.0;
     auto phase = [&](int ox, int oy, double means[3]) -> double {
       double sum[3] = {0, 0, 0};
@@ -482,64 +917,220 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
     }
   }
 
-  // --- Bilinear demosaic (on cropped plane, pattern offset by active origin) ---
-  auto P2 = [&](int x, int y) -> float {
-    x = std::clamp(x, 0, cw - 1); y = std::clamp(y, 0, ch - 1);
-    return plane[(size_t)y * cw + x];
-  };
-  Image3 rgb(cw, ch);
-  for (int y = 0; y < ch; ++y)
-    for (int x = 0; x < cw; ++x) {
-      int cHere = colorAt(x, y);
-      float here = plane[(size_t)y * cw + x];
-      for (int c = 0; c < 3; ++c) {
-        if (c == cHere) { rgb.at(x, y, c) = here; continue; }
-        // neighbors holding color c: orthogonal vs diagonal by geometry
-        float sum = 0.f; int cnt = 0;
-        const int dx4[4] = {1, -1, 0, 0}, dy4[4] = {0, 0, 1, -1};
-        const int dxD[4] = {1, 1, -1, -1}, dyD[4] = {1, -1, 1, -1};
-        // Determine neighbor positions of color c around (x,y)
-        for (int k = 0; k < 4; ++k) {
-          int nx = x + dx4[k], ny = y + dy4[k];
-          if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue;
-          if (colorAt(nx, ny) == c) { sum += P2(nx, ny); ++cnt; }
-        }
-        if (cnt == 0) {
-          for (int k = 0; k < 4; ++k) {
-            int nx = x + dxD[k], ny = y + dyD[k];
-            if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue;
-            if (colorAt(nx, ny) == c) { sum += P2(nx, ny); ++cnt; }
-          }
-        }
-        rgb.at(x, y, c) = cnt ? sum / cnt : here;
-      }
-    }
-
-  double gains[3];
-  for (int c = 0; c < 3; ++c) gains[c] = neutral[1] / std::max(neutral[c], 1e-9);
-  parallelBlocks(rgb.h, [&](int y0, int y1) {
+  // Clip mask (beta.82 T6): sensor-saturated sites in the normalized plane
+  // (pre-shading gains, pre-WB), captured before highlight reconstruction
+  // rewrites clipped values. Drives post-matrix highlight desaturation.
+  std::vector<uint8_t> clipMask(plane.size());
+  parallelBlocks(ch, [&](int y0, int y1) {
     for (int y = y0; y < y1; ++y)
-      for (int x = 0; x < rgb.w; ++x)
-        for (int c = 0; c < 3; ++c) {
-          size_t i = ((size_t)y * rgb.w + x) * 3 + c;
-          rgb.px[i] *= (float)gains[c];
-        }
+      for (int x = 0; x < cw; ++x) {
+        const size_t i = (size_t)y * cw + x;
+        clipMask[i] = plane[i] >= 0.999f ? 1 : 0;
+      }
   });
-
-  // --- Light chroma denoise (documented v1 deviation from noise-profile denoise §7.7) ---
-  {
-    Image3 blurred(cw, ch);
-    float sig[3] = {0.7f, 0.7f, 0.7f};
-    gaussianFilter(rgb, blurred, sig);
-    // Y from ProPhoto->XYZ row (luma); keep luma sharp, smooth chroma.
-    const float wy[3] = {0.28807107f, 0.71184331f, 0.00008565f};  // verified vs colour-science (color.cpp test)
-    for (size_t i = 0; i + 2 < rgb.px.size(); i += 3) {
-      float Y = wy[0] * rgb.px[i] + wy[1] * rgb.px[i + 1] + wy[2] * rgb.px[i + 2];
-      float Yb = wy[0] * blurred.px[i] + wy[1] * blurred.px[i + 1] + wy[2] * blurred.px[i + 2];
-      float d = Y - Yb;
-      rgb.px[i] += d; rgb.px[i + 1] += d; rgb.px[i + 2] += d;
+  {  // T6 evidence dump (env-gated): header u32le{w,h} + uint8 mask plane
+    if (const char* md = std::getenv("FC_CLIPMASK_DUMP")) {
+      std::ofstream o(md, std::ios::binary);
+      uint32_t hdr[2] = {(uint32_t)cw, (uint32_t)ch};
+      o.write((const char*)hdr, sizeof(hdr));
+      o.write((const char*)clipMask.data(), clipMask.size());
     }
   }
+
+  // --- Noise-profile mosaic denoise (beta.51 C3, before lens shading) ---
+  // Runs on the normalized plane (profile-defined domain), after CFA phase
+  // correction so subplane colours are true. Gated: no valid profile or
+  // green midtone sigma below 0.0085 (calibrated) leaves the legacy path
+  // bit-identical. Env overrides for lab A/B: FC_NOISE_DENOISE=0, FC_NOISE_K.
+  bool denoisedApplied = false;
+  {
+    const NoiseProfile np = loadNoiseProfile(path, tags);
+    const char* envOff = std::getenv("FC_NOISE_DENOISE");
+    float kGlobal = 1.0f;
+    if (const char* ek = std::getenv("FC_NOISE_K")) { const float v = (float)std::atof(ek); if (v > 0.f) kGlobal = v; }
+    const bool envOffOn = envOff && envOff[0] == '0';
+    if (np.valid() && !envOffOn && patRows == 2 && patCols == 2 && cw >= 64 && ch >= 64) {
+      auto colorOfRaster = [&](int raster) -> int {
+        const int rawV = pattern[(size_t)raster];
+        int v = (rawV >= 0 && rawV < (int)planeColor.size()) ? planeColor[rawV] : rawV;
+        return (v >= 0 && v <= 2) ? v : 1;
+      };
+      auto pairFor = [&](int raster, int color) -> std::pair<float, float> {
+        if (np.n == 4) return {np.S[raster], np.O[raster]};
+        if (np.n == 3) return {np.S[color], np.O[color]};
+        return {np.S[0], np.O[0]};
+      };
+      // Green gate sigma (pooled greens for raster profiles).
+      float Sg = 0.f, Og = 0.f;
+      if (np.n == 4) {
+        int gc = 0;
+        for (int r = 0; r < 4; ++r) if (colorOfRaster(r) == 1) { Sg += np.S[r]; Og += np.O[r]; ++gc; }
+        if (gc > 0) { Sg /= gc; Og /= gc; }
+      } else {
+        auto gp = pairFor(1, 1);
+        Sg = gp.first; Og = gp.second;
+      }
+      const float kNoiseCalib = 0.85f;
+      const float gateSig = std::sqrt(Sg * 0.18f + Og) * kNoiseCalib;
+      // --- beta.64 Stage 6a noise measurement (Mode B only) ---
+      // Green-subgrid 8x8 blocks, horizontal diffs, sat reject, half-stop bins
+      // (>=24 blocks: p25 var/0.88 vs median mu), WLS var=Sx+O. Port of the
+      // sim-prototyped Grain measureRawNoise (fuji_gaps proto.py/metrics.json:
+      // vivo green pair measures 0.133x its HAL tag S; other pairs 0.26-0.32x).
+      // Clamps vs tag-derived baseline: S in [0.5,1.6]*base, O in [0.5,12]*base
+      // with base = green tag x 0.133 (per-frame tag, already at capture ISO).
+      // Fallback when the fit is degenerate: predicted baseline itself.
+      if (measureNoise) {
+        float Sf = 0.f, Of = 0.f;
+        int binsUsed = 0;
+        int gx = -1, gy = -1;
+        for (int r = 0; r < 4; ++r) {
+          if (colorOfRaster(r) == 1) { gy = r / 2; gx = r % 2; break; }
+        }
+        const float baseS = Sg * 0.133f;
+        const float baseO = Og * 0.133f;
+        if (gx >= 0 && cw >= 64 && ch >= 64) {
+          const int sw = (cw - gx + 1) / 2, sh = (ch - gy + 1) / 2;
+          const int bw = 8, bh = 8;
+          const int nbx = (sw - 1) / bw, nby = sh / bh;
+          struct Blk { float mu, var; bool clip; };
+          std::vector<Blk> blks;
+          blks.reserve((size_t)std::max(nbx, 0) * (size_t)std::max(nby, 0));
+          for (int by = 0; by < nby; ++by) {
+            for (int bx = 0; bx < nbx; ++bx) {
+              double sum = 0.0, sd = 0.0, sdd = 0.0;
+              bool clip = false;
+              for (int yy = 0; yy < bh; ++yy) {
+                float prev = 0.f;
+                for (int xx = 0; xx < bw + 1; ++xx) {
+                  const float v = plane[(size_t)(gy + 2 * (by * bh + yy)) * cw + (gx + 2 * (bx * bw + xx))];
+                  sum += v;
+                  if (v >= 0.98f) clip = true;
+                  if (xx > 0) {
+                    const double d = (double)v - (double)prev;
+                    sd += d;
+                    sdd += d * d;
+                  }
+                  prev = v;
+                }
+              }
+              const double mu = sum / (double)(bh * (bw + 1));
+              const double var = (sdd - sd * sd / 64.0) / 63.0 / 2.0;
+              blks.push_back({(float)mu, (float)std::max(var, 0.0), clip});
+            }
+          }
+          double w0 = 0, wx = 0, wy = 0, wxx = 0, wxy = 0;
+          std::vector<float> vars, mus;
+          for (int b = 0; b < 22; ++b) {
+            vars.clear(); mus.clear();
+            for (const Blk& k : blks) {
+              if (k.clip || !(k.mu > 0.0005f)) continue;
+              const int bin = (int)std::floor((std::log2(std::max(k.mu, 1e-9f)) + 11.0) * 2.0);
+              if (bin != b) continue;
+              vars.push_back(k.var);
+              mus.push_back(k.mu);
+            }
+            const int c = (int)vars.size();
+            if (c < 24) continue;
+            std::sort(vars.begin(), vars.end());
+            std::sort(mus.begin(), mus.end());
+            const double yy = vars[c / 4] / 0.88;
+            const double xx = mus[c / 2];
+            if (!(yy > 0.0) || !std::isfinite(yy) || !std::isfinite(xx)) continue;
+            const double w = (double)c / (yy * yy);
+            w0 += w; wx += w * xx; wy += w * yy; wxx += w * xx * xx; wxy += w * xx * yy;
+            ++binsUsed;
+          }
+          const double det = w0 * wxx - wx * wx;
+          if (binsUsed > 0 && det > 0.0 && std::isfinite(det)) {
+            double S = (w0 * wxy - wx * wy) / det;
+            double O = (wxx * wy - wx * wxy) / det;
+            if (O < 0.0) { O = 0.0; S = (wxx > 0.0) ? wxy / wxx : 0.0; }
+            if (std::isfinite(S) && std::isfinite(O) && S > 0.0) { Sf = (float)S; Of = (float)O; }
+          }
+        }
+        if (Sf <= 0.f) { Sf = baseS; Of = baseO; }  // predicted fallback (tag x 0.133)
+        if (baseS > 0.f && Sf > 0.f) Sf = std::clamp(Sf, 0.5f * baseS, 1.6f * baseS);
+        if (baseO > 0.f && Of > 0.f) Of = std::clamp(Of, 0.5f * baseO, 12.f * baseO);
+        Sf = std::clamp(Sf, 0.f, 0.05f);
+        Of = std::clamp(Of, 0.f, 0.05f);
+        result.noiseS = Sf;
+        result.noiseO = Of;
+        result.noiseBins = binsUsed;
+      }
+      if (gateSig >= 0.0085f && !measureNoise) {
+        // Pooled green (S,O) for Gr/Gb symmetry when raster profile present.
+        float Sp = Sg, Op = Og;
+        const float kG[3] = {2.6f, 2.0f, 1.6f};  // x1.3 (beta.70): placement lift + chain gamma (~2.5x log-log in lower mids) amplify pre-film residual %noise; device A/B pending
+        for (int sy = 0; sy < 2; ++sy)
+          for (int sx = 0; sx < 2; ++sx) {
+            const int raster = sy * 2 + sx;
+            const int color = colorOfRaster(raster);
+            auto pr = (np.n == 4 && color == 1) ? std::make_pair(Sp, Op) : pairFor(raster, color);
+            float kk[3];
+            const float mul = (color == 1) ? 1.0f : 1.25f;
+            for (int l = 0; l < 3; ++l) kk[l] = kG[l] * mul * kGlobal;
+            const int sw = (cw - sx + 1) / 2, sh = (ch - sy + 1) / 2;
+            if (sw < 8 || sh < 8) continue;
+            std::vector<float> sub((size_t)sw * sh);
+            for (int yy = 0; yy < sh; ++yy)
+              for (int xx = 0; xx < sw; ++xx)
+                sub[(size_t)yy * sw + xx] = plane[(size_t)(sy + 2 * yy) * cw + (sx + 2 * xx)];
+            denoiseSubplane(sub, sw, sh, pr.first, pr.second, kk, kNoiseCalib);
+            for (int yy = 0; yy < sh; ++yy)
+              for (int xx = 0; xx < sw; ++xx)
+                plane[(size_t)(sy + 2 * yy) * cw + (sx + 2 * xx)] = sub[(size_t)yy * sw + xx];
+          }
+        denoisedApplied = true;
+      }
+    }
+  }
+
+  // --- Lens shading correction (spec §7 step 2, after levels, before WB/demosaic) ---
+  // Apply the Camera2 map regardless of SENSOR_INFO_LENS_SHADING_APPLIED: complete
+  // gains when false, residual gains when true (Camera2 docs). Runs after the CFA
+  // phase fix so per-channel gains target the true R/G/B mosaic sites.
+  LensShading lsm = loadLensShading(path);
+  // Beta.37 opcode GainMap fallback: only when no valid .lsm sidecar (never
+  // both). Odd ActiveArea offsets skip it (opcode coords are full-image;
+  // parity would be ambiguous after an odd crop shift).
+  std::vector<OpcodeGainMap> opMaps;
+  bool opApplied = false;
+  if (!lsm.valid && (aLeft & 1) == 0 && (aTop & 1) == 0) opMaps = loadOpcodeGainMaps(tags);
+  if (!opMaps.empty()) {
+    opApplied = true;
+    parallelBlocks(ch, [&](int y0, int y1) {
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < cw; ++x) {
+          int gx = aLeft + x, gy = aTop + y;
+          for (const OpcodeGainMap& gm : opMaps) {
+            if (gy >= (int)gm.top && gy < (int)gm.bottom && gx >= (int)gm.left && gx < (int)gm.right &&
+                ((gy - (int)gm.top) % (int)gm.rowPitch == 0) && ((gx - (int)gm.left) % (int)gm.colPitch == 0)) {
+              plane[(size_t)y * cw + x] *= sampleOpcodeGain(gm, gx, gy, colorAt(x, y));
+              break;
+            }
+          }
+        }
+    });
+  }
+  if (lsm.valid) {
+    const float ux = cw > 1 ? (float)(lsm.cols - 1) / (float)(cw - 1) : 0.f;
+    const float vy = ch > 1 ? (float)(lsm.rows - 1) / (float)(ch - 1) : 0.f;
+    parallelBlocks(ch, [&](int y0, int y1) {
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < cw; ++x) {
+          int c = colorAt(x, y);
+          // [R, Geven, Godd, B]; green even/odd by active-array row parity.
+          int chan = c == 0 ? 0 : c == 2 ? 3 : ((y & 1) == 0 ? 1 : 2);
+          plane[(size_t)y * cw + x] *= sampleLensShading(lsm, chan, (float)x * ux, (float)y * vy);
+        }
+    });
+  }
+
+  // AWB gains (pre-locus-correction values; the FM/locus block below reads
+  // them, the fold after it makes them final — beta.34 order).
+  double gains[3];
+  for (int c = 0; c < 3; ++c) gains[c] = neutral[1] / std::max(neutral[c], 1e-9);
 
   // --- Color: ForwardMatrix (interp by synthetic-neutral matching) or inv(ColorMatrix) ---
   auto permuteRows = [&](const std::vector<double>& m9) -> Mat3 {
@@ -595,6 +1186,11 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
 
   Mat3 FM = FM1;
   float interpW = 0.f;
+  // C1 locus-projected WB state (beta.33; calib spec §1 Stage-1): correction
+  // factors folded into gains[] after this block. Identity unless fired.
+  double locusCorr[3] = {1.0, 1.0, 1.0};
+  float locusW = -1.f;
+  bool locusOn = false;
   if (haveFM2 && haveCM1 && haveCM2) {
     auto n1 = matVec(CM1, illumXyz(tags.get(50778, 21)));
     auto n2 = matVec(CM2, illumXyz(tags.get(50779, 21)));
@@ -614,10 +1210,291 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
     for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) blended[i][j] = (1 - bestW) * FM1[i][j] + bestW * FM2[i][j];
     FM = blended;
     interpW = bestW;
+    // C1 Stage-1 projection: matrix-WB gains from the CM neutral locus at the
+    // fitted w (G-normalised n1/n2 interpolated at w, gains = 1/n_mat), as a
+    // correction to the AWB gains clamped to [0.98, 1.02] per channel (G
+    // normalised, so its correction is 1 by construction). Only the
+    // off-locus (perpendicular) part of the AWB neutral is corrected: on-locus
+    // AWB positions (0120 cloudy daylight, w≈0.05) move by <=~1.6% R / 0.6% B,
+    // and a misfit locus can never cast more than the clamp away from AWB.
+    // Main-lens gate (spec §1): FocalLength tag 37386 within [6.3, 6.8] mm;
+    // any missing/non-finite/non-positive input leaves gains AWB-unchanged.
+    {
+      const double focalMm = tags.get(37386, 0.0);
+      if (focalMm >= 6.3 && focalMm <= 6.8 && n1[1] > 0.f && n2[1] > 0.f &&
+          std::isfinite(n1[0]) && std::isfinite(n1[1]) && std::isfinite(n1[2]) &&
+          std::isfinite(n2[0]) && std::isfinite(n2[1]) && std::isfinite(n2[2])) {
+        double nMat[3];
+        for (int c = 0; c < 3; ++c)
+          nMat[c] = (1.0 - (double)bestW) * ((double)n1[c] / n1[1]) + (double)bestW * ((double)n2[c] / n2[1]);
+        if (nMat[0] > 0.0 && nMat[1] > 0.0 && nMat[2] > 0.0) {
+          double corrTry[3] = {1.0, 1.0, 1.0};
+          bool okCorr = true;
+          for (int c = 0; c < 3; ++c) {
+            const double gainsMatrix = nMat[1] / nMat[c];  // G-normalised: G gain = 1
+            const double ratio = gainsMatrix / gains[c];   // gains[] still AWB here
+            if (!std::isfinite(ratio) || !(gains[c] > 0.0)) { okCorr = false; break; }
+            corrTry[c] = std::clamp(ratio, 0.98, 1.02);
+          }
+          if (okCorr) {
+            for (int c = 0; c < 3; ++c) locusCorr[c] = corrTry[c];
+            locusW = bestW;
+            locusOn = true;
+          }
+        }
+      }
+    }
   } else if (haveFM2) {
     // No ColorMatrix to anchor neutrals: plain average is wrong in general; use FM1 only.
     FM = FM1;
   }
+
+  for (int c = 0; c < 3; ++c) gains[c] *= locusCorr[c];  // C1 locus fold (beta.34: gains final before demosaic)
+  // Beta.34 restructure: the FM/locus block above now runs BEFORE demosaic
+  // (it needs only tags+neutral), so final gains (AWB x locusCorr, folded
+  // here) are known before demosaic and WB is fused into the demosaic
+  // stores below — same float multiply per value as the old separate
+  // gains pass. CFA-phase detection earlier still consumed the raw AWB
+  // neutral ratios and is intentionally unchanged.
+
+
+  // --- Bilinear demosaic (on cropped plane, pattern offset by active origin) ---
+  // Beta.34: row-parallel (each output pixel independent; same tap order and
+  // sums as the serial loop, so bit-identical) with WB gains fused into the
+  // stores (same per-value float multiply as the old separate gains pass).
+  // For the common 2x2 CFA, colorAt is precomputed per parity site (identical
+  // values); other patterns keep the generic colorAt everywhere (incl. the
+  // 2px border, which the generic neighbor logic already handles).
+  auto P2 = [&](int x, int y) -> float {
+    x = std::clamp(x, 0, cw - 1); y = std::clamp(y, 0, ch - 1);
+    return plane[(size_t)y * cw + x];
+  };
+  const bool is22 = (patRows == 2 && patCols == 2 && pattern.size() == 4);
+  int col4[4] = {1, 1, 1, 1};
+  if (is22) {
+    for (int sy = 0; sy < 2; ++sy)
+      for (int sx = 0; sx < 2; ++sx) col4[sy * 2 + sx] = colorAt(sx, sy);
+  }
+  auto colorAtFast = [&](int x, int y) -> int {
+    return is22 ? col4[((y & 1) << 1) | (x & 1)] : colorAt(x, y);
+  };
+  const float gainsF[3] = {(float)gains[0], (float)gains[1], (float)gains[2]};
+
+  // ISO hoisted for demosaic noise damping (same tag parsed again below for
+  // result.iso/debug; duplicate read is harmless).
+  const int isoEarly = [&] {
+    double v = tags.get(34855, 0.0);
+    return (std::isfinite(v) && v > 0 && v <= 1e6) ? (int)v : 0;
+  }();
+  const float isoDamp = (isoEarly <= 100) ? 1.0f
+      : std::clamp((float)std::sqrt(100.0 / (double)isoEarly), 0.30f, 1.0f);
+
+  // --- Green-guided highlight reconstruction (pre-demosaic, 2x2 CFA only) ---
+  // Sensor-clipped sites (plane >= 0.999) in partially clipped areas are
+  // re-estimated from unclipped neighbours: G sites from same-channel
+  // neighbours, R/B sites from orthogonal-G average times the median local
+  // channel/G ratio over a 7x7 window of unclipped same-sublattice sites.
+  // Only clipped sites are written, never below their original value, capped
+  // at 4x white; fully clipped neighbourhoods keep 1.0 (the post-demosaic
+  // desaturation below handles hue there). Ratios always read the ORIGINAL
+  // plane, so the row-parallel pass is race-free.
+  if (is22) {
+    std::vector<float> planeRec = plane;
+    const float clipThr = 0.999f;
+    parallelBlocks(ch, [&](int y0, int y1) {
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < cw; ++x) {
+          const size_t idx = (size_t)y * cw + x;
+          const float v = plane[idx];
+          if (v < clipThr) continue;
+          const int c = colorAtFast(x, y);
+          float est = v;
+          if (c == 1) {
+            float sum = 0.f; int cnt = 0;
+            const int offs[8][2] = {{2,0},{-2,0},{0,2},{0,-2},{1,1},{1,-1},{-1,1},{-1,-1}};
+            for (auto& o : offs) {
+              const int nx = x + o[0], ny = y + o[1];
+              if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue;
+              const float nv = plane[(size_t)ny * cw + nx];
+              if (nv < clipThr) { sum += nv; ++cnt; }
+            }
+            if (cnt >= 2) est = sum / cnt;
+          } else {
+            float gSum = 0.f; int gCnt = 0;
+            const int goffs[4][2] = {{1,0},{-1,0},{0,1},{0,-1}};
+            for (auto& o : goffs) {
+              const int nx = x + o[0], ny = y + o[1];
+              if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue;
+              const float nv = plane[(size_t)ny * cw + nx];
+              if (nv < clipThr) { gSum += nv; ++gCnt; }
+            }
+            const float gAvg = gCnt >= 2 ? gSum / gCnt : 0.f;
+            if (gCnt >= 2 && gAvg > 0.03f) {
+              float ratios[25]; int rCnt = 0;
+              for (int dy = -3; dy <= 3 && rCnt < 25; ++dy)
+                for (int dx = -3; dx <= 3 && rCnt < 25; ++dx) {
+                  if ((dx & 1) || (dy & 1)) continue;  // same sublattice only
+                  if (dx == 0 && dy == 0) continue;
+                  const int nx = x + dx, ny = y + dy;
+                  if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue;
+                  const float cv = plane[(size_t)ny * cw + nx];
+                  if (cv >= clipThr) continue;
+                  float gs = 0.f; int gc = 0;
+                  for (auto& o : goffs) {
+                    const int gx = nx + o[0], gy = ny + o[1];
+                    if (gx < 0 || gy < 0 || gx >= cw || gy >= ch) continue;
+                    const float gv = plane[(size_t)gy * cw + gx];
+                    if (gv < clipThr) { gs += gv; ++gc; }
+                  }
+                  if (gc >= 2) {
+                    const float ga = gs / gc;
+                    if (ga > 0.03f) ratios[rCnt++] = cv / ga;
+                  }
+                }
+              if (rCnt >= 3) {
+                std::nth_element(ratios, ratios + rCnt / 2, ratios + rCnt);
+                const float r = std::clamp(ratios[rCnt / 2], 0.1f, 8.0f);
+                est = gAvg * r;
+              }
+            }
+          }
+          planeRec[idx] = std::clamp(est, v, 4.0f);
+        }
+    });
+    plane.swap(planeRec);
+  }
+
+  Image3 rgb(cw, ch);
+  if (!is22) {
+    // Generic-pattern fallback: original bilinear loop, unchanged.
+    parallelBlocks(ch, [&](int y0, int y1) {
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < cw; ++x) {
+          int cHere = colorAtFast(x, y);
+          float here = plane[(size_t)y * cw + x];
+          for (int c = 0; c < 3; ++c) {
+            if (c == cHere) { rgb.at(x, y, c) = here * gainsF[c]; continue; }
+            float sum = 0.f; int cnt = 0;
+            const int dx4[4] = {1, -1, 0, 0}, dy4[4] = {0, 0, 1, -1};
+            const int dxD[4] = {1, 1, -1, -1}, dyD[4] = {1, -1, 1, -1};
+            for (int k = 0; k < 4; ++k) {
+              int nx = x + dx4[k], ny = y + dy4[k];
+              if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue;
+              if (colorAtFast(nx, ny) == c) { sum += P2(nx, ny); ++cnt; }
+            }
+            if (cnt == 0) {
+              for (int k = 0; k < 4; ++k) {
+                int nx = x + dxD[k], ny = y + dyD[k];
+                if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue;
+                if (colorAtFast(nx, ny) == c) { sum += P2(nx, ny); ++cnt; }
+              }
+            }
+            rgb.at(x, y, c) = (cnt ? sum / cnt : here) * gainsF[c];
+          }
+        }
+    });
+  } else {
+    // --- Malvar-He-Cutler gradient-corrected demosaic (2x2 CFA) ---
+    // Kernels verified vs colour-science malvar2004 (paper kernels/8, flatDC
+    // per target channel). Applied on the raw (post-shading) plane; WB gain
+    // multiplies the finished estimate (never pre-scaled tap-wise - that
+    // would amplify correction terms by gainsR/gainsG ~2.77). Correction =
+    // malvar-bilinear, range-clamped to the local target-tap range and
+    // ISO-damped (Malvar amplifies noise 1.4-1.95x worst-case).
+    auto mirrorCoord = [](int v, int n) -> int {
+      if (n <= 2) return std::clamp(v, 0, n - 1);
+      if (v < 0) v = -v;
+      if (v >= n) v = 2 * (n - 1) - v;
+      return std::clamp(v, 0, n - 1);
+    };
+    auto PM = [&](int x, int y) -> float {
+      return plane[(size_t)mirrorCoord(y, ch) * cw + mirrorCoord(x, cw)];
+    };
+    parallelBlocks(ch, [&](int y0, int y1) {
+      for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < cw; ++x) {
+          const int parity = ((y & 1) << 1) | (x & 1);
+          const int cHere = col4[parity];
+          const float here = plane[(size_t)y * cw + x];
+          rgb.at(x, y, cHere) = here * gainsF[cHere];
+          const float gL = PM(x - 1, y), gR = PM(x + 1, y), gU = PM(x, y - 1), gD = PM(x, y + 1);
+          auto finish = [&](float bil, float mal, float lo, float hi, int c) {
+            const float L = hi - lo;
+            const float corr = std::clamp(mal - bil, -L, L);
+            float est = bil + isoDamp * corr;
+            est = std::max(est, 0.f);
+            rgb.at(x, y, c) = est * gainsF[c];
+          };
+          if (cHere != 1) {
+            // R/B site: G via K_G, opposite colour via K_x.
+            const float cL2 = PM(x - 2, y), cR2 = PM(x + 2, y), cU2 = PM(x, y - 2), cD2 = PM(x, y + 2);
+            const float gBil = 0.25f * (gL + gR + gU + gD);
+            const float gMal = (4.f * here + 2.f * (gL + gR + gU + gD) - (cL2 + cR2 + cU2 + cD2)) / 8.f;
+            float gLo = std::min(std::min(gL, gR), std::min(gU, gD));
+            float gHi = std::max(std::max(gL, gR), std::max(gU, gD));
+            finish(gBil, gMal, gLo, gHi, 1);
+            const float oUL = PM(x - 1, y - 1), oUR = PM(x + 1, y - 1), oDL = PM(x - 1, y + 1), oDR = PM(x + 1, y + 1);
+            const float oBil = 0.25f * (oUL + oUR + oDL + oDR);
+            const float oMal = (6.f * here + 2.f * (oUL + oUR + oDL + oDR)
+                                - 1.5f * (cL2 + cR2 + cU2 + cD2)) / 8.f;
+            float oLo = std::min(std::min(oUL, oUR), std::min(oDL, oDR));
+            float oHi = std::max(std::max(oUL, oUR), std::max(oDL, oDR));
+            finish(oBil, oMal, oLo, oHi, cHere == 0 ? 2 : 0);
+          } else {
+            // G site: R/B via K_h (horizontal neighbours) and K_v (vertical).
+            const bool horizIsR = (col4[parity ^ 1] == 0);
+            const int cH = horizIsR ? 0 : 2;
+            const int cV = horizIsR ? 2 : 0;
+            const float gUL = PM(x - 1, y - 1), gUR = PM(x + 1, y - 1), gDL = PM(x - 1, y + 1), gDR = PM(x + 1, y + 1);
+            const float gDiag = gUL + gUR + gDL + gDR;
+            { // horizontal target (taps at +-1,0 are string cH sites - PM values)
+              const float tL = gL, tR = gR;
+              const float bil = 0.5f * (tL + tR);
+              const float mal = (5.f * here + 4.f * (tL + tR)
+                                 - (PM(x - 2, y) + PM(x + 2, y)) - gDiag
+                                 + 0.5f * (PM(x, y - 2) + PM(x, y + 2))) / 8.f;
+              // NOTE: PM(x+-2,y) are G sites two steps away? No: at a G site,
+              // +-2 horizontally is the other G sublattice (Gr<->Gb positions
+              // are +-1 vertical...). Parity: (x+-2,y) has same parity as
+              // centre = G site. K_h formula uses G(+-2,0) = PM(x+-2,y). OK.
+              // And PM(x,y+-2) are G sites (vertical +-2 same parity) - wait
+              // K_h's +0.5 taps are G(0,+-2) which are the GR->GB... same
+              // parity class G. Correct as written.
+              finish(bil, mal, std::min(tL, tR), std::max(tL, tR), cH);
+            }
+            { // vertical target
+              const float tU = gU, tD = gD;
+              const float bil = 0.5f * (tU + tD);
+              const float mal = (5.f * here + 4.f * (tU + tD)
+                                 - (PM(x, y - 2) + PM(x, y + 2)) - gDiag
+                                 + 0.5f * (PM(x - 2, y) + PM(x + 2, y))) / 8.f;
+              finish(bil, mal, std::min(tU, tD), std::max(tU, tD), cV);
+            }
+          }
+        }
+    });
+  }
+
+  // --- Light chroma denoise, blur half (documented v1 deviation from
+  // noise-profile denoise §7.7) ---
+  // Beta.34: only the Gaussian blur runs here; the Y-preserving combine
+  // (rgb += Y-Yb) is fused into the colour-matrix pass below (same float adds
+  // in the same order — rgb+d computed per pixel before matVec, bit-identical
+  // to the old two-pass version).
+  Image3 blurred(cw, ch);
+  {
+    const float chromaSig = denoisedApplied ? 0.9f : 1.1f;  // beta.70: was 0.45/0.7 - chroma speckle survived to print amplified (floor B hf 6.0 codes on 0020); Y-preserving combine keeps luma detail
+    float sig[3] = {chromaSig, chromaSig, chromaSig};
+    gaussianFilter(rgb, blurred, sig);
+  }
+
+  // ISO from EXIF PhotographicSensitivity (tag 34855, main IFD on vivo DNGs);
+  // missing/invalid => 0 sentinel (engine treats as unknown, f_iso = 1).
+  const int isoVal = [&] {
+    double v = tags.get(34855, 0.0);
+    return (std::isfinite(v) && v > 0 && v <= 1e6) ? (int)v : 0;
+  }();
+
   // Debug sidecar (exported with RAW for calibration/diagnosis — see engine.cpp).
   {
     // Never print inf/nan literally (invalid JSON): sanitize every float field.
@@ -625,36 +1502,93 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
     cfaCostDeclared = std::isfinite(cfaCostDeclared) ? cfaCostDeclared : -1.f;
     cfaCostUsed = std::isfinite(cfaCostUsed) ? cfaCostUsed : -1.f;
     cfaGreenRatio = std::isfinite(cfaGreenRatio) ? cfaGreenRatio : 0.f;
-    char buf[1280];
+    float lsmMin = 1.f, lsmMax = 1.f, lsmCenterR = 1.f, lsmCornerR = 1.f;
+    if (lsm.valid) {
+      lsmMin = lsm.gains[0];
+      lsmMax = lsm.gains[0];
+      for (float g : lsm.gains) { lsmMin = std::min(lsmMin, g); lsmMax = std::max(lsmMax, g); }
+      lsmCornerR = sampleLensShading(lsm, 0, 0.f, 0.f);
+      lsmCenterR = sampleLensShading(lsm, 0, (lsm.cols - 1) * 0.5f, (lsm.rows - 1) * 0.5f);
+    }
+    lsmMin = std::isfinite(lsmMin) ? lsmMin : 1.f;
+    lsmMax = std::isfinite(lsmMax) ? lsmMax : 1.f;
+    lsmCenterR = std::isfinite(lsmCenterR) ? lsmCenterR : 1.f;
+    lsmCornerR = std::isfinite(lsmCornerR) ? lsmCornerR : 1.f;
+    char buf[1600];
     std::snprintf(buf, sizeof(buf),
         "{\"orientation\":%d,\"haveFM1\":%d,\"haveFM2\":%d,\"haveCM1\":%d,\"haveCM2\":%d,"
         "\"illum1\":%d,\"illum2\":%d,\"interpW\":%.4f,"
         "\"neutral\":[%.4f,%.4f,%.4f],\"gains\":[%.4f,%.4f,%.4f],"
         "\"black\":[%.3f,%.3f,%.3f,%.3f],\"white\":[%.1f,%.1f,%.1f,%.1f],\"shifted\":%d,\"sampleMax\":%u,\"bits\":%d,"
-        "\"cfaDeclared\":\"%s\",\"cfaUsed\":\"%s\",\"cfaCostDeclared\":%.4f,\"cfaCostUsed\":%.4f,\"cfaGreenRatio\":%.4f}",
+        "\"cfaDeclared\":\"%s\",\"cfaUsed\":\"%s\",\"cfaCostDeclared\":%.4f,\"cfaCostUsed\":%.4f,\"cfaGreenRatio\":%.4f,"
+        "\"lsm\":%d,\"lsmCols\":%d,\"lsmRows\":%d,\"lsmMin\":%.4f,\"lsmMax\":%.4f,\"lsmCenterR\":%.4f,\"lsmCornerR\":%.4f,"
+        "\"locusOn\":%d,\"locusW\":%.4f,\"locusCorr\":[%.4f,%.4f,%.4f],"
+        "\"opGain\":%d,\"opCornerR\":%.4f,\"opCenterR\":%.4f,\"iso\":%d}",
         (int)tags.get(274,1), haveFM1?1:0, haveFM2?1:0, haveCM1?1:0, haveCM2?1:0,
         (int)tags.get(50778,0), (int)tags.get(50779,0), interpW,
         neutral[0], neutral[1], neutral[2], san(gains[0]), san(gains[1]), san(gains[2]),
         san(levelAt(blackVals,0,0)), san(levelAt(blackVals,1,0)), san(levelAt(blackVals,0,1)), san(levelAt(blackVals,1,1)),
         san(levelAt(whiteVals,0,0)), san(levelAt(whiteVals,1,0)), san(levelAt(whiteVals,0,1)), san(levelAt(whiteVals,1,1)),
         shifted?1:0, sampleMax, bits,
-        cfaDeclared, cfaUsed, cfaCostDeclared, cfaCostUsed, cfaGreenRatio);
+        cfaDeclared, cfaUsed, cfaCostDeclared, cfaCostUsed, cfaGreenRatio,
+        lsm.valid ? 1 : 0, lsm.valid ? lsm.cols : 0, lsm.valid ? lsm.rows : 0,
+        lsmMin, lsmMax, lsmCenterR, lsmCornerR,
+        locusOn ? 1 : 0, san((double)locusW), san(locusCorr[0]), san(locusCorr[1]), san(locusCorr[2]),
+        opApplied ? 1 : 0,
+        san(opApplied && !opMaps.empty() && !opMaps[0].gains.empty() ? (double)opMaps[0].gains[0] : 1.0),
+        san(opApplied && !opMaps.empty()
+                ? (double)sampleOpcodeGain(opMaps[0],
+                                           (int)opMaps[0].left + (int)(opMaps[0].right - opMaps[0].left) / 2,
+                                           (int)opMaps[0].top + (int)(opMaps[0].bottom - opMaps[0].top) / 2, 1)
+                : 1.0),
+        isoVal);
     result.debugJson = buf;
   }
 
   Mat3 toPro = mul(xyzToProPhoto(), FM);
-  struct ColorCtx { Image3* img; Mat3 m; };
-  ColorCtx cctx{&rgb, toPro};
+  struct ColorCtx { Image3* img; const Image3* blurred; Mat3 m; float wy[3]; };
+  // Y from ProPhoto->XYZ row (luma); keep luma sharp, smooth chroma.
+  const float wyDen[3] = {0.28807107f, 0.71184331f, 0.00008565f};  // verified vs colour-science (color.cpp test)
+  ColorCtx cctx{&rgb, &blurred, toPro, {wyDen[0], wyDen[1], wyDen[2]}};
   parallelRows(rgb.h, [](int y0, int y1, void* v) {
     auto* ctx = (ColorCtx*)v;
     for (int y = y0; y < y1; ++y)
       for (int x = 0; x < ctx->img->w; ++x) {
         size_t i = ((size_t)y * ctx->img->w + x) * 3;
-        std::array<float, 3> in{ctx->img->px[i], ctx->img->px[i + 1], ctx->img->px[i + 2]};
+        // Chroma-denoise combine (fused, beta.34): pixel + (Y-Yb) added to all
+        // channels, exactly as the old separate denoise pass stored it.
+        float Y = ctx->wy[0] * ctx->img->px[i] + ctx->wy[1] * ctx->img->px[i + 1] + ctx->wy[2] * ctx->img->px[i + 2];
+        float Yb = ctx->wy[0] * ctx->blurred->px[i] + ctx->wy[1] * ctx->blurred->px[i + 1] + ctx->wy[2] * ctx->blurred->px[i + 2];
+        float d = Y - Yb;
+        std::array<float, 3> in{ctx->img->px[i] + d, ctx->img->px[i + 1] + d, ctx->img->px[i + 2] + d};
         auto o = matVec(ctx->m, in);
         ctx->img->px[i] = o[0]; ctx->img->px[i + 1] = o[1]; ctx->img->px[i + 2] = o[2];
       }
   }, &cctx);
+
+  // --- Clip-aware highlight desaturation (beta.82 T6 rework): driven by the
+  // sensor clip mask (real per-site saturation, pre-WB/pre-shading), luma
+  // computed in ProPhoto space post-matrix. Was: camera-RGB max>0.90 trigger
+  // with ProPhoto weights applied pre-matrix (wrong space; fired on merely
+  // bright saturated colours that never clipped).
+  parallelBlocks(rgb.h, [&](int y0, int y1) {
+    const float wy_[3] = {0.28807107f, 0.71184331f, 0.00008565f};
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < rgb.w; ++x) {
+        int hit = 0;
+        for (int dy = -1; dy <= 1; ++dy)
+          for (int dx = -1; dx <= 1; ++dx) {
+            const int sx = std::clamp(x + dx, 0, cw - 1), sy = std::clamp(y + dy, 0, ch - 1);
+            hit += clipMask[(size_t)sy * cw + sx];
+          }
+        const float frac = (float)hit / 9.f;
+        if (frac <= 0.f) continue;
+        const float k = std::clamp(frac * 1.4f, 0.f, 1.f) * 0.85f;
+        size_t i = ((size_t)y * rgb.w + x) * 3;
+        const float Y = wy_[0] * rgb.px[i] + wy_[1] * rgb.px[i + 1] + wy_[2] * rgb.px[i + 2];
+        for (int c = 0; c < 3; ++c) rgb.px[i + c] = rgb.px[i + c] * (1.f - k) + Y * k;
+      }
+  });
 
   // DefaultCrop intentionally NOT applied: owner decision — full sensor readout,
   // do not crop anything (2026-12-13). ActiveArea (readout bounds) above still applies.
@@ -697,7 +1631,7 @@ LinearImage developDngToLinear(const std::string& path, int forcedCwDegrees) {
     rgb = std::move(out);
   }
 
-  result.w = rgb.w; result.h = rgb.h; result.rgb = std::move(rgb.px); result.ok = true;
+  result.w = rgb.w; result.h = rgb.h; result.rgb = std::move(rgb.px); result.iso = isoVal; result.noiseVarResidual = denoisedApplied ? 0.20f : 1.f; result.ok = true;
   return result;
 }
 
