@@ -70,6 +70,7 @@ import com.filmcamera.ui.theme.topSystemInset
  * Order: Output, Camera, Viewfinder, About.
  */
 @OptIn(ExperimentalMaterial3Api::class)
+@Suppress("LocalContextGetResourceValueCall")
 @Composable
 fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
     val context = LocalContext.current

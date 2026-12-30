@@ -1008,6 +1008,7 @@ private fun RedevelopTweaks.toEngineParams(
 private val RedevelopSheetPad = 8.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
+@Suppress("LocalContextGetResourceValueCall")
 @Composable
 private fun RedevelopSheet(
     dngPath: String?,
