@@ -13,6 +13,8 @@
 namespace fc {
 namespace {
 
+constexpr float kMidGrey = 0.184f;  // same mid grey as the Spektrafilm runtime
+
 // Tetrahedral sampling, identical decomposition to engine.cpp / bake/validate.py.
 void tetra(const float* table, int res, float x, float y, float z, float out3[3]) {
   float px = std::clamp(x, 0.f, 1.f) * (res - 1), py = std::clamp(y, 0.f, 1.f) * (res - 1), pz = std::clamp(z, 0.f, 1.f) * (res - 1);
@@ -97,11 +99,60 @@ int bakePreviewLut(const std::string& packDir, int size, float filmEv, float sce
   const float cmyHi[3] = {pack.f[5], pack.f[6], pack.f[7]};
   const float papLo[3] = {pack.f[8], pack.f[9], pack.f[10]};
   const float papHi[3] = {pack.f[11], pack.f[12], pack.f[13]};
-  const float printMul = printFactor(pack, sceneEv);
   const bool dir = pack.f[23] > 0.5f;
   float dmaxF[3] = {-1e30f, -1e30f, -1e30f};
   for (int i = 0; i < pack.nFilm(); ++i)
     for (int c = 0; c < 3; ++c) dmaxF[c] = std::max(dmaxF[c], pack.filmCurves[(size_t)i * 4 + 1 + c]);
+
+  // Scene linear ProPhoto -> film rendering, linear ProPhoto (in place).
+  auto render = [&](float v[3], float printMul) {
+    for (int c = 0; c < 3; ++c) v[c] = std::log10(std::max(v[c] * exposure, 1e-10f));
+    lut(v, pack.lutA, (int)pack.resA, logLo, logHi);              // -> linear layer raw
+    for (int c = 0; c < 3; ++c) v[c] = std::log10(std::max(v[c] * pack.filmingFactor, 0.f) + 1e-10f);
+    if (dir) {                                                      // DIR, no diffusion
+      float d[3] = {v[0], v[1], v[2]};
+      curves(d, pack.filmCurves);
+      float sil[3];
+      for (int c = 0; c < 3; ++c) sil[c] = pack.positive ? (dmaxF[c] - d[c]) : d[c];
+      for (int m = 0; m < 3; ++m) {
+        float corr = 0.f;
+        for (int k = 0; k < 3; ++k) corr += sil[k] * pack.f[14 + k * 3 + m];
+        v[m] -= corr;
+      }
+    }
+    curves(v, pack.filmCurves0);                                    // -> cmy film density
+    if (!pack.positive) {
+      lut(v, pack.lutB, (int)pack.resBC, cmyLo, cmyHi);            // -> log_e_print
+      for (int c = 0; c < 3; ++c) v[c] = std::log10(std::max(std::pow(10.f, v[c]) * printMul, 0.f) + 1e-10f);
+      curves(v, pack.paperCurves);
+      lut(v, pack.lutC, (int)pack.resBC, papLo, papHi);            // -> linear ProPhoto
+    } else {
+      lut(v, pack.lutC, (int)pack.resBC, cmyLo, cmyHi);            // LUT-C' -> linear ProPhoto
+    }
+    if (pack.f[72] > 0.5f) {                                        // B/W scalar
+      float Y = pp2xyz[1][0] * v[0] + pp2xyz[1][1] * v[1] + pp2xyz[1][2] * v[2];
+      float scaled = pack.f[73] * Y + pack.f[74];
+      float Yc = scaled <= 1.f ? std::max(scaled, 0.f) : 1.f + (scaled - 1.f) / (1.f + (scaled - 1.f));
+      float k = Y > 0.f ? Yc / (Y + 1e-10f) : 0.f;
+      for (int c = 0; c < 3; ++c) v[c] *= k;
+    }
+  };
+
+  // Print exposure: the develop's Spektrafilm runtime prints a mid grey scene as mid
+  // grey whatever the stock, which the legacy factor in the pack does not. Solve for
+  // that (more print light = darker), so thumbnails match the developed brightness.
+  float printMul = printFactor(pack, sceneEv);
+  if (!pack.positive) {
+    float lo = std::log2(printMul) - 3.f, hi = std::log2(printMul) + 3.f;
+    for (int it = 0; it < 24; ++it) {
+      const float mid = 0.5f * (lo + hi);
+      float g[3] = {kMidGrey / exposure, kMidGrey / exposure, kMidGrey / exposure};
+      render(g, std::pow(2.f, mid));
+      const float Y = pp2xyz[1][0] * g[0] + pp2xyz[1][1] * g[1] + pp2xyz[1][2] * g[2];
+      if (Y > kMidGrey) lo = mid; else hi = mid;
+    }
+    printMul = std::pow(2.f, 0.5f * (lo + hi));
+  }
 
   out.assign((size_t)size * size * size * 3, 0);
   const float step = 1.f / (float)(size - 1);
@@ -111,43 +162,11 @@ int bakePreviewLut(const std::string& packDir, int size, float filmEv, float sce
         // Viewfinder sRGB (display-referred, metered exposure) -> linear ProPhoto.
         std::array<float, 3> s{srgbDecode(ri * step), srgbDecode(gi * step), srgbDecode(bi * step)};
         auto pp = matVec(srgb2pp, s);
-        float v[3];
-        for (int c = 0; c < 3; ++c) v[c] = std::log10(std::max(pp[c] * exposure, 1e-10f));
-        lut(v, pack.lutA, (int)pack.resA, logLo, logHi);              // -> linear layer raw
-        for (int c = 0; c < 3; ++c) v[c] *= pack.filmingFactor;
-        for (int c = 0; c < 3; ++c) v[c] = std::log10(std::max(v[c], 0.f) + 1e-10f);
-        if (dir) {                                                      // DIR, no diffusion
-          float d[3] = {v[0], v[1], v[2]};
-          curves(d, pack.filmCurves);
-          float sil[3];
-          for (int c = 0; c < 3; ++c) sil[c] = pack.positive ? (dmaxF[c] - d[c]) : d[c];
-          for (int m = 0; m < 3; ++m) {
-            float corr = 0.f;
-            for (int k = 0; k < 3; ++k) corr += sil[k] * pack.f[14 + k * 3 + m];
-            v[m] -= corr;
-          }
-        }
-        curves(v, pack.filmCurves0);                                    // -> cmy film density
-        if (!pack.positive) {
-          lut(v, pack.lutB, (int)pack.resBC, cmyLo, cmyHi);            // -> log_e_print
-          for (int c = 0; c < 3; ++c) v[c] = std::log10(std::max(std::pow(10.f, v[c]) * printMul, 0.f) + 1e-10f);
-          curves(v, pack.paperCurves);
-          lut(v, pack.lutC, (int)pack.resBC, papLo, papHi);            // -> linear ProPhoto
-        } else {
-          lut(v, pack.lutC, (int)pack.resBC, cmyLo, cmyHi);            // LUT-C' -> linear ProPhoto
-        }
-        if (pack.f[72] > 0.5f) {                                        // B/W scalar
-          float Y = pp2xyz[1][0] * v[0] + pp2xyz[1][1] * v[1] + pp2xyz[1][2] * v[2];
-          float scaled = pack.f[73] * Y + pack.f[74];
-          float Yc = scaled <= 1.f ? std::max(scaled, 0.f) : 1.f + (scaled - 1.f) / (1.f + (scaled - 1.f));
-          float k = Y > 0.f ? Yc / (Y + 1e-10f) : 0.f;
-          for (int c = 0; c < 3; ++c) v[c] *= k;
-        }
+        float v[3] = {pp[0], pp[1], pp[2]};
+        render(v, printMul);
         auto o = matVec(pp2srgb, {v[0], v[1], v[2]});
         size_t idx = (((size_t)ri * size + gi) * size + bi) * 3;
-        out[idx] = srgbEncodeByte(o[0]);
-        out[idx + 1] = srgbEncodeByte(o[1]);
-        out[idx + 2] = srgbEncodeByte(o[2]);
+        for (int c = 0; c < 3; ++c) out[idx + c] = srgbEncodeByte(o[c]);
       }
   return 0;
 }

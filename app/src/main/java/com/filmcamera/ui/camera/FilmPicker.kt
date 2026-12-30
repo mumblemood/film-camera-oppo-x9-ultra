@@ -116,11 +116,12 @@ internal fun FilmPickerSheet(
             val frame = if (source == PickerSource.VIEWFINDER) runCatching { captureViewfinder(THUMB_EDGE) }.getOrNull() else null
             noViewfinder = source == PickerSource.VIEWFINDER && frame == null
             val src = frame ?: chart
+            val gain = withContext(Dispatchers.Default) { FilmPreviewLut.exposureGain(src, mode) }
             for (film in order) {
                 if (!isActive) break
                 val lut = FilmPreviewLut.lutFor(context, film, mode)
                 val img = withContext(Dispatchers.Default) {
-                    (if (lut != null) FilmPreviewLut.apply(src, lut) else null)?.asImageBitmap()
+                    (if (lut != null) FilmPreviewLut.apply(src, lut, gain) else null)?.asImageBitmap()
                 }
                 if (img != null) thumbs[film] = img else thumbs.remove(film)
             }
