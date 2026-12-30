@@ -95,6 +95,7 @@ fun Hairline(modifier: Modifier = Modifier) {
 object AppIcons {
     val Back = com.filmcamera.R.drawable.ic_lucide_chevron_left
     val ChevronRight = com.filmcamera.R.drawable.ic_lucide_chevron_right
+    val ChevronDown = com.filmcamera.R.drawable.ic_lucide_chevron_down
     val Check = com.filmcamera.R.drawable.ic_lucide_check
     val Info = com.filmcamera.R.drawable.ic_lucide_info
     val Settings = com.filmcamera.R.drawable.ic_lucide_settings

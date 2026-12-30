@@ -48,6 +48,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -93,10 +95,8 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.filmcamera.R
@@ -1077,11 +1077,18 @@ private fun RedevelopSheet(
     val modeMismatch = saved != null && savedMode != effectiveMode
     val simDefsInit = DigitalSimDefaults.forFilm(selected)
     fun <T> engPick(savedVal: T?, def: T): T = if (saved != null && !modeMismatch) savedVal ?: def else def
-    // Single-open accordion: one card expanded at a time keeps the sheet calm and
-    // focused on the controls being edited (Exposure opens first as the quick action).
-    var openSection by remember { mutableStateOf<String?>("exposure") }
+    // Cards open independently so expanding one never collapses another above
+    // it and shifts the scroll position under the finger. Exposure opens first
+    // as the quick action.
+    var openSections by remember { mutableStateOf(setOf("exposure")) }
     var activeCategory by remember { mutableStateOf("quick") }
     var filterQuery by remember { mutableStateOf("") }
+    val listScroll = rememberScrollState()
+    LaunchedEffect(activeCategory, filterQuery, effectiveMode) {
+        // New tab/search results start at the top instead of inheriting the old
+        // pixel offset and landing halfway down a different list.
+        listScroll.scrollTo(0)
+    }
     LaunchedEffect(effectiveMode) { activeCategory = "quick" }
     // Spektrafilm parity state (Mode A): full path->value map initialized from
     // the selected pack's reference defaults.kv (+ saved overrides / legacy
@@ -1265,7 +1272,9 @@ private fun RedevelopSheet(
         if (picked != selected) {
             selected = picked
             paperIndex = 0
-            if (openSection == "print" && picked.path != FilmPath.NEGATIVE_PRINT) openSection = "film"
+            if ("print" in openSections && picked.path != FilmPath.NEGATIVE_PRINT) {
+                openSections = (openSections - "print") + "film"
+            }
             if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
     }
@@ -1643,14 +1652,14 @@ private fun RedevelopSheet(
                             RedevelopCategoryChip(label, activeCategory == key && filterQuery.isBlank(), accent) {
                                 activeCategory = key
                                 filterQuery = ""
-                                openSection = when (key) {
-                                    "quick" -> "exposure"
-                                    "capture" -> if (effectiveMode == EngineMode.SPEKTRAFILM) "spk-camera" else "film"
-                                    "look" -> "film"
-                                    "print" -> if (effectiveMode == EngineMode.SPEKTRAFILM) "spk-print" else "print"
-                                    "finish" -> "spk-scan"
-                                    "optics" -> "optics"
-                                    else -> if (effectiveMode == EngineMode.SPEKTRAFILM) "spk-workflow" else null
+                                openSections = when (key) {
+                                    "quick" -> setOf("exposure")
+                                    "capture" -> setOf(if (effectiveMode == EngineMode.SPEKTRAFILM) "spk-camera" else "film")
+                                    "look" -> setOf("film")
+                                    "print" -> setOf(if (effectiveMode == EngineMode.SPEKTRAFILM) "spk-print" else "print")
+                                    "finish" -> setOf("spk-scan")
+                                    "optics" -> setOf("optics")
+                                    else -> if (effectiveMode == EngineMode.SPEKTRAFILM) setOf("spk-workflow") else emptySet()
                                 }
                             }
                         }
@@ -1688,7 +1697,7 @@ private fun RedevelopSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .verticalScroll(rememberScrollState())
+                            .verticalScroll(listScroll)
                             .padding(horizontal = RedevelopSheetPad),
                     ) {
                         Spacer(Modifier.height(8.dp))
@@ -1701,43 +1710,47 @@ private fun RedevelopSheet(
                         RedevelopCard(
                             title = "Engine",
                             summary = if (effectiveMode == EngineMode.DIGITAL_SIM) "Digital" else "Spektra",
-                            expanded = filterQuery.isNotEmpty() || openSection == "engine",
+                            expanded = filterQuery.isNotEmpty() || "engine" in openSections,
                             hasChanges = false,
                             accent = accent, reduceMotion = reduceMotion,
-                            onToggle = { openSection = if (openSection == "engine") null else "engine" },
+                            onToggle = {
+                                openSections = if ("engine" in openSections) openSections - "engine" else openSections + "engine"
+                            },
                         ) {
-                            IosSegmented(
-                                options = EngineMode.entries.map { it.displayLabel() },
-                                selected = if (effectiveMode == EngineMode.DIGITAL_SIM) 1 else 0,
-                                accent = accent,
-                                reduceMotion = reduceMotion,
-                                description = "Engine mode",
-                            ) { idx ->
-                                val target = if (idx == 1) EngineMode.DIGITAL_SIM else EngineMode.SPEKTRAFILM
-                                if (target != effectiveMode) {
-                                    effectiveMode = target
-                                    if (target == EngineMode.DIGITAL_SIM) {
-                                        selected = selected.counterpartForMode(true)
-                                    } else if (selected.simOnly) {
-                                        selected = selected.counterpartForMode(false)
+                            RedevelopCardInset {
+                                IosSegmented(
+                                    options = EngineMode.entries.map { it.displayLabel() },
+                                    selected = if (effectiveMode == EngineMode.DIGITAL_SIM) 1 else 0,
+                                    accent = accent,
+                                    reduceMotion = reduceMotion,
+                                    description = "Engine mode",
+                                ) { idx ->
+                                    val target = if (idx == 1) EngineMode.DIGITAL_SIM else EngineMode.SPEKTRAFILM
+                                    if (target != effectiveMode) {
+                                        effectiveMode = target
+                                        if (target == EngineMode.DIGITAL_SIM) {
+                                            selected = selected.counterpartForMode(true)
+                                        } else if (selected.simOnly) {
+                                            selected = selected.counterpartForMode(false)
+                                        }
+                                        paperIndex = 0
                                     }
-                                    paperIndex = 0
                                 }
-                            }
-                            Text(
-                                when (effectiveMode) {
-                                    EngineMode.DIGITAL_SIM -> "Digital film recipes: measured color LUT cores on a neutral digital base — no virtual negative."
-                                    else -> "Physical film simulation: RAW exposes a virtual negative (measured film curves), then prints and scans — grain and halation formed in the negative."
-                                },
-                                color = Muted55, style = FilmTokens.CaptionStyle,
-                                modifier = Modifier.padding(top = 8.dp),
-                            )
-                            if (modeMismatch) {
                                 Text(
-                                    "Originally developed in ${if (savedMode == EngineMode.DIGITAL_SIM) "Digital" else "Spektra"} — engine-specific sliders reset",
+                                    when (effectiveMode) {
+                                        EngineMode.DIGITAL_SIM -> "Digital film recipes: measured color LUT cores on a neutral digital base — no virtual negative."
+                                        else -> "Physical film simulation: RAW exposes a virtual negative (measured film curves), then prints and scans — grain and halation formed in the negative."
+                                    },
                                     color = Muted55, style = FilmTokens.CaptionStyle,
-                                    modifier = Modifier.padding(top = 4.dp), maxLines = 2,
+                                    modifier = Modifier.padding(top = 8.dp),
                                 )
+                                if (modeMismatch) {
+                                    Text(
+                                        "Originally developed in ${if (savedMode == EngineMode.DIGITAL_SIM) "Digital" else "Spektra"} — engine-specific sliders reset",
+                                        color = Muted55, style = FilmTokens.CaptionStyle,
+                                        modifier = Modifier.padding(top = 4.dp), maxLines = 2,
+                                    )
+                                }
                             }
                         }
                         Spacer(Modifier.height(10.dp))
@@ -1746,51 +1759,55 @@ private fun RedevelopSheet(
                         RedevelopCard(
                             title = "Exposure",
                             summary = if (ev != 0f) evText else "Stock default",
-                            expanded = filterQuery.isNotEmpty() || openSection == "exposure",
+                            expanded = filterQuery.isNotEmpty() || "exposure" in openSections,
                             hasChanges = ev != 0f,
                             accent = accent, reduceMotion = reduceMotion,
-                            onToggle = { openSection = if (openSection == "exposure") null else "exposure" },
+                            onToggle = {
+                                openSections = if ("exposure" in openSections) openSections - "exposure" else openSections + "exposure"
+                            },
                         ) {
-                            Row(modifier = Modifier.fillMaxWidth()) {
-                                Text(
-                                    stringResource(R.string.redevelop_exposure),
-                                    style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false,
-                                    modifier = Modifier.alignByBaseline(),
-                                )
-                                Spacer(Modifier.weight(1f))
-                                Text(
-                                    text = evText,
-                                    style = FilmTokens.DataTextStyle,
-                                    color = if (ev != 0f) accent else Muted55,
-                                    maxLines = 1, softWrap = false,
-                                    modifier = Modifier
-                                        .alignByBaseline()
-                                        .clickable(enabled = ev != 0f) { evReset() }
-                                        .semantics { contentDescription = evResetDesc }
-                                        .padding(vertical = 4.dp),
-                                )
-                            }
-                            RedevelopEvSlider(
-                                value = ev,
-                                onValue = {
-                                    ev = it
-                                    spektraValues["camera.exposure_compensation_ev"] =
-                                        SpektraDevelop.formatNumber(it.toDouble())
-                                    autoPreviewRev++
-                                },
-                                accent = accent,
-                                hapticsOn = Prefs.haptics,
-                                description = evAnnounced,
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 2.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                for (tick in listOf("-2", "0", "+2")) {
+                            RedevelopCardInset {
+                                Row(modifier = Modifier.fillMaxWidth()) {
                                     Text(
-                                        tick, style = FilmTokens.DataTextStyle.copy(fontSize = 10.sp),
-                                        color = Muted55.copy(alpha = 0.7f), maxLines = 1, softWrap = false,
+                                        stringResource(R.string.redevelop_exposure),
+                                        style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false,
+                                        modifier = Modifier.alignByBaseline(),
                                     )
+                                    Spacer(Modifier.weight(1f))
+                                    Text(
+                                        text = evText,
+                                        style = FilmTokens.DataTextStyle,
+                                        color = if (ev != 0f) accent else Muted55,
+                                        maxLines = 1, softWrap = false,
+                                        modifier = Modifier
+                                            .alignByBaseline()
+                                            .clickable(enabled = ev != 0f) { evReset() }
+                                            .semantics { contentDescription = evResetDesc }
+                                            .padding(vertical = 4.dp),
+                                    )
+                                }
+                                RedevelopEvSlider(
+                                    value = ev,
+                                    onValue = {
+                                        ev = it
+                                        spektraValues["camera.exposure_compensation_ev"] =
+                                            SpektraDevelop.formatNumber(it.toDouble())
+                                        autoPreviewRev++
+                                    },
+                                    accent = accent,
+                                    hapticsOn = Prefs.haptics,
+                                    description = evAnnounced,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    for (tick in listOf("-2", "0", "+2")) {
+                                        Text(
+                                            tick, style = FilmTokens.DataTextStyle.copy(fontSize = 10.sp),
+                                            color = Muted55.copy(alpha = 0.7f), maxLines = 1, softWrap = false,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1800,47 +1817,51 @@ private fun RedevelopSheet(
                         RedevelopCard(
                             title = "Colour & rotation",
                             summary = "${if (gamutIndex == 1) "Display P3" else "sRGB"} · ${rotationLabels[rotationIndex.coerceIn(0, 4)]}",
-                            expanded = filterQuery.isNotEmpty() || openSection == "colour",
+                            expanded = filterQuery.isNotEmpty() || "colour" in openSections,
                             hasChanges = rotationIndex != 0,
                             accent = accent, reduceMotion = reduceMotion,
-                            onToggle = { openSection = if (openSection == "colour") null else "colour" },
+                            onToggle = {
+                                openSections = if ("colour" in openSections) openSections - "colour" else openSections + "colour"
+                            },
                         ) {
-                            Text("Colour space", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
-                            Spacer(Modifier.height(8.dp))
-                            IosSegmented(
-                                options = listOf("sRGB", "Display P3"),
-                                selected = gamutIndex,
-                                accent = accent,
-                                reduceMotion = reduceMotion,
-                                description = "Colour space",
-                            ) {
-                                gamutIndex = it.coerceIn(0, 1)
-                                spektraValues["io.output_color_space"] =
-                                    if (gamutIndex == 1) "Display P3" else "sRGB"
-                                autoPreviewRev++
-                            }
-                            if (effectiveMode == EngineMode.DIGITAL_SIM) {
-                                Spacer(Modifier.height(14.dp))
-                                Text("Dynamic range", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
+                            RedevelopCardInset {
+                                Text("Colour space", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
                                 Spacer(Modifier.height(8.dp))
                                 IosSegmented(
-                                    options = listOf("DR100", "DR200", "DR400", "DR Auto"),
-                                    selected = listOf(0, 200, 400, -1).indexOf(drMode).coerceAtLeast(0),
+                                    options = listOf("sRGB", "Display P3"),
+                                    selected = gamutIndex,
                                     accent = accent,
                                     reduceMotion = reduceMotion,
-                                    description = "Dynamic range",
-                                ) { val v = listOf(0, 200, 400, -1)[it.coerceIn(0, 3)]; drMode = v; Prefs.drMode = v }
+                                    description = "Colour space",
+                                ) {
+                                    gamutIndex = it.coerceIn(0, 1)
+                                    spektraValues["io.output_color_space"] =
+                                        if (gamutIndex == 1) "Display P3" else "sRGB"
+                                    autoPreviewRev++
+                                }
+                                if (effectiveMode == EngineMode.DIGITAL_SIM) {
+                                    Spacer(Modifier.height(14.dp))
+                                    Text("Dynamic range", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
+                                    Spacer(Modifier.height(8.dp))
+                                    IosSegmented(
+                                        options = listOf("DR100", "DR200", "DR400", "DR Auto"),
+                                        selected = listOf(0, 200, 400, -1).indexOf(drMode).coerceAtLeast(0),
+                                        accent = accent,
+                                        reduceMotion = reduceMotion,
+                                        description = "Dynamic range",
+                                    ) { val v = listOf(0, 200, 400, -1)[it.coerceIn(0, 3)]; drMode = v; Prefs.drMode = v }
+                                }
+                                Spacer(Modifier.height(14.dp))
+                                Text("Rotation", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
+                                Spacer(Modifier.height(8.dp))
+                                IosSegmented(
+                                    options = rotationLabels,
+                                    selected = rotationIndex,
+                                    accent = accent,
+                                    reduceMotion = reduceMotion,
+                                    description = "Rotation",
+                                ) { rotationIndex = it.coerceIn(0, 4); autoPreviewRev++ }
                             }
-                            Spacer(Modifier.height(14.dp))
-                            Text("Rotation", style = FilmTokens.BodyStyle, color = Color.White, maxLines = 1, softWrap = false)
-                            Spacer(Modifier.height(8.dp))
-                            IosSegmented(
-                                options = rotationLabels,
-                                selected = rotationIndex,
-                                accent = accent,
-                                reduceMotion = reduceMotion,
-                                description = "Rotation",
-                            ) { rotationIndex = it.coerceIn(0, 4); autoPreviewRev++ }
                         }
                         Spacer(Modifier.height(10.dp))
                         }  // quick cards
@@ -1862,10 +1883,14 @@ private fun RedevelopSheet(
                                 RedevelopCard(
                                     title = "Print paper",
                                     summary = Film.paperLabel(paperPidNow),
-                                    expanded = paperFilterMatches || openSection == "spk-paper",
+                                    expanded = paperFilterMatches || "spk-paper" in openSections,
                                     hasChanges = paperIndex != 0,
                                     accent = accent, reduceMotion = reduceMotion,
-                                    onToggle = { if (paperQuery.isEmpty()) openSection = if (openSection == "spk-paper") null else "spk-paper" },
+                                    onToggle = {
+                                        if (paperQuery.isEmpty()) {
+                                            openSections = if ("spk-paper" in openSections) openSections - "spk-paper" else openSections + "spk-paper"
+                                        }
+                                    },
                                 ) {
                                     SpektraPillDropdown(
                                         label = "Paper",
@@ -1885,7 +1910,7 @@ private fun RedevelopSheet(
                                 Text(
                                     "Spektrafilm settings manifest unavailable in this build — reference defaults will be used.",
                                     color = Muted55, style = FilmTokens.CaptionStyle, maxLines = 2,
-                                    modifier = Modifier.padding(vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = RedevelopSheetPad, vertical = 6.dp),
                                 )
                             } else if (spektraSpecs.isNotEmpty()) {
                                 val query = filterQuery.trim().lowercase(Locale.US)
@@ -1925,10 +1950,14 @@ private fun RedevelopSheet(
                                     RedevelopCard(
                                         title = sectionTitles[section] ?: section,
                                         summary = if (changedCount == 0) "Reference defaults" else "$changedCount changed",
-                                        expanded = query.isNotEmpty() || openSection == key,
+                                        expanded = query.isNotEmpty() || key in openSections,
                                         hasChanges = changedCount > 0,
                                         accent = accent, reduceMotion = reduceMotion,
-                                        onToggle = { if (query.isEmpty()) openSection = if (openSection == key) null else key },
+                                        onToggle = {
+                                            if (query.isEmpty()) {
+                                                openSections = if (key in openSections) openSections - key else openSections + key
+                                            }
+                                        },
                                     ) {
                                         val groups = LinkedHashMap<String, MutableList<SpektraSpecUi>>()
                                         for (spec in sectionSpecs) groups.getOrPut(spec.group) { mutableListOf() }.add(spec)
@@ -1961,7 +1990,7 @@ private fun RedevelopSheet(
                                 }
                                 if (query.isNotEmpty() && visibleSpecs.isEmpty()) {
                                     Text("No settings match “$filterQuery”.", color = Muted55, style = FilmTokens.BodyStyle,
-                                        modifier = Modifier.padding(vertical = 16.dp))
+                                        modifier = Modifier.padding(horizontal = RedevelopSheetPad, vertical = 16.dp))
                                 }
                             }
                         } else {
@@ -1979,36 +2008,40 @@ private fun RedevelopSheet(
                         RedevelopCard(
                             title = "Film",
                             summary = summarize(filmChanges),
-                            expanded = digitalQuery.isNotEmpty() || openSection == "film",
+                            expanded = digitalQuery.isNotEmpty() || "film" in openSections,
                             hasChanges = filmChanges.isNotEmpty(),
                             accent = accent, reduceMotion = reduceMotion,
-                            onToggle = { openSection = if (openSection == "film") null else "film" },
+                            onToggle = {
+                                openSections = if ("film" in openSections) openSections - "film" else openSections + "film"
+                            },
                         ) {
-                            RedevelopGroupLabel("Light & texture")
-                            RedevelopLabelRow("Halation", "%.1f×".format(halationScale))
-                            RedevelopScaleSlider(halationScale, { halationScale = it }, accent, Prefs.haptics, "Halation ${"%.1f".format(halationScale)} times", max = 4f)
-                            RedevelopLabelRow("Grain", "%.1f×".format(grainScale))
-                            RedevelopScaleSlider(grainScale, { grainScale = it }, accent, Prefs.haptics, "Grain ${"%.1f".format(grainScale)} times", max = 3f)
-                            RedevelopLabelRow("Bloom", "%.1f×".format(bloomScale))
-                            RedevelopScaleSlider(bloomScale, { bloomScale = it }, accent, Prefs.haptics, "Bloom ${"%.1f".format(bloomScale)} times")
-                            RedevelopLabelRow("Chromatic aberration", "%.1f×".format(caScale))
-                            RedevelopScaleSlider(caScale, { caScale = it }, accent, Prefs.haptics, "Chromatic aberration ${"%.1f".format(caScale)} times")
-                            RedevelopGroupLabel("Chemistry")
-                            // Dynamic per mode (beta.76): Scatter is Physics-only (Digital glow tail uses it internally at fixed weight).
-                            if (effectiveMode == EngineMode.SPEKTRAFILM) {
-                                RedevelopLabelRow("Scatter", "%.1f×".format(scatterScale))
-                                RedevelopScaleSlider(scatterScale, { scatterScale = it }, accent, Prefs.haptics, "Scatter ${"%.1f".format(scatterScale)} times")
+                            RedevelopCardInset {
+                                RedevelopGroupLabel("Light & texture")
+                                RedevelopLabelRow("Halation", "%.1f×".format(halationScale))
+                                RedevelopScaleSlider(halationScale, { halationScale = it }, accent, Prefs.haptics, "Halation ${"%.1f".format(halationScale)} times", max = 4f)
+                                RedevelopLabelRow("Grain", "%.1f×".format(grainScale))
+                                RedevelopScaleSlider(grainScale, { grainScale = it }, accent, Prefs.haptics, "Grain ${"%.1f".format(grainScale)} times", max = 3f)
+                                RedevelopLabelRow("Bloom", "%.1f×".format(bloomScale))
+                                RedevelopScaleSlider(bloomScale, { bloomScale = it }, accent, Prefs.haptics, "Bloom ${"%.1f".format(bloomScale)} times")
+                                RedevelopLabelRow("Chromatic aberration", "%.1f×".format(caScale))
+                                RedevelopScaleSlider(caScale, { caScale = it }, accent, Prefs.haptics, "Chromatic aberration ${"%.1f".format(caScale)} times")
+                                RedevelopGroupLabel("Chemistry")
+                                // Dynamic per mode (beta.76): Scatter is Physics-only (Digital glow tail uses it internally at fixed weight).
+                                if (effectiveMode == EngineMode.SPEKTRAFILM) {
+                                    RedevelopLabelRow("Scatter", "%.1f×".format(scatterScale))
+                                    RedevelopScaleSlider(scatterScale, { scatterScale = it }, accent, Prefs.haptics, "Scatter ${"%.1f".format(scatterScale)} times")
+                                }
+                                RedevelopLabelRow("Halation size", "%.2f×".format(halationSize))
+                                RedevelopRangeSlider(halationSize, 0.25f, 3f, 55, { halationSize = it }, accent, Prefs.haptics, "Halation size ${"%.2f".format(halationSize)}")
+                                RedevelopLabelRow(if (effectiveMode == EngineMode.DIGITAL_SIM) "Highlight tone" else "Highlight boost", "%.1f×".format(boostScale))
+                                RedevelopScaleSlider(boostScale, { boostScale = it }, accent, Prefs.haptics, "Highlight boost ${"%.1f".format(boostScale)} times")
+                                RedevelopLabelRow(if (effectiveMode == EngineMode.DIGITAL_SIM) "LUT amount" else "DIR couplers", "%.2f×".format(dirAmount))
+                                RedevelopRangeSlider(dirAmount, 0f, 1f, 20, { dirAmount = it }, accent, Prefs.haptics, "DIR couplers ${"%.2f".format(dirAmount)}")
+                                RedevelopLabelRow(if (effectiveMode == EngineMode.DIGITAL_SIM) "Color Chrome" else "DIR spread", "%.2f×".format(dirSpread))
+                                RedevelopRangeSlider(dirSpread, 0.25f, 3f, 55, { dirSpread = it }, accent, Prefs.haptics, "DIR spread ${"%.2f".format(dirSpread)}")
+                                RedevelopLabelRow("Grain size", "%.2f×".format(grainSize))
+                                RedevelopRangeSlider(grainSize, 0.5f, 3f, 50, { grainSize = it }, accent, Prefs.haptics, "Grain size ${"%.2f".format(grainSize)}")
                             }
-                            RedevelopLabelRow("Halation size", "%.2f×".format(halationSize))
-                            RedevelopRangeSlider(halationSize, 0.25f, 3f, 55, { halationSize = it }, accent, Prefs.haptics, "Halation size ${"%.2f".format(halationSize)}")
-                            RedevelopLabelRow(if (effectiveMode == EngineMode.DIGITAL_SIM) "Highlight tone" else "Highlight boost", "%.1f×".format(boostScale))
-                            RedevelopScaleSlider(boostScale, { boostScale = it }, accent, Prefs.haptics, "Highlight boost ${"%.1f".format(boostScale)} times")
-                            RedevelopLabelRow(if (effectiveMode == EngineMode.DIGITAL_SIM) "LUT amount" else "DIR couplers", "%.2f×".format(dirAmount))
-                            RedevelopRangeSlider(dirAmount, 0f, 1f, 20, { dirAmount = it }, accent, Prefs.haptics, "DIR couplers ${"%.2f".format(dirAmount)}")
-                            RedevelopLabelRow(if (effectiveMode == EngineMode.DIGITAL_SIM) "Color Chrome" else "DIR spread", "%.2f×".format(dirSpread))
-                            RedevelopRangeSlider(dirSpread, 0.25f, 3f, 55, { dirSpread = it }, accent, Prefs.haptics, "DIR spread ${"%.2f".format(dirSpread)}")
-                            RedevelopLabelRow("Grain size", "%.2f×".format(grainSize))
-                            RedevelopRangeSlider(grainSize, 0.5f, 3f, 50, { grainSize = it }, accent, Prefs.haptics, "Grain size ${"%.2f".format(grainSize)}")
                         }
                         Spacer(Modifier.height(10.dp))
                         }
@@ -2018,10 +2051,12 @@ private fun RedevelopSheet(
                             RedevelopCard(
                                 title = "Print",
                                 summary = summarize(printChanges),
-                                expanded = digitalQuery.isNotEmpty() || openSection == "print",
+                                expanded = digitalQuery.isNotEmpty() || "print" in openSections,
                                 hasChanges = printChanges.isNotEmpty() || paperIndex != 0,
                                 accent = accent, reduceMotion = reduceMotion,
-                                onToggle = { openSection = if (openSection == "print") null else "print" },
+                                onToggle = {
+                                    openSections = if ("print" in openSections) openSections - "print" else openSections + "print"
+                                },
                             ) {
                                 val papers = selected.paperOptions()
                                 if (papers.size > 1) {
@@ -2041,44 +2076,46 @@ private fun RedevelopSheet(
                                     )
                                     Spacer(Modifier.height(2.dp))
                                 }
-                                RedevelopGroupLabel("Exposure & tone")
-                                RedevelopLabelRow("Print exposure", when {
-                                    printExpEv > 0.01f -> "EV +${"%.1f".format(printExpEv)}"
-                                    printExpEv < -0.01f -> "EV ${"%.1f".format(printExpEv)}"
-                                    else -> "EV 0.0"
-                                })
-                                RedevelopEvSlider(
-                                    value = printExpEv,
-                                    onValue = { printExpEv = it },
-                                    accent = accent,
-                                    hapticsOn = Prefs.haptics,
-                                    description = "Print exposure ${"%.1f".format(printExpEv)} EV",
-                                )
-                                RedevelopToggleRow("Auto print exposure", autoPrint, accent, "Auto print exposure") { autoPrint = it }
-                                RedevelopGroupLabel("Gamma")
-                                RedevelopLabelRow("Print gamma", "%.2f×".format(printGamma))
-                                RedevelopRangeSlider(printGamma, 0.5f, 1.5f, 100, { printGamma = it }, accent, Prefs.haptics, "Print gamma ${"%.2f".format(printGamma)}")
-                                RedevelopLabelRow("Red gamma", "%.2f×".format(printGammaR))
-                                RedevelopRangeSlider(printGammaR, 0.5f, 1.5f, 100, { printGammaR = it }, accent, Prefs.haptics, "Red gamma ${"%.2f".format(printGammaR)}")
-                                RedevelopLabelRow("Green gamma", "%.2f×".format(printGammaG))
-                                RedevelopRangeSlider(printGammaG, 0.5f, 1.5f, 100, { printGammaG = it }, accent, Prefs.haptics, "Green gamma ${"%.2f".format(printGammaG)}")
-                                RedevelopLabelRow("Blue gamma", "%.2f×".format(printGammaB))
-                                RedevelopRangeSlider(printGammaB, 0.5f, 1.5f, 100, { printGammaB = it }, accent, Prefs.haptics, "Blue gamma ${"%.2f".format(printGammaB)}")
-                                RedevelopGroupLabel("Filtration")
-                                RedevelopLabelRow("Magenta filtration", "${filtrationM.toInt()} CC")
-                                RedevelopRangeSlider(filtrationM, -100f, 100f, 200, { filtrationM = it }, accent, Prefs.haptics, "Magenta filtration ${filtrationM.toInt()} CC")
-                                RedevelopLabelRow("Yellow filtration", "${filtrationY.toInt()} CC")
-                                RedevelopRangeSlider(filtrationY, -100f, 100f, 200, { filtrationY = it }, accent, Prefs.haptics, "Yellow filtration ${filtrationY.toInt()} CC")
-                                RedevelopGroupLabel("Pre-flash")
-                                RedevelopLabelRow("Preflash exposure", "%.2f".format(preflashExposure))
-                                RedevelopRangeSlider(preflashExposure, 0f, 0.5f, 50, { preflashExposure = it }, accent, Prefs.haptics, "Preflash exposure ${"%.2f".format(preflashExposure)}")
-                                RedevelopLabelRow("Preflash magenta", "${preflashM.toInt()} CC")
-                                RedevelopRangeSlider(preflashM, -100f, 100f, 200, { preflashM = it }, accent, Prefs.haptics, "Preflash magenta ${preflashM.toInt()} CC")
-                                RedevelopLabelRow("Preflash yellow", "${preflashY.toInt()} CC")
-                                RedevelopRangeSlider(preflashY, -100f, 100f, 200, { preflashY = it }, accent, Prefs.haptics, "Preflash yellow ${preflashY.toInt()} CC")
-                                RedevelopGroupLabel("Scan")
-                                RedevelopLabelRow("Veiling glare", String.format(Locale.US, "%.1f%%", viewGlare * 100))
-                                RedevelopRangeSlider(viewGlare, 0f, 0.02f, 20, { viewGlare = it }, accent, Prefs.haptics, String.format(Locale.US, "Veiling glare %.1f percent", viewGlare * 100))
+                                RedevelopCardInset {
+                                    RedevelopGroupLabel("Exposure & tone")
+                                    RedevelopLabelRow("Print exposure", when {
+                                        printExpEv > 0.01f -> "EV +${"%.1f".format(printExpEv)}"
+                                        printExpEv < -0.01f -> "EV ${"%.1f".format(printExpEv)}"
+                                        else -> "EV 0.0"
+                                    })
+                                    RedevelopEvSlider(
+                                        value = printExpEv,
+                                        onValue = { printExpEv = it },
+                                        accent = accent,
+                                        hapticsOn = Prefs.haptics,
+                                        description = "Print exposure ${"%.1f".format(printExpEv)} EV",
+                                    )
+                                    RedevelopToggleRow("Auto print exposure", autoPrint, accent, "Auto print exposure") { autoPrint = it }
+                                    RedevelopGroupLabel("Gamma")
+                                    RedevelopLabelRow("Print gamma", "%.2f×".format(printGamma))
+                                    RedevelopRangeSlider(printGamma, 0.5f, 1.5f, 100, { printGamma = it }, accent, Prefs.haptics, "Print gamma ${"%.2f".format(printGamma)}")
+                                    RedevelopLabelRow("Red gamma", "%.2f×".format(printGammaR))
+                                    RedevelopRangeSlider(printGammaR, 0.5f, 1.5f, 100, { printGammaR = it }, accent, Prefs.haptics, "Red gamma ${"%.2f".format(printGammaR)}")
+                                    RedevelopLabelRow("Green gamma", "%.2f×".format(printGammaG))
+                                    RedevelopRangeSlider(printGammaG, 0.5f, 1.5f, 100, { printGammaG = it }, accent, Prefs.haptics, "Green gamma ${"%.2f".format(printGammaG)}")
+                                    RedevelopLabelRow("Blue gamma", "%.2f×".format(printGammaB))
+                                    RedevelopRangeSlider(printGammaB, 0.5f, 1.5f, 100, { printGammaB = it }, accent, Prefs.haptics, "Blue gamma ${"%.2f".format(printGammaB)}")
+                                    RedevelopGroupLabel("Filtration")
+                                    RedevelopLabelRow("Magenta filtration", "${filtrationM.toInt()} CC")
+                                    RedevelopRangeSlider(filtrationM, -100f, 100f, 200, { filtrationM = it }, accent, Prefs.haptics, "Magenta filtration ${filtrationM.toInt()} CC")
+                                    RedevelopLabelRow("Yellow filtration", "${filtrationY.toInt()} CC")
+                                    RedevelopRangeSlider(filtrationY, -100f, 100f, 200, { filtrationY = it }, accent, Prefs.haptics, "Yellow filtration ${filtrationY.toInt()} CC")
+                                    RedevelopGroupLabel("Pre-flash")
+                                    RedevelopLabelRow("Preflash exposure", "%.2f".format(preflashExposure))
+                                    RedevelopRangeSlider(preflashExposure, 0f, 0.5f, 50, { preflashExposure = it }, accent, Prefs.haptics, "Preflash exposure ${"%.2f".format(preflashExposure)}")
+                                    RedevelopLabelRow("Preflash magenta", "${preflashM.toInt()} CC")
+                                    RedevelopRangeSlider(preflashM, -100f, 100f, 200, { preflashM = it }, accent, Prefs.haptics, "Preflash magenta ${preflashM.toInt()} CC")
+                                    RedevelopLabelRow("Preflash yellow", "${preflashY.toInt()} CC")
+                                    RedevelopRangeSlider(preflashY, -100f, 100f, 200, { preflashY = it }, accent, Prefs.haptics, "Preflash yellow ${preflashY.toInt()} CC")
+                                    RedevelopGroupLabel("Scan")
+                                    RedevelopLabelRow("Veiling glare", String.format(Locale.US, "%.1f%%", viewGlare * 100))
+                                    RedevelopRangeSlider(viewGlare, 0f, 0.02f, 20, { viewGlare = it }, accent, Prefs.haptics, String.format(Locale.US, "Veiling glare %.1f percent", viewGlare * 100))
+                                }
                             }
                             Spacer(Modifier.height(10.dp))
                         }
@@ -2088,36 +2125,40 @@ private fun RedevelopSheet(
                         RedevelopCard(
                             title = "Optics & scanner",
                             summary = summarize(opticsChanges),
-                            expanded = digitalQuery.isNotEmpty() || openSection == "optics",
+                            expanded = digitalQuery.isNotEmpty() || "optics" in openSections,
                             hasChanges = opticsChanges.isNotEmpty(),
                             accent = accent, reduceMotion = reduceMotion,
-                            onToggle = { openSection = if (openSection == "optics") null else "optics" },
+                            onToggle = {
+                                openSections = if ("optics" in openSections) openSections - "optics" else openSections + "optics"
+                            },
                         ) {
-                            RedevelopGroupLabel("Lens & scanner")
-                            RedevelopLabelRow("Lens blur", "${lensBlurUm.toInt()} µm")
-                            RedevelopRangeSlider(lensBlurUm, 0f, 40f, 40, { lensBlurUm = it }, accent, Prefs.haptics, "Lens blur ${lensBlurUm.toInt()} micrometers")
-                            RedevelopLabelRow("Scanner blur", "${scannerBlurUm.toInt()} µm")
-                            RedevelopRangeSlider(scannerBlurUm, 0f, 40f, 40, { scannerBlurUm = it }, accent, Prefs.haptics, "Scanner blur ${scannerBlurUm.toInt()} micrometers")
-                            RedevelopGroupLabel("Sharpening")
-                            if (effectiveMode == EngineMode.DIGITAL_SIM) {
-                                RedevelopLabelRow("Clarity", "%+.1f".format(claritySteps))
-                                RedevelopRangeSlider(claritySteps, -5f, 5f, 50, { claritySteps = it }, accent, Prefs.haptics, "Clarity ${"%+.1f".format(claritySteps)}")
-                                RedevelopLabelRow("Sharpening", "%.1f×".format(unsharpScale))
-                                RedevelopScaleSlider(unsharpScale, { unsharpScale = it }, accent, Prefs.haptics, "Sharpening ${"%.1f".format(unsharpScale)} times")
-                            } else {
-                                RedevelopLabelRow("Unsharp mask", "%.1f×".format(unsharpScale))
-                                RedevelopScaleSlider(unsharpScale, { unsharpScale = it }, accent, Prefs.haptics, "Unsharp mask ${"%.1f".format(unsharpScale)} times")
-                            }
-                            // Dynamic per mode (beta.76): B/W correction is Physics-only (verified Digital packs have bwEnabled=0).
-                            if (effectiveMode == EngineMode.SPEKTRAFILM) {
-                                RedevelopToggleRow("Scanner B/W correction", bwCorrection, accent, "Scanner B/W correction") { bwCorrection = it }
+                            RedevelopCardInset {
+                                RedevelopGroupLabel("Lens & scanner")
+                                RedevelopLabelRow("Lens blur", "${lensBlurUm.toInt()} µm")
+                                RedevelopRangeSlider(lensBlurUm, 0f, 40f, 40, { lensBlurUm = it }, accent, Prefs.haptics, "Lens blur ${lensBlurUm.toInt()} micrometers")
+                                RedevelopLabelRow("Scanner blur", "${scannerBlurUm.toInt()} µm")
+                                RedevelopRangeSlider(scannerBlurUm, 0f, 40f, 40, { scannerBlurUm = it }, accent, Prefs.haptics, "Scanner blur ${scannerBlurUm.toInt()} micrometers")
+                                RedevelopGroupLabel("Sharpening")
+                                if (effectiveMode == EngineMode.DIGITAL_SIM) {
+                                    RedevelopLabelRow("Clarity", "%+.1f".format(claritySteps))
+                                    RedevelopRangeSlider(claritySteps, -5f, 5f, 50, { claritySteps = it }, accent, Prefs.haptics, "Clarity ${"%+.1f".format(claritySteps)}")
+                                    RedevelopLabelRow("Sharpening", "%.1f×".format(unsharpScale))
+                                    RedevelopScaleSlider(unsharpScale, { unsharpScale = it }, accent, Prefs.haptics, "Sharpening ${"%.1f".format(unsharpScale)} times")
+                                } else {
+                                    RedevelopLabelRow("Unsharp mask", "%.1f×".format(unsharpScale))
+                                    RedevelopScaleSlider(unsharpScale, { unsharpScale = it }, accent, Prefs.haptics, "Unsharp mask ${"%.1f".format(unsharpScale)} times")
+                                }
+                                // Dynamic per mode (beta.76): B/W correction is Physics-only (verified Digital packs have bwEnabled=0).
+                                if (effectiveMode == EngineMode.SPEKTRAFILM) {
+                                    RedevelopToggleRow("Scanner B/W correction", bwCorrection, accent, "Scanner B/W correction") { bwCorrection = it }
+                                }
                             }
                         }
                         Spacer(Modifier.height(10.dp))
                         }
                         if (digitalQuery.isNotEmpty() && !showFilmCard && !showPrintCard && !showOpticsCard && !showQuickCards) {
                             Text("No settings match “$filterQuery”.", color = Muted55, style = FilmTokens.BodyStyle,
-                                modifier = Modifier.padding(vertical = 16.dp))
+                                modifier = Modifier.padding(horizontal = RedevelopSheetPad, vertical = 16.dp))
                         }
                         }  // legacy Film/Print/Optics cards (Digital mode)
 
@@ -2181,11 +2222,23 @@ private fun RedevelopCard(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
+    val reveal = remember { BringIntoViewRequester() }
     val chevron by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
         animationSpec = if (reduceMotion) tween(0) else spring(dampingRatio = 0.85f, stiffness = 500f),
         label = "redevelopCardChevron",
     )
+    // Reveal the expanded body after the expand animation, but never on first
+    // composition (cards start already open without stealing scroll position).
+    var wasExpanded by remember { mutableStateOf(expanded) }
+    LaunchedEffect(expanded) {
+        val opened = expanded && !wasExpanded
+        wasExpanded = expanded
+        if (opened) {
+            delay(if (reduceMotion) 32L else 360L)
+            reveal.bringIntoView()
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2210,18 +2263,14 @@ private fun RedevelopCard(
                     modifier = Modifier.padding(top = 2.dp),
                 )
             }
-            Canvas(
-                modifier = Modifier
-                    .padding(start = 12.dp)
+            com.filmcamera.ui.AppIcon(
+                com.filmcamera.ui.AppIcons.ChevronDown,
+                Color(0xFF8E8E93),
+                Modifier
+                    .padding(start = RedevelopSheetPad)
                     .size(16.dp)
                     .graphicsLayer { rotationZ = chevron },
-            ) {
-                val stroke = 1.8.dp.toPx()
-                val w = size.width
-                val h = size.height
-                drawLine(Color(0xFF8E8E93), Offset(w * 0.18f, h * 0.4f), Offset(w * 0.5f, h * 0.7f), stroke, cap = StrokeCap.Round)
-                drawLine(Color(0xFF8E8E93), Offset(w * 0.5f, h * 0.7f), Offset(w * 0.82f, h * 0.4f), stroke, cap = StrokeCap.Round)
-            }
+            )
         }
         AnimatedVisibility(
             visible = expanded,
@@ -2234,14 +2283,30 @@ private fun RedevelopCard(
                 shrinkTowards = Alignment.Top,
             ) + fadeOut(),
         ) {
+            // Controls manage their own 8dp horizontal inset so pills can span the
+            // full card width and their labels sit on the same 16dp text line as
+            // card titles and group captions.
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = RedevelopSheetPad, end = RedevelopSheetPad, bottom = 12.dp),
+                    .bringIntoViewRequester(reveal)
+                    .padding(bottom = 12.dp),
             ) {
                 content()
             }
         }
+    }
+}
+
+/** Uniform 8dp inset for non-pill card content so every label/control starts on
+ *  the same 16dp text line as card titles and pill labels (8dp sheet gutter +
+ *  8dp inset). Pills span the full card width and pad their own text by 8dp. */
+@Composable
+private fun RedevelopCardInset(content: @Composable () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = RedevelopSheetPad),
+    ) {
+        content()
     }
 }
 
@@ -2525,9 +2590,9 @@ private fun SpektraGroup(
     expandDev: Boolean = false,
     onChange: (String, String) -> Unit,
 ) {
-    RedevelopGroupLabel(groupName)
     val basic = specs.filter { it.tier != "dev" }
     val dev = specs.filter { it.tier == "dev" }
+    RedevelopCardInset { RedevelopGroupLabel(groupName) }
     for (spec in basic) {
         SpektraControl(spec, values[spec.path] ?: defaults[spec.path] ?: "", defaults[spec.path], accent, false, onChange)
     }
@@ -2535,13 +2600,15 @@ private fun SpektraGroup(
         // Compact pills: everything stays visible (no "Advanced details" toggle).
         // Dev numerics/vectors start collapsed and expand inline on tap, or
         // automatically while a search query is active.
-        Text(
-            "Advanced",
-            style = FilmTokens.CaptionStyle,
-            color = Muted55,
-            maxLines = 1, softWrap = false,
-            modifier = Modifier.padding(top = 10.dp, bottom = 3.dp),
-        )
+        RedevelopCardInset {
+            Text(
+                "Advanced",
+                style = FilmTokens.CaptionStyle,
+                color = Muted55,
+                maxLines = 1, softWrap = false,
+                modifier = Modifier.padding(top = 10.dp, bottom = 3.dp),
+            )
+        }
         for (spec in dev) {
             SpektraControl(spec, values[spec.path] ?: defaults[spec.path] ?: "", defaults[spec.path], accent, expandDev, onChange)
         }
@@ -2570,7 +2637,9 @@ private fun SpektraControl(
                     onChange = { onChange(spec.path, if (it) "1" else "0") },
                 )
             } else {
-                RedevelopToggleRow(spec.label, SpektraDevelop.isBoolTrue(value), accent, spec.label) { onChange(spec.path, if (it) "1" else "0") }
+                RedevelopCardInset {
+                    RedevelopToggleRow(spec.label, SpektraDevelop.isBoolTrue(value), accent, spec.label) { onChange(spec.path, if (it) "1" else "0") }
+                }
             }
         }
         "enum" -> {
@@ -2595,14 +2664,16 @@ private fun SpektraControl(
                     )
                 }
                 else -> {
-                    RedevelopLabelRow(spec.label, humanizeSpektraEnum(value))
-                    IosSegmented(
-                        options = spec.enum.map { humanizeSpektraEnum(it) },
-                        selected = spec.enum.indexOf(value).coerceAtLeast(0),
-                        accent = accent,
-                        reduceMotion = rememberReduceMotionFromSettings(),
-                        description = spec.label,
-                    ) { idx -> onChange(spec.path, spec.enum.getOrElse(idx) { value }) }
+                    RedevelopCardInset {
+                        RedevelopLabelRow(spec.label, humanizeSpektraEnum(value))
+                        IosSegmented(
+                            options = spec.enum.map { humanizeSpektraEnum(it) },
+                            selected = spec.enum.indexOf(value).coerceAtLeast(0),
+                            accent = accent,
+                            reduceMotion = rememberReduceMotionFromSettings(),
+                            description = spec.label,
+                        ) { idx -> onChange(spec.path, spec.enum.getOrElse(idx) { value }) }
+                    }
                 }
             }
         }
@@ -2623,21 +2694,23 @@ private fun SpektraControl(
                     onChange = { onChange(spec.path, it) },
                 )
             } else {
-                for (i in parts.indices) {
-                    SpektraNumericControl(
-                        label = "${spec.label} · ${labels.getOrElse(i) { "" }}".trimEnd('·', ' '),
-                        valueText = parts[i],
-                        defaultText = defParts.getOrNull(i),
-                        min = spec.min, max = spec.max, step = spec.step,
-                        isInt = spec.kind == "intvec",
-                        isComponent = true,
-                        accent = accent,
-                        onChange = { newPart ->
-                            val next = parts.toMutableList()
-                            next[i] = newPart
-                            onChange(spec.path, SpektraDevelop.joinComponents(next))
-                        },
-                    )
+                RedevelopCardInset {
+                    for (i in parts.indices) {
+                        SpektraNumericControl(
+                            label = "${spec.label} · ${labels.getOrElse(i) { "" }}".trimEnd('·', ' '),
+                            valueText = parts[i],
+                            defaultText = defParts.getOrNull(i),
+                            min = spec.min, max = spec.max, step = spec.step,
+                            isInt = spec.kind == "intvec",
+                            isComponent = true,
+                            accent = accent,
+                            onChange = { newPart ->
+                                val next = parts.toMutableList()
+                                next[i] = newPart
+                                onChange(spec.path, SpektraDevelop.joinComponents(next))
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -2654,16 +2727,18 @@ private fun SpektraControl(
                     onChange = { onChange(spec.path, it) },
                 )
             } else {
-                SpektraNumericControl(
-                    label = spec.label,
-                    valueText = value,
-                    defaultText = defaultValue,
-                    min = spec.min, max = spec.max, step = spec.step,
-                    isInt = spec.kind == "int",
-                    isComponent = false,
-                    accent = accent,
-                    onChange = { onChange(spec.path, it) },
-                )
+                RedevelopCardInset {
+                    SpektraNumericControl(
+                        label = spec.label,
+                        valueText = value,
+                        defaultText = defaultValue,
+                        min = spec.min, max = spec.max, step = spec.step,
+                        isInt = spec.kind == "int",
+                        isComponent = false,
+                        accent = accent,
+                        onChange = { onChange(spec.path, it) },
+                    )
+                }
             }
         }
     }
@@ -2762,18 +2837,17 @@ private fun SpektraNumericControl(
 
 @Composable
 private fun PillChevron(up: Boolean, tint: Color) {
-    Canvas(modifier = Modifier.size(width = 11.dp, height = 7.dp)) {
-        val stroke = 1.6.dp.toPx()
-        val w = size.width
-        val h = size.height
-        if (up) {
-            drawLine(tint, Offset(0f, h), Offset(w * 0.5f, 0f), stroke, cap = StrokeCap.Round)
-            drawLine(tint, Offset(w * 0.5f, 0f), Offset(w, h), stroke, cap = StrokeCap.Round)
-        } else {
-            drawLine(tint, Offset(0f, 0f), Offset(w * 0.5f, h), stroke, cap = StrokeCap.Round)
-            drawLine(tint, Offset(w * 0.5f, h), Offset(w, 0f), stroke, cap = StrokeCap.Round)
-        }
-    }
+    val reduceMotion = rememberReduceMotionFromSettings()
+    val rotation by animateFloatAsState(
+        targetValue = if (up) 180f else 0f,
+        animationSpec = if (reduceMotion) tween(0) else spring(dampingRatio = 0.85f, stiffness = 500f),
+        label = "pillChevron",
+    )
+    com.filmcamera.ui.AppIcon(
+        com.filmcamera.ui.AppIcons.ChevronDown,
+        tint,
+        Modifier.size(16.dp).graphicsLayer { rotationZ = rotation },
+    )
 }
 
 /**
@@ -3001,6 +3075,8 @@ private fun SpektraDevNumericPill(
     forceExpanded: Boolean,
     onChange: (String) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
+    val reveal = remember { BringIntoViewRequester() }
     var expanded by remember(spec.path) { mutableStateOf(false) }
     val open = forceExpanded || expanded
     val m = SpektraNumericModel(valueText, defaultText, spec.min, spec.max, spec.step, isInt)
@@ -3010,10 +3086,25 @@ private fun SpektraDevNumericPill(
         changed = changed,
         accent = accent,
         expanded = open,
-        onClick = { expanded = !expanded },
+        onClick = {
+            if (open) {
+                if (!forceExpanded) expanded = false
+            } else {
+                expanded = true
+                scope.launch {
+                    delay(40L)
+                    if (expanded) reveal.bringIntoView()
+                }
+            }
+        },
     )
     if (open) {
-        Column(modifier = Modifier.fillMaxWidth().padding(top = 1.dp, bottom = 4.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .bringIntoViewRequester(reveal)
+                .padding(start = RedevelopSheetPad, end = RedevelopSheetPad, top = 1.dp, bottom = 4.dp),
+        ) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 RedevelopStepGlyph("−", "Decrease ${spec.label}", accent) { onChange(m.format(m.cur - m.step)) }
                 Box(modifier = Modifier.weight(1f)) {
@@ -3059,6 +3150,8 @@ private fun SpektraDevVectorPill(
     forceExpanded: Boolean,
     onChange: (String) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
+    val reveal = remember { BringIntoViewRequester() }
     var expanded by remember(spec.path) { mutableStateOf(false) }
     val open = forceExpanded || expanded
     SpektraPillHeader(
@@ -3067,10 +3160,25 @@ private fun SpektraDevVectorPill(
         changed = changed,
         accent = accent,
         expanded = open,
-        onClick = { expanded = !expanded },
+        onClick = {
+            if (open) {
+                if (!forceExpanded) expanded = false
+            } else {
+                expanded = true
+                scope.launch {
+                    delay(40L)
+                    if (expanded) reveal.bringIntoView()
+                }
+            }
+        },
     )
     if (open) {
-        Column(modifier = Modifier.fillMaxWidth().padding(top = 1.dp, bottom = 6.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .bringIntoViewRequester(reveal)
+                .padding(start = RedevelopSheetPad, end = RedevelopSheetPad, top = 1.dp, bottom = 6.dp),
+        ) {
             for (i in parts.indices) {
                 val label = labels.getOrElse(i) { "Component ${i + 1}" }
                 SpektraCompactComponentEditor(
