@@ -44,6 +44,35 @@ object SpektraDevelop {
         return lines.joinToString("\n")
     }
 
+    /**
+     * Reference preview_mode mutations (spektrafilm params_builder.digest_params).
+     * Includes enlarger.lens_blur, which is present in every pack defaults.kv but
+     * intentionally hidden from the develop manifest UI.
+     */
+    private val previewModeOverrides: List<Pair<String, String>> = listOf(
+        "enlarger.lens_blur" to "0",
+        "film_render.dir_couplers.diffusion_size_um" to "0",
+        "film_render.grain.active" to "0",
+        "film_render.grain.particle_area_um2" to "0",
+        "film_render.grain.blur" to "0",
+        "print_render.glare.blur" to "0",
+        "camera.lens_blur_um" to "0",
+        "scanner.lens_blur" to "0",
+        "scanner.unsharp_mask" to "0,0",
+    )
+
+    /**
+     * Merge the preview-mode overrides into the user's override diff as a map:
+     * preview values win, keys stay unique, and the result is newline-joined in
+     * the native "path=value" format. Never concatenate override strings — the
+     * native parser rejects missing newlines and duplicate keys.
+     */
+    fun withPreviewModeOverrides(overridesText: String): String {
+        val merged = parseKv(overridesText)
+        for ((path, value) in previewModeOverrides) merged[path] = value
+        return merged.entries.joinToString("\n") { "${it.key}=${it.value}" }
+    }
+
     fun splitComponents(value: String): List<String> =
         if (value.isEmpty()) emptyList() else value.split(",")
 

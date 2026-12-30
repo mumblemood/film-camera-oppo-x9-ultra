@@ -20,6 +20,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -36,6 +37,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Spacer
@@ -47,6 +50,7 @@ import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -90,8 +94,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.filmcamera.R
 import com.filmcamera.data.Prefs
@@ -1361,7 +1367,7 @@ private fun RedevelopSheet(
         if (!autoPreviewOn || autoPreviewRev == 0 || autoPreviewRev == autoPreviewApplied) return@LaunchedEffect
         val sourceDng = dngPath ?: return@LaunchedEffect
         if (isDeveloping) return@LaunchedEffect
-        delay(650)
+        delay(350)
         val requestRev = autoPreviewRev
         previewMutex.withLock {
             // A newer slider revision supersedes this request before native work starts.
@@ -1387,16 +1393,12 @@ private fun RedevelopSheet(
                     )
                 }
                 val tweaks = currentTweaks()
-                val previewOverrides = tweaks.spektraOverrides + """
-                    camera.lens_blur_um=0
-                    film_render.dir_couplers.diffusion_size_um=0
-                    film_render.grain.active=0
-                    film_render.grain.particle_area_um2=0
-                    film_render.grain.blur=0
-                    print_render.glare.blur=0
-                    scanner.lens_blur=0
-                    scanner.unsharp_mask=0,0
-                """.trimIndent()
+                // Spektra only: merge the reference preview_mode overrides into the
+                // user's diff as a map (preview values win, no duplicate keys). Digital
+                // mode ignores Spektra overrides entirely.
+                val previewOverrides = if (effectiveMode == EngineMode.SPEKTRAFILM) {
+                    SpektraDevelop.withPreviewModeOverrides(tweaks.spektraOverrides)
+                } else ""
                 val previewTweaks = tweaks.copy(spektraOverrides = previewOverrides)
                 previewEngine.develop(
                     DevelopRequest(
@@ -1412,9 +1414,13 @@ private fun RedevelopSheet(
                     nativePreviewReady = true
                     previewBmp = rendered
                 }
-                if (rendered == null) previewError = "Preview unavailable"
+                if (rendered == null) {
+                    CrashReporter.diag(context, "preview: decode returned null")
+                    previewError = "Preview unavailable"
+                }
             } catch (e: Throwable) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
+                CrashReporter.diag(context, "preview: ${e.javaClass.simpleName}: ${e.message}")
                 previewError = "Preview failed — Develop still uses full resolution"
             } finally {
                 previewBusy = false
@@ -1426,8 +1432,12 @@ private fun RedevelopSheet(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val ctx = LocalContext.current
-        val sheetMaxHeight = maxHeight  // preview zone sizing (not readable inside nested scopes)
-        val sheetHeightPx = with(LocalDensity.current) { (maxHeight * 0.94f).toPx() }
+        // Fixed 94% bottom sheet: clears the status bar / display cutout instead
+        // of drawing edge-to-edge behind them.
+        val sheetHeight = maxHeight * 0.94f
+        val sheetHeightPx = with(LocalDensity.current) { sheetHeight.toPx() }
+        val handleInteraction = remember { MutableInteractionSource() }
+        val handleDragging by handleInteraction.collectIsDraggedAsState()
         // Scrim is a sibling *behind* the sheet, not a clickable parent: taps on
         // the scrollable sheet (the controls, the Develop button) can never fall
         // through to it and silently dismiss the sheet.
@@ -1439,13 +1449,16 @@ private fun RedevelopSheet(
                     onDismiss()
                 },
         )
-        // Sheet card: fixed header (title + film picker), scrollable category cards,
-        // pinned Develop button. The blocking clickable sits on this fixed wrapper so
-        // every touch inside the card is consumed and never reaches the scrim.
+        // Sheet card: fixed preview + pull strip, pinned film picker, scrollable
+        // category cards, pinned Develop button. The blocking clickable sits on
+        // this fixed wrapper so every touch inside the card is consumed and never
+        // reaches the scrim.
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .fillMaxSize()
+                .fillMaxWidth()
+                .height(sheetHeight)
+                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
                 .background(Color(0xFF1C1C1E))
                 .clickable(
                     indication = null,
@@ -1453,11 +1466,11 @@ private fun RedevelopSheet(
                 ) {},
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // ---- Live preview zone: edge-to-edge up to the status bar ----
+                // ---- Live preview zone: top of the bottom sheet ----
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(sheetMaxHeight * previewHeightFraction)
+                        .height(sheetHeight * previewHeightFraction)
                         .background(Color.Black)
                         .clipToBounds()
                         .onSizeChanged { previewBoxW = it.width; previewBoxH = it.height }
@@ -1494,32 +1507,9 @@ private fun RedevelopSheet(
                     } else {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { }
                     }
-                    // Draggable handle: swipe up/down to grow/shrink the preview zone.
-                    val handleHaptic = LocalHapticFeedback.current
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(18.dp)
-                            .draggable(
-                                orientation = Orientation.Vertical,
-                                state = rememberDraggableState { delta ->
-                                    previewHeightFraction = (previewHeightFraction + delta / sheetHeightPx)
-                                        .coerceIn(0.15f, 0.60f)
-                                },
-                            )
-                            .semantics { contentDescription = "Resize preview. Swipe up to enlarge, down to shrink." },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(width = 44.dp, height = 4.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(Color.White.copy(alpha = 0.35f)),
-                        )
-                    }
                     // Minimal top-right controls only — no blocking title/caption pill.
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = topSystemInset()).padding(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.End,
                     ) {
@@ -1564,6 +1554,35 @@ private fun RedevelopSheet(
                             Text(if (previewBusy) "Rendering preview" else "Developing", color = Color.White, style = FilmTokens.CaptionStyle, maxLines = 1, softWrap = false)
                         }
                     }
+                }
+                // Pull indicator: top of the controls panel (below the preview, above
+                // the film picker). Full-width 24dp grab strip; swipe up grows the
+                // preview, swipe down shrinks it.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(24.dp)
+                        .background(Color(0xFF1C1C1E))
+                        .draggable(
+                            orientation = Orientation.Vertical,
+                            state = rememberDraggableState { delta ->
+                                previewHeightFraction = (previewHeightFraction - delta / sheetHeightPx)
+                                    .coerceIn(0.15f, 0.60f)
+                            },
+                            interactionSource = handleInteraction,
+                            onDragStarted = {
+                                if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            },
+                        )
+                        .semantics { contentDescription = "Resize preview. Swipe up to enlarge, down to shrink." },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 44.dp, height = 4.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(if (handleDragging) accent else Color.White.copy(alpha = 0.35f)),
+                    )
                 }
                 if (dngPath == null) {
                     Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
@@ -1835,21 +1854,27 @@ private fun RedevelopSheet(
                                 "print paper stock profile ${Film.paperLabel(paperPidNow).lowercase(Locale.US)}".contains(paperQuery)
                             if (((activeCategory == "print" && paperQuery.isEmpty()) || paperFilterMatches) &&
                                 selected.path == FilmPath.NEGATIVE_PRINT && selected.paperOptions().size > 1 && !scanFilmNow) {
+                                val paperOptions = selected.paperOptions()
+                                val paperSel = paperIndex.coerceIn(0, paperOptions.size - 1)
                                 RedevelopCard(
                                     title = "Print paper",
                                     summary = Film.paperLabel(paperPidNow),
-                                    expanded = openSection == "spk-paper",
+                                    expanded = paperFilterMatches || openSection == "spk-paper",
                                     hasChanges = paperIndex != 0,
                                     accent = accent, reduceMotion = reduceMotion,
-                                    onToggle = { openSection = if (openSection == "spk-paper") null else "spk-paper" },
+                                    onToggle = { if (paperQuery.isEmpty()) openSection = if (openSection == "spk-paper") null else "spk-paper" },
                                 ) {
-                                    IosSegmented(
-                                        options = selected.paperOptions().map { Film.paperLabel(it) },
-                                        selected = paperIndex.coerceIn(0, selected.paperOptions().size - 1),
+                                    SpektraPillDropdown(
+                                        label = "Paper",
+                                        selectedValue = paperOptions[paperSel],
+                                        options = paperOptions,
+                                        display = { Film.paperLabel(it) },
                                         accent = accent,
-                                        reduceMotion = reduceMotion,
-                                        description = "Print paper",
-                                    ) { paperIndex = it }
+                                        changed = paperIndex != 0,
+                                        onSelect = { pid ->
+                                            paperIndex = paperOptions.indexOf(pid).coerceAtLeast(0)
+                                        },
+                                    )
                                 }
                                 Spacer(Modifier.height(10.dp))
                             }
@@ -1873,7 +1898,8 @@ private fun RedevelopSheet(
                                         "selection.film_stock", "selection.print_paper",
                                         "io.input_color_space", "io.input_cctf_decoding",
                                     ) && (!spec.negativeOnly || selected.path == FilmPath.NEGATIVE_PRINT || scanFilmNow)
-                                    val matches = query.isEmpty() || listOf(spec.label, spec.group, spec.path, spec.tooltip)
+                                    val enumSearchText = spec.enum.joinToString(" ") { humanizeSpektraEnum(it) }
+                                    val matches = query.isEmpty() || listOf(spec.label, spec.group, spec.path, spec.tooltip, enumSearchText)
                                         .any { it.lowercase(Locale.US).contains(query) }
                                     available && matches && (query.isNotEmpty() || spec.section in categorySections)
                                 }
@@ -1910,10 +1936,14 @@ private fun RedevelopSheet(
                                                 values = spektraValues,
                                                 defaults = spektraDefaults,
                                                 accent = accent,
-                                                 showAll = true,
+                                                expandDev = query.isNotEmpty(),
                                                 onChange = { path, value ->
                                                     spektraValues[path] = value
-                                                    if (path != "workflow.auto_preview") autoPreviewRev++
+                                                    if (path == "workflow.auto_preview") {
+                                                        if (SpektraDevelop.isBoolTrue(value)) autoPreviewRev++
+                                                    } else {
+                                                        autoPreviewRev++
+                                                    }
                                                     if (path == "camera.exposure_compensation_ev") {
                                                         ev = value.toDoubleOrNull()?.toFloat() ?: ev
                                                     }
@@ -1992,18 +2022,21 @@ private fun RedevelopSheet(
                             ) {
                                 val papers = selected.paperOptions()
                                 if (papers.size > 1) {
-                                    RedevelopGroupLabel("Paper")
-                                    IosSegmented(
-                                        options = papers.map { Film.paperLabel(it) },
-                                        selected = paperIndex.coerceIn(0, papers.size - 1),
+                                    val paperSel = paperIndex.coerceIn(0, papers.size - 1)
+                                    Spacer(Modifier.height(12.dp))
+                                    SpektraPillDropdown(
+                                        label = "Paper",
+                                        selectedValue = papers[paperSel],
+                                        options = papers,
+                                        display = { Film.paperLabel(it) },
                                         accent = accent,
-                                        reduceMotion = reduceMotion,
-                                        description = "Paper",
-                                    ) {
-                                        CrashReporter.diag(ctx, "sheet: paper segment $it")
-                                        paperIndex = it
-                                    }
-                                    Spacer(Modifier.height(6.dp))
+                                        changed = paperIndex != 0,
+                                        onSelect = { pid ->
+                                            CrashReporter.diag(ctx, "sheet: paper pick $pid")
+                                            paperIndex = papers.indexOf(pid).coerceAtLeast(0)
+                                        },
+                                    )
+                                    Spacer(Modifier.height(2.dp))
                                 }
                                 RedevelopGroupLabel("Exposure & tone")
                                 RedevelopLabelRow("Print exposure", when {
@@ -2348,6 +2381,42 @@ private data class SpektraSpecUi(
     val negativeOnly: Boolean,
 )
 
+/** Display-only label cleanup: units, acronyms and a few readable words.
+ *  Never changes the parameter path or stored value. */
+private fun humanizeSpektraLabel(raw: String): String {
+    var s = raw.trim().replaceFirstChar { if (it.isLowerCase()) it.uppercaseChar() else it }
+    s = s.replace(" um2", " µm²")
+    s = s.replace(" um", " µm")
+    s = s.replace(" rgb", " RGB")
+    s = s.replace(" ev", " EV")
+    s = s.replace("hanatos2025", "Hanatos 2025")
+    return s
+}
+
+/** Display-only enum label humanizer (raw enum strings are still what we save/send). */
+private val spektraEnumDisplay: Map<String, String> = mapOf(
+    "sRGB" to "sRGB",
+    "center_weighted" to "Center weighted",
+    "multi_zone" to "Multi-zone",
+    "highlight_weighted" to "Highlight weighted",
+    "glimmerglass" to "Glimmerglass",
+    "black_pro_mist" to "Black Pro-Mist",
+    "pro_mist" to "Pro-Mist",
+    "cinebloom" to "CineBloom",
+    "oklch" to "OKLCH",
+    "aces_rgc" to "ACES RGC",
+    "oklrab" to "OKLrAB",
+    "jzazbz" to "Jzazbz",
+    "cam16ucs" to "CAM16-UCS",
+    "hanatos2025" to "Hanatos 2025",
+    "mallett2019" to "Mallett 2019",
+    "xy" to "xy",
+)
+
+private fun humanizeSpektraEnum(raw: String): String =
+    spektraEnumDisplay[raw] ?: raw.replace('_', ' ')
+        .replaceFirstChar { if (it.isLowerCase()) it.uppercaseChar() else it }
+
 private fun loadSpektraManifestSpecs(context: android.content.Context): List<SpektraSpecUi> = runCatching {
     val txt = context.assets.open("spektra/develop_manifest.json").bufferedReader().use { it.readText() }
     val arr = org.json.JSONObject(txt).getJSONArray("parameters")
@@ -2364,7 +2433,7 @@ private fun loadSpektraManifestSpecs(context: android.content.Context): List<Spe
                     path = o.optString("path"),
                     section = o.optString("section"),
                     group = o.optString("group").replaceFirstChar { if (it.isLowerCase()) it.uppercaseChar() else it },
-                    label = o.optString("label").replaceFirstChar { if (it.isLowerCase()) it.uppercaseChar() else it },
+                    label = humanizeSpektraLabel(o.optString("label")),
                     tooltip = o.optString("tooltip"),
                     tier = o.optString("tier", "basic"),
                     kind = o.optString("kind"),
@@ -2435,30 +2504,28 @@ private fun SpektraGroup(
     values: MutableMap<String, String>,
     defaults: Map<String, String>,
     accent: Color,
-    showAll: Boolean = false,
+    expandDev: Boolean = false,
     onChange: (String, String) -> Unit,
 ) {
     RedevelopGroupLabel(groupName)
-    val basic = if (showAll) specs else specs.filter { it.tier != "dev" }
-    val dev = if (showAll) emptyList() else specs.filter { it.tier == "dev" }
+    val basic = specs.filter { it.tier != "dev" }
+    val dev = specs.filter { it.tier == "dev" }
     for (spec in basic) {
-        SpektraControl(spec, values[spec.path] ?: defaults[spec.path] ?: "", defaults[spec.path], accent, onChange)
+        SpektraControl(spec, values[spec.path] ?: defaults[spec.path] ?: "", defaults[spec.path], accent, false, onChange)
     }
     if (dev.isNotEmpty()) {
-        var showDev by remember(groupName) { mutableStateOf(false) }
+        // Compact pills: everything stays visible (no "Advanced details" toggle).
+        // Dev numerics/vectors start collapsed and expand inline on tap, or
+        // automatically while a search query is active.
         Text(
-            if (showDev) "Hide advanced details" else "Advanced details (${dev.size})",
+            "Advanced",
             style = FilmTokens.CaptionStyle,
-            color = if (showDev) accent else Muted55,
+            color = Muted55,
             maxLines = 1, softWrap = false,
-            modifier = Modifier
-                .clickable { showDev = !showDev }
-                .padding(vertical = 8.dp),
+            modifier = Modifier.padding(top = 10.dp, bottom = 3.dp),
         )
-        if (showDev) {
-            for (spec in dev) {
-                SpektraControl(spec, values[spec.path] ?: defaults[spec.path] ?: "", defaults[spec.path], accent, onChange)
-            }
+        for (spec in dev) {
+            SpektraControl(spec, values[spec.path] ?: defaults[spec.path] ?: "", defaults[spec.path], accent, expandDev, onChange)
         }
     }
 }
@@ -2469,38 +2536,55 @@ private fun SpektraControl(
     value: String,
     defaultValue: String?,
     accent: Color,
+    expandDev: Boolean,
     onChange: (String, String) -> Unit,
 ) {
+    val isDev = spec.tier == "dev"
+    val changed = defaultValue != null && value != defaultValue
     when (spec.kind) {
         "bool" -> {
-            RedevelopToggleRow(spec.label, SpektraDevelop.isBoolTrue(value), accent, spec.label) { onChange(spec.path, if (it) "1" else "0") }
+            if (isDev) {
+                SpektraPillToggle(
+                    label = spec.label,
+                    checked = SpektraDevelop.isBoolTrue(value),
+                    changed = changed,
+                    accent = accent,
+                    onChange = { onChange(spec.path, if (it) "1" else "0") },
+                )
+            } else {
+                RedevelopToggleRow(spec.label, SpektraDevelop.isBoolTrue(value), accent, spec.label) { onChange(spec.path, if (it) "1" else "0") }
+            }
         }
         "enum" -> {
-            RedevelopLabelRow(spec.label, value)
-            if (spec.enum.size <= 4) {
-                IosSegmented(spec.enum, spec.enum.indexOf(value).coerceAtLeast(0), accent, rememberReduceMotionFromSettings(), spec.label) { idx ->
-                    onChange(spec.path, spec.enum[idx])
+            when {
+                spec.enum.size > 2 -> {
+                    SpektraPillDropdown(
+                        label = spec.label,
+                        selectedValue = value,
+                        options = spec.enum,
+                        display = { humanizeSpektraEnum(it) },
+                        accent = accent,
+                        changed = changed,
+                        onSelect = { onChange(spec.path, it) },
+                    )
                 }
-            } else {
-                Column(modifier = Modifier.padding(bottom = 4.dp)) {
-                    for (option in spec.enum) {
-                        val selectedNow = option == value
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onChange(spec.path, option) }
-                                .padding(horizontal = 4.dp, vertical = 7.dp)
-                                .semantics { contentDescription = option },
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                option, style = FilmTokens.BodyStyle,
-                                color = if (selectedNow) Color.White else Muted55,
-                                maxLines = 1, softWrap = false, modifier = Modifier.weight(1f),
-                            )
-                            if (selectedNow) Text("““", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false)
-                        }
-                    }
+                spec.enum.size <= 1 -> {
+                    SpektraStaticPill(
+                        label = spec.label,
+                        valueText = humanizeSpektraEnum(value.ifBlank { spec.enum.firstOrNull().orEmpty() }),
+                        changed = changed,
+                        accent = accent,
+                    )
+                }
+                else -> {
+                    RedevelopLabelRow(spec.label, humanizeSpektraEnum(value))
+                    IosSegmented(
+                        options = spec.enum.map { humanizeSpektraEnum(it) },
+                        selected = spec.enum.indexOf(value).coerceAtLeast(0),
+                        accent = accent,
+                        reduceMotion = rememberReduceMotionFromSettings(),
+                        description = spec.label,
+                    ) { idx -> onChange(spec.path, spec.enum.getOrElse(idx) { value }) }
                 }
             }
         }
@@ -2509,36 +2593,100 @@ private fun SpektraControl(
             val defParts = SpektraDevelop.splitComponents(defaultValue ?: value)
             val labels = if (spec.components.size == parts.size) spec.components
                 else (0 until parts.size).map { "Component ${it + 1}" }
-            for (i in parts.indices) {
-                SpektraNumericControl(
-                    label = "${spec.label} · ${labels.getOrElse(i) { "" }}".trimEnd('·', ' '),
-                    valueText = parts[i],
-                    defaultText = defParts.getOrNull(i),
-                    min = spec.min, max = spec.max, step = spec.step,
-                    isInt = spec.kind == "intvec",
-                    isComponent = true,
+            if (isDev) {
+                SpektraDevVectorPill(
+                    spec = spec,
+                    parts = parts,
+                    defParts = defParts,
+                    labels = labels,
                     accent = accent,
-                    onChange = { newPart ->
-                        val next = parts.toMutableList()
-                        next[i] = newPart
-                        onChange(spec.path, SpektraDevelop.joinComponents(next))
-                    },
+                    changed = changed,
+                    forceExpanded = expandDev,
+                    onChange = { onChange(spec.path, it) },
                 )
+            } else {
+                for (i in parts.indices) {
+                    SpektraNumericControl(
+                        label = "${spec.label} · ${labels.getOrElse(i) { "" }}".trimEnd('·', ' '),
+                        valueText = parts[i],
+                        defaultText = defParts.getOrNull(i),
+                        min = spec.min, max = spec.max, step = spec.step,
+                        isInt = spec.kind == "intvec",
+                        isComponent = true,
+                        accent = accent,
+                        onChange = { newPart ->
+                            val next = parts.toMutableList()
+                            next[i] = newPart
+                            onChange(spec.path, SpektraDevelop.joinComponents(next))
+                        },
+                    )
+                }
             }
         }
         else -> {
-            SpektraNumericControl(
-                label = spec.label,
-                valueText = value,
-                defaultText = defaultValue,
-                min = spec.min, max = spec.max, step = spec.step,
-                isInt = spec.kind == "int",
-                isComponent = false,
-                accent = accent,
-                onChange = { onChange(spec.path, it) },
-            )
+            if (isDev) {
+                SpektraDevNumericPill(
+                    spec = spec,
+                    valueText = value,
+                    defaultText = defaultValue,
+                    isInt = spec.kind == "int",
+                    accent = accent,
+                    changed = changed,
+                    forceExpanded = expandDev,
+                    onChange = { onChange(spec.path, it) },
+                )
+            } else {
+                SpektraNumericControl(
+                    label = spec.label,
+                    valueText = value,
+                    defaultText = defaultValue,
+                    min = spec.min, max = spec.max, step = spec.step,
+                    isInt = spec.kind == "int",
+                    isComponent = false,
+                    accent = accent,
+                    onChange = { onChange(spec.path, it) },
+                )
+            }
         }
     }
+}
+
+/** Shared range/step/formatting model for the manifest-driven numeric controls. */
+private class SpektraNumericModel(
+    valueText: String,
+    defaultText: String?,
+    private val minValue: Double?,
+    private val maxValue: Double?,
+    stepValue: Double?,
+    val isInt: Boolean,
+) {
+    val step: Double = (stepValue ?: if (isInt) 1.0 else 0.05).takeIf { it > 0.0 } ?: if (isInt) 1.0 else 0.05
+    val def: Double = defaultText?.toDoubleOrNull() ?: valueText.toDoubleOrNull() ?: 0.0
+    val cur: Double = valueText.toDoubleOrNull() ?: def
+    val low: Double
+    val high: Double
+
+    init {
+        var lo = minValue ?: if (def >= 0.0) 0.0 else def - maxOf(kotlin.math.abs(def), step * 10.0)
+        var hi = maxValue ?: maxOf(def + step * 50.0, if (def > 0.0) def * 3.0 else step * 100.0, lo + step * 10.0)
+        if (hi <= lo) hi = lo + step * 10.0
+        lo = minOf(lo, cur)
+        hi = maxOf(hi, cur)
+        low = lo
+        high = hi
+    }
+
+    fun format(v: Double): String {
+        val snapped = kotlin.math.round(v / step) * step
+        val clamped = when {
+            minValue != null && snapped < minValue -> minValue
+            maxValue != null && snapped > maxValue -> maxValue
+            else -> snapped
+        }
+        return if (isInt) kotlin.math.round(clamped).toLong().toString() else SpektraDevelop.formatNumber(clamped)
+    }
+
+    val intervals: Int get() = ((high - low) / step).toInt()
 }
 
 @Composable
@@ -2554,23 +2702,7 @@ private fun SpektraNumericControl(
     accent: Color,
     onChange: (String) -> Unit,
 ) {
-    val def = defaultText?.toDoubleOrNull() ?: valueText.toDoubleOrNull() ?: 0.0
-    val cur = valueText.toDoubleOrNull() ?: def
-    val st = (step ?: if (isInt) 1.0 else 0.05).takeIf { it > 0.0 } ?: if (isInt) 1.0 else 0.05
-    var low = min ?: if (def >= 0.0) 0.0 else def - maxOf(kotlin.math.abs(def), st * 10.0)
-    var high = max ?: maxOf(def + st * 50.0, if (def > 0.0) def * 3.0 else st * 100.0, low + st * 10.0)
-    if (high <= low) high = low + st * 10.0
-    low = minOf(low, cur)
-    high = maxOf(high, cur)
-    fun format(v: Double): String {
-        val snapped = kotlin.math.round(v / st) * st
-        val clamped = when {
-            min != null && snapped < min -> min
-            max != null && snapped > max -> max
-            else -> snapped
-        }
-        return if (isInt) kotlin.math.round(clamped).toLong().toString() else SpektraDevelop.formatNumber(clamped)
-    }
+    val m = SpektraNumericModel(valueText, defaultText, min, max, step, isInt)
     val changed = defaultText != null && valueText != defaultText
     Row(modifier = Modifier.fillMaxWidth()) {
         Text(
@@ -2579,7 +2711,7 @@ private fun SpektraNumericControl(
         )
         Spacer(Modifier.weight(1f))
         Text(
-            format(cur) + if (changed) " *" else "",
+            m.format(m.cur) + if (changed) " *" else "",
             style = FilmTokens.DataTextStyle,
             color = if (changed) accent else Muted55,
             maxLines = 1, softWrap = false,
@@ -2589,34 +2721,431 @@ private fun SpektraNumericControl(
                 .padding(vertical = 4.dp),
         )
     }
-    val intervals = ((high - low) / st).toInt()
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Box(modifier = Modifier.weight(1f)) {
             RedevelopRangeSlider(
-                value = cur.toFloat().coerceIn(low.toFloat(), high.toFloat()),
-                min = low.toFloat(),
-                max = high.toFloat(),
-                totalSteps = if (intervals in 1..240) intervals else 0,
-                onValue = { onChange(format(it.toDouble())) },
+                value = m.cur.toFloat().coerceIn(m.low.toFloat(), m.high.toFloat()),
+                min = m.low.toFloat(),
+                max = m.high.toFloat(),
+                totalSteps = if (m.intervals in 1..240) m.intervals else 0,
+                onValue = { onChange(m.format(it.toDouble())) },
                 accent = accent,
                 hapticsOn = Prefs.haptics,
                 description = label,
             )
         }
         Text(
-            "−’", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
+            "−", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
             modifier = Modifier
-                .clickable { onChange(format(cur - st)) }
+                .clickable { onChange(m.format(m.cur - m.step)) }
                 .padding(horizontal = 10.dp, vertical = 8.dp)
                 .semantics { contentDescription = "Decrease $label" },
         )
         Text(
             "+", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
             modifier = Modifier
-                .clickable { onChange(format(cur + st)) }
+                .clickable { onChange(m.format(m.cur + m.step)) }
                 .padding(horizontal = 10.dp, vertical = 8.dp)
                 .semantics { contentDescription = "Increase $label" },
         )
     }
     if (isComponent) Spacer(Modifier.height(2.dp))
+}
+
+// ---- Compact Spektra pills (Advanced controls, enums, paper dropdown) ----
+
+@Composable
+private fun PillChevron(up: Boolean, tint: Color) {
+    Canvas(modifier = Modifier.size(width = 11.dp, height = 7.dp)) {
+        val stroke = 1.6.dp.toPx()
+        val w = size.width
+        val h = size.height
+        if (up) {
+            drawLine(tint, Offset(0f, h), Offset(w * 0.5f, 0f), stroke, cap = StrokeCap.Round)
+            drawLine(tint, Offset(w * 0.5f, 0f), Offset(w, h), stroke, cap = StrokeCap.Round)
+        } else {
+            drawLine(tint, Offset(0f, 0f), Offset(w * 0.5f, h), stroke, cap = StrokeCap.Round)
+            drawLine(tint, Offset(w * 0.5f, h), Offset(w, 0f), stroke, cap = StrokeCap.Round)
+        }
+    }
+}
+
+/**
+ * Compact 44dp pill row: label left, humanized value + chevron right. Tapping
+ * opens an anchored Material3 dropdown; the original enum string is emitted.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SpektraPillDropdown(
+    label: String,
+    selectedValue: String,
+    options: List<String>,
+    display: (String) -> String,
+    accent: Color,
+    changed: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 3.dp)
+                .height(44.dp)
+                .clip(RoundedCornerShape(50))
+                .background(Color(0xFF2C2C2E))
+                .border(1.dp, Color(0xFF3A3A3C), RoundedCornerShape(50))
+                .clickable { open = true }
+                .padding(start = 16.dp, end = 12.dp)
+                .semantics { contentDescription = "$label: ${display(selectedValue)}" },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                label + if (changed) " *" else "",
+                style = FilmTokens.BodyStyle,
+                color = if (changed) accent else Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                display(selectedValue),
+                style = FilmTokens.CaptionStyle,
+                color = if (changed) accent else Muted55,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 150.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            PillChevron(up = open, tint = if (changed) accent else Muted55)
+        }
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            modifier = Modifier.heightIn(max = 360.dp).widthIn(min = 220.dp),
+            containerColor = Color(0xFF2C2C2E),
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            for (option in options) {
+                val selected = option == selectedValue
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .clickable {
+                            open = false
+                            if (!selected) onSelect(option)
+                        }
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        display(option),
+                        style = FilmTokens.BodyStyle,
+                        color = if (selected) Color.White else Color.White.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (selected) {
+                        Spacer(Modifier.width(12.dp))
+                        Text("✓", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Collapsed 44dp pill header for an expandable Advanced numeric/vector control. */
+@Composable
+private fun SpektraPillHeader(
+    label: String,
+    valueText: String,
+    changed: Boolean,
+    accent: Color,
+    expanded: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp)
+            .height(44.dp)
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFF2C2C2E))
+            .border(1.dp, Color(0xFF3A3A3C), RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(start = 16.dp, end = 12.dp)
+            .semantics { contentDescription = "$label: $valueText" },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label + if (changed) " *" else "",
+            style = FilmTokens.BodyStyle,
+            color = if (changed) accent else Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            valueText,
+            style = FilmTokens.DataTextStyle,
+            color = if (changed) accent else Muted55,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 150.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+        PillChevron(up = expanded, tint = if (changed) accent else Muted55)
+    }
+}
+
+/** Compact 44dp pill toggle row for an Advanced boolean control. */
+@Composable
+private fun SpektraPillToggle(
+    label: String,
+    checked: Boolean,
+    changed: Boolean,
+    accent: Color,
+    onChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp)
+            .height(44.dp)
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFF2C2C2E))
+            .border(1.dp, Color(0xFF3A3A3C), RoundedCornerShape(50))
+            .clickable { onChange(!checked) }
+            .padding(start = 16.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label + if (changed) " *" else "",
+            style = FilmTokens.BodyStyle,
+            color = if (changed) accent else Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        com.filmcamera.ui.IosToggle(
+            checked = checked,
+            accent = accent,
+            reduceMotion = rememberReduceMotionFromSettings(),
+            description = label,
+            onChange = onChange,
+        )
+    }
+}
+
+/** Non-interactive pill row for a single-option enum (e.g. Print illuminant). */
+@Composable
+private fun SpektraStaticPill(
+    label: String,
+    valueText: String,
+    changed: Boolean,
+    accent: Color,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp)
+            .height(44.dp)
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFF2C2C2E))
+            .border(1.dp, Color(0xFF3A3A3C), RoundedCornerShape(50))
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label + if (changed) " *" else "",
+            style = FilmTokens.BodyStyle,
+            color = if (changed) accent else Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            valueText,
+            style = FilmTokens.DataTextStyle,
+            color = if (changed) accent else Muted55,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+/** Expanded Advanced scalar editor: existing slider + − / + stepper and Default reset. */
+@Composable
+private fun SpektraDevNumericPill(
+    spec: SpektraSpecUi,
+    valueText: String,
+    defaultText: String?,
+    isInt: Boolean,
+    accent: Color,
+    changed: Boolean,
+    forceExpanded: Boolean,
+    onChange: (String) -> Unit,
+) {
+    var expanded by remember(spec.path) { mutableStateOf(false) }
+    val open = forceExpanded || expanded
+    val m = SpektraNumericModel(valueText, defaultText, spec.min, spec.max, spec.step, isInt)
+    SpektraPillHeader(
+        label = spec.label,
+        valueText = m.format(m.cur),
+        changed = changed,
+        accent = accent,
+        expanded = open,
+        onClick = { expanded = !expanded },
+    )
+    if (open) {
+        Column(modifier = Modifier.fillMaxWidth().padding(top = 1.dp, bottom = 4.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(modifier = Modifier.weight(1f)) {
+                    RedevelopRangeSlider(
+                        value = m.cur.toFloat().coerceIn(m.low.toFloat(), m.high.toFloat()),
+                        min = m.low.toFloat(),
+                        max = m.high.toFloat(),
+                        totalSteps = if (m.intervals in 1..240) m.intervals else 0,
+                        onValue = { onChange(m.format(it.toDouble())) },
+                        accent = accent,
+                        hapticsOn = Prefs.haptics,
+                        description = spec.label,
+                    )
+                }
+                Text(
+                    "−", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
+                    modifier = Modifier
+                        .clickable { onChange(m.format(m.cur - m.step)) }
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .semantics { contentDescription = "Decrease ${spec.label}" },
+                )
+                Text(
+                    "+", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
+                    modifier = Modifier
+                        .clickable { onChange(m.format(m.cur + m.step)) }
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .semantics { contentDescription = "Increase ${spec.label}" },
+                )
+            }
+            if (changed && defaultText != null) {
+                Text(
+                    "Default: ${m.format(m.def)}",
+                    style = FilmTokens.CaptionStyle,
+                    color = accent,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .clickable { onChange(defaultText) }
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                        .semantics { contentDescription = "Reset ${spec.label} to default" },
+                )
+            }
+        }
+    }
+}
+
+/** Expanded Advanced vector pill: one compact stepper row per component. */
+@Composable
+private fun SpektraDevVectorPill(
+    spec: SpektraSpecUi,
+    parts: List<String>,
+    defParts: List<String>,
+    labels: List<String>,
+    accent: Color,
+    changed: Boolean,
+    forceExpanded: Boolean,
+    onChange: (String) -> Unit,
+) {
+    var expanded by remember(spec.path) { mutableStateOf(false) }
+    val open = forceExpanded || expanded
+    SpektraPillHeader(
+        label = spec.label,
+        valueText = parts.joinToString(", "),
+        changed = changed,
+        accent = accent,
+        expanded = open,
+        onClick = { expanded = !expanded },
+    )
+    if (open) {
+        Column(modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 2.dp, top = 1.dp, bottom = 6.dp)) {
+            for (i in parts.indices) {
+                val label = labels.getOrElse(i) { "Component ${i + 1}" }
+                SpektraCompactComponentEditor(
+                    label = label,
+                    valueText = parts[i],
+                    defaultText = defParts.getOrNull(i),
+                    min = spec.min,
+                    max = spec.max,
+                    step = spec.step,
+                    isInt = spec.kind == "intvec",
+                    accent = accent,
+                    onChange = { newPart ->
+                        val next = parts.toMutableList()
+                        if (i in next.indices) next[i] = newPart
+                        onChange(SpektraDevelop.joinComponents(next))
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpektraCompactComponentEditor(
+    label: String,
+    valueText: String,
+    defaultText: String?,
+    min: Double?,
+    max: Double?,
+    step: Double?,
+    isInt: Boolean,
+    accent: Color,
+    onChange: (String) -> Unit,
+) {
+    val m = SpektraNumericModel(valueText, defaultText, min, max, step, isInt)
+    val changed = defaultText != null && valueText != defaultText
+    Row(
+        modifier = Modifier.fillMaxWidth().height(38.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            style = FilmTokens.CaptionStyle,
+            color = Muted55,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            m.format(m.cur) + if (changed) " *" else "",
+            style = FilmTokens.DataTextStyle,
+            color = if (changed) accent else Color.White,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        Text(
+            "−", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
+            modifier = Modifier
+                .clickable { onChange(m.format(m.cur - m.step)) }
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .semantics { contentDescription = "Decrease $label" },
+        )
+        Text(
+            "+", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
+            modifier = Modifier
+                .clickable { onChange(m.format(m.cur + m.step)) }
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .semantics { contentDescription = "Increase $label" },
+        )
+    }
 }
