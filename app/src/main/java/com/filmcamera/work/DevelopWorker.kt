@@ -497,16 +497,22 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         const val UNIQUE_NAME = "develop-serial"
         const val TAG = "develop"
         const val TAG_REDEVELOP = "redevelop"
-        /** WorkInfo tag prefix carrying the in-place re-develop target photo URI. */
+        /** Marks a re-develop that inserts a new photo (targetUri == null) instead of replacing one. */
+        const val TAG_NEW_PHOTO = "newphoto"
+        /** WorkInfo tag prefix carrying the re-develop progress/target photo URI. */
         const val TAG_TARGET_PREFIX = "target:"
 
         fun frameTag(frame: Int): String = "frame:$frame"
 
-        /** In-place re-develop target photo URI encoded in [TAG_TARGET_PREFIX], or null. */
+        /** Re-develop progress/target photo URI encoded in [TAG_TARGET_PREFIX], or null. */
         fun targetOf(info: androidx.work.WorkInfo): String? =
             info.tags.firstOrNull { it.startsWith(TAG_TARGET_PREFIX) }
                 ?.removePrefix(TAG_TARGET_PREFIX)
                 ?.takeIf { it.isNotEmpty() }
+
+        /** True for Viewer re-develops that produce a new photo (save-as-new). */
+        fun isNewPhoto(info: androidx.work.WorkInfo): Boolean =
+            info.tags.contains(TAG_NEW_PHOTO)
 
         /** Frame number encoded by [frameTag], or null for jobs enqueued without one. */
         fun frameOf(info: androidx.work.WorkInfo): Int? =
@@ -622,6 +628,10 @@ class DevelopWorker(context: Context, params: WorkerParameters) : CoroutineWorke
                 .addTag(frameTag(frame))
                 .apply {
                     if (isRedevelop) addTag(TAG_REDEVELOP)
+                    // New-photo re-develops still carry the source URI as their
+                    // progress key, so tag them explicitly; Roll shows a pending
+                    // tile for these instead of suppressing them like in-place jobs.
+                    if (isRedevelop && targetUri == null) addTag(TAG_NEW_PHOTO)
                     val trackedUri = progressUri?.takeIf { it.isNotBlank() } ?: targetUri
                     if (isRedevelop && !trackedUri.isNullOrBlank()) addTag(TAG_TARGET_PREFIX + trackedUri)
                 }

@@ -104,8 +104,13 @@ data class PendingJobUi(
     val running: Boolean,
     /** True for Viewer re-develop jobs (tile shows the re-develop glyph). */
     val isRedevelop: Boolean = false,
+    /** True for re-develops that create a NEW photo (save-as-new): the Roll shows
+     *  a pending tile here because the new image will land at the top when done. */
+    val isNewPhoto: Boolean = false,
     /** Non-null for in-place re-develop jobs: the photo already has a Roll tile,
-     *  so no extra pending tile is shown; the existing tile refreshes on finish. */
+     *  so no extra pending tile is shown; the existing tile refreshes on finish.
+     *  New-photo re-develops also carry the source URI (progress key) here, but
+     *  [isNewPhoto] keeps their pending tile visible. */
     val targetUri: String? = null,
 )
 
@@ -348,20 +353,48 @@ fun RollScreen(
                     if (pendingJobs.isNotEmpty()) {
                         // One tile per queued/running job (oldest first), each with its own
                         // progress: the running job shows real progress, queued jobs sit at 0.
-                        // In-place re-develop jobs target an existing photo tile (hidden here).
-                        val visiblePending = pendingJobs.filter { it.targetUri.isNullOrEmpty() }
+                        // In-place re-develop jobs target an existing photo tile (hidden here);
+                        // save-as-new re-develops get a tile so the user sees the new image coming.
+                        val visiblePending = pendingJobs.filter { it.targetUri.isNullOrEmpty() || it.isNewPhoto }
                         itemsIndexed(visiblePending, key = { _, job -> job.id }) { _, job ->
                             Box(
                                 modifier = Modifier.aspectRatio(0.75f)
                                     .clip(androidx.compose.foundation.shape.RoundedCornerShape(6.dp))
                                     .background(FilmTokens.SurfaceHigh)
-                                    .semantics { contentDescription = "Developing photo ${job.frame}" },
+                                    .semantics {
+                                        contentDescription = if (job.isNewPhoto) {
+                                            "Developing a new photo from this image. It will appear here when done."
+                                        } else {
+                                            "Developing photo ${job.frame}"
+                                        }
+                                    },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                CircularProgressIndicator(
-                                    progress = { job.progress.coerceIn(0f, 1f) },
-                                    modifier = Modifier.size(34.dp), color = accent, strokeWidth = 2.dp,
-                                )
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    CircularProgressIndicator(
+                                        progress = { job.progress.coerceIn(0f, 1f) },
+                                        modifier = Modifier.size(34.dp), color = accent, strokeWidth = 2.dp,
+                                    )
+                                    if (job.isNewPhoto) {
+                                        Text(
+                                            text = "New photo",
+                                            style = FilmTokens.CaptionStyle,
+                                            color = Color.White,
+                                            maxLines = 1, softWrap = false,
+                                            modifier = Modifier.padding(top = 8.dp),
+                                        )
+                                        Text(
+                                            text = "will appear when done",
+                                            style = FilmTokens.DataTextStyle.copy(fontSize = 10.sp),
+                                            color = Muted55,
+                                            maxLines = 1, softWrap = false,
+                                            modifier = Modifier.padding(top = 2.dp),
+                                        )
+                                    }
+                                }
                                 if (job.frame > 0) {
                                     Text(
                                         text = "${job.frame}",

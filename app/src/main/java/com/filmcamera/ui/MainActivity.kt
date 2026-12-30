@@ -352,6 +352,7 @@ class MainActivity : ComponentActivity() {
                         progress = info.progress.getFloat(DevelopWorker.KEY_PROGRESS, 0f).coerceIn(0f, 1f),
                         running = info.state == WorkInfo.State.RUNNING,
                         isRedevelop = info.tags.contains(DevelopWorker.TAG_REDEVELOP),
+                        isNewPhoto = DevelopWorker.isNewPhoto(info),
                         targetUri = DevelopWorker.targetOf(info),
                     )
                 }
