@@ -1005,6 +1005,8 @@ private fun RedevelopTweaks.toEngineParams(
     resolutionScale = previewScale,
 )
 
+private val RedevelopSheetPad = 8.dp
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun RedevelopSheet(
@@ -1509,7 +1511,7 @@ private fun RedevelopSheet(
                     }
                     // Minimal top-right controls only — no blocking title/caption pill.
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = RedevelopSheetPad, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.End,
                     ) {
@@ -1533,14 +1535,14 @@ private fun RedevelopSheet(
                     previewError?.let {
                         Text(
                             it, color = Color.White, style = FilmTokens.CaptionStyle, maxLines = 2,
-                            modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp)
+                            modifier = Modifier.align(Alignment.BottomCenter).padding(RedevelopSheetPad)
                                 .glass(RoundedCornerShape(12.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
                         )
                     }
                     androidx.compose.animation.AnimatedVisibility(
                         visible = isDeveloping || previewBusy,
                         enter = fadeIn(), exit = fadeOut(),
-                        modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp),
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(RedevelopSheetPad),
                     ) {
                         Row(
                             modifier = Modifier.glass(RoundedCornerShape(50)).padding(horizontal = 12.dp, vertical = 7.dp),
@@ -1556,8 +1558,9 @@ private fun RedevelopSheet(
                     }
                 }
                 // Pull indicator: top of the controls panel (below the preview, above
-                // the film picker). Full-width 24dp grab strip; swipe up grows the
-                // preview, swipe down shrinks it.
+                // the film picker). Full-width 24dp grab strip; the boundary tracks
+                // the finger: drag down lowers the panel (taller preview), drag up
+                // pulls the panel up (shorter preview, more room for controls).
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1566,7 +1569,7 @@ private fun RedevelopSheet(
                         .draggable(
                             orientation = Orientation.Vertical,
                             state = rememberDraggableState { delta ->
-                                previewHeightFraction = (previewHeightFraction - delta / sheetHeightPx)
+                                previewHeightFraction = (previewHeightFraction + delta / sheetHeightPx)
                                     .coerceIn(0.15f, 0.60f)
                             },
                             interactionSource = handleInteraction,
@@ -1574,7 +1577,7 @@ private fun RedevelopSheet(
                                 if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             },
                         )
-                        .semantics { contentDescription = "Resize preview. Swipe up to enlarge, down to shrink." },
+                        .semantics { contentDescription = "Resize preview. Drag down to lower the controls panel, drag up to pull it up." },
                     contentAlignment = Alignment.Center,
                 ) {
                     Box(
@@ -1588,14 +1591,14 @@ private fun RedevelopSheet(
                     Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         Text(
                             stringResource(R.string.redevelop_unavailable), color = Muted55, style = FilmTokens.CaptionStyle,
-                            modifier = Modifier.padding(horizontal = 20.dp), maxLines = 2,
+                            modifier = Modifier.padding(horizontal = RedevelopSheetPad), maxLines = 2,
                         )
                     }
                     Box(modifier = Modifier.padding(bottom = bottomSystemInset() + 12.dp))
                 } else {
                     // Film picker stays pinned so changing stock never loses your place.
                     BoxWithConstraints(modifier = Modifier.fillMaxWidth().height(54.dp)) {
-                        val sidePad = ((maxWidth - 220.dp) / 2).coerceAtLeast(16.dp)
+                        val sidePad = ((maxWidth - 220.dp) / 2).coerceAtLeast(RedevelopSheetPad)
                         HorizontalPager(
                             state = pagerState,
                             modifier = Modifier.fillMaxSize(),
@@ -1633,7 +1636,7 @@ private fun RedevelopSheet(
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                            .padding(horizontal = RedevelopSheetPad, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         for ((key, label) in categories) {
@@ -1653,9 +1656,9 @@ private fun RedevelopSheet(
                         }
                     }
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = RedevelopSheetPad, vertical = 4.dp)
                             .height(48.dp).clip(RoundedCornerShape(14.dp)).background(Color(0xFF2C2C2E))
-                            .padding(horizontal = 14.dp),
+                            .padding(horizontal = RedevelopSheetPad),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         BasicTextField(
@@ -1675,7 +1678,7 @@ private fun RedevelopSheet(
                                 "Clear", color = accent, style = FilmTokens.CaptionStyle,
                                 modifier = Modifier.height(48.dp).clickable { filterQuery = "" }
                                     .semantics { contentDescription = "Clear settings filter" }
-                                    .padding(start = 12.dp, top = 15.dp, bottom = 15.dp),
+                                    .padding(start = RedevelopSheetPad, top = 15.dp, bottom = 15.dp),
                             )
                         }
                     }
@@ -1686,7 +1689,7 @@ private fun RedevelopSheet(
                             .fillMaxWidth()
                             .weight(1f)
                             .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp),
+                            .padding(horizontal = RedevelopSheetPad),
                     ) {
                         Spacer(Modifier.height(8.dp))
 
@@ -1882,7 +1885,7 @@ private fun RedevelopSheet(
                                 Text(
                                     "Spektrafilm settings manifest unavailable in this build — reference defaults will be used.",
                                     color = Muted55, style = FilmTokens.CaptionStyle, maxLines = 2,
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                                    modifier = Modifier.padding(vertical = 6.dp),
                                 )
                             } else if (spektraSpecs.isNotEmpty()) {
                                 val query = filterQuery.trim().lowercase(Locale.US)
@@ -1958,7 +1961,7 @@ private fun RedevelopSheet(
                                 }
                                 if (query.isNotEmpty() && visibleSpecs.isEmpty()) {
                                     Text("No settings match “$filterQuery”.", color = Muted55, style = FilmTokens.BodyStyle,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 16.dp))
+                                        modifier = Modifier.padding(vertical = 16.dp))
                                 }
                             }
                         } else {
@@ -2114,7 +2117,7 @@ private fun RedevelopSheet(
                         }
                         if (digitalQuery.isNotEmpty() && !showFilmCard && !showPrintCard && !showOpticsCard && !showQuickCards) {
                             Text("No settings match “$filterQuery”.", color = Muted55, style = FilmTokens.BodyStyle,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 16.dp))
+                                modifier = Modifier.padding(vertical = 16.dp))
                         }
                         }  // legacy Film/Print/Optics cards (Digital mode)
 
@@ -2124,7 +2127,7 @@ private fun RedevelopSheet(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 20.dp, end = 20.dp, top = 10.dp)
+                            .padding(start = RedevelopSheetPad, end = RedevelopSheetPad, top = 10.dp)
                             .padding(bottom = bottomSystemInset() + 12.dp),
                     ) {
                         Box(
@@ -2156,7 +2159,7 @@ private fun RedevelopCategoryChip(label: String, selected: Boolean, accent: Colo
             .background(if (selected) accent else Color(0xFF2C2C2E))
             .clickable(onClick = onClick)
             .semantics { contentDescription = "$label settings category" }
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = RedevelopSheetPad),
         contentAlignment = Alignment.Center,
     ) {
         Text(label, color = if (selected) Color.Black else Color.White, style = FilmTokens.BodyStyle, maxLines = 1, softWrap = false)
@@ -2194,7 +2197,7 @@ private fun RedevelopCard(
                 .fillMaxWidth()
                 .clickable(interactionSource = interaction, indication = null, onClick = onToggle)
                 .semantics { contentDescription = "$title, $summary" }
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = RedevelopSheetPad, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
@@ -2234,7 +2237,7 @@ private fun RedevelopCard(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                    .padding(start = RedevelopSheetPad, end = RedevelopSheetPad, bottom = 12.dp),
             ) {
                 content()
             }
@@ -2284,6 +2287,21 @@ private fun RedevelopToggleRow(label: String, checked: Boolean, accent: Color, d
             reduceMotion = rememberReduceMotionFromSettings(),
             description = description, onChange = onChange,
         )
+    }
+}
+
+/** 44dp tap target for the − / + stepper glyphs flanking a slider. */
+@Composable
+private fun RedevelopStepGlyph(symbol: String, description: String, accent: Color, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(width = 40.dp, height = 44.dp)
+            .clip(RoundedCornerShape(50))
+            .semantics { contentDescription = description }
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(symbol, style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false)
     }
 }
 
@@ -2722,6 +2740,7 @@ private fun SpektraNumericControl(
         )
     }
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        RedevelopStepGlyph("−", "Decrease $label", accent) { onChange(m.format(m.cur - m.step)) }
         Box(modifier = Modifier.weight(1f)) {
             RedevelopRangeSlider(
                 value = m.cur.toFloat().coerceIn(m.low.toFloat(), m.high.toFloat()),
@@ -2734,20 +2753,7 @@ private fun SpektraNumericControl(
                 description = label,
             )
         }
-        Text(
-            "−", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
-            modifier = Modifier
-                .clickable { onChange(m.format(m.cur - m.step)) }
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-                .semantics { contentDescription = "Decrease $label" },
-        )
-        Text(
-            "+", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
-            modifier = Modifier
-                .clickable { onChange(m.format(m.cur + m.step)) }
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-                .semantics { contentDescription = "Increase $label" },
-        )
+        RedevelopStepGlyph("+", "Increase $label", accent) { onChange(m.format(m.cur + m.step)) }
     }
     if (isComponent) Spacer(Modifier.height(2.dp))
 }
@@ -2796,7 +2802,7 @@ private fun SpektraPillDropdown(
                 .background(Color(0xFF2C2C2E))
                 .border(1.dp, Color(0xFF3A3A3C), RoundedCornerShape(50))
                 .clickable { open = true }
-                .padding(start = 16.dp, end = 12.dp)
+                .padding(start = RedevelopSheetPad, end = RedevelopSheetPad)
                 .semantics { contentDescription = "$label: ${display(selectedValue)}" },
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -2878,7 +2884,7 @@ private fun SpektraPillHeader(
             .background(Color(0xFF2C2C2E))
             .border(1.dp, Color(0xFF3A3A3C), RoundedCornerShape(50))
             .clickable(onClick = onClick)
-            .padding(start = 16.dp, end = 12.dp)
+            .padding(start = RedevelopSheetPad, end = RedevelopSheetPad)
             .semantics { contentDescription = "$label: $valueText" },
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -2923,7 +2929,7 @@ private fun SpektraPillToggle(
             .background(Color(0xFF2C2C2E))
             .border(1.dp, Color(0xFF3A3A3C), RoundedCornerShape(50))
             .clickable { onChange(!checked) }
-            .padding(start = 16.dp, end = 6.dp),
+            .padding(start = RedevelopSheetPad, end = RedevelopSheetPad),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -2961,7 +2967,7 @@ private fun SpektraStaticPill(
             .clip(RoundedCornerShape(50))
             .background(Color(0xFF2C2C2E))
             .border(1.dp, Color(0xFF3A3A3C), RoundedCornerShape(50))
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = RedevelopSheetPad),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -3009,6 +3015,7 @@ private fun SpektraDevNumericPill(
     if (open) {
         Column(modifier = Modifier.fillMaxWidth().padding(top = 1.dp, bottom = 4.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                RedevelopStepGlyph("−", "Decrease ${spec.label}", accent) { onChange(m.format(m.cur - m.step)) }
                 Box(modifier = Modifier.weight(1f)) {
                     RedevelopRangeSlider(
                         value = m.cur.toFloat().coerceIn(m.low.toFloat(), m.high.toFloat()),
@@ -3021,20 +3028,7 @@ private fun SpektraDevNumericPill(
                         description = spec.label,
                     )
                 }
-                Text(
-                    "−", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
-                    modifier = Modifier
-                        .clickable { onChange(m.format(m.cur - m.step)) }
-                        .padding(horizontal = 10.dp, vertical = 8.dp)
-                        .semantics { contentDescription = "Decrease ${spec.label}" },
-                )
-                Text(
-                    "+", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
-                    modifier = Modifier
-                        .clickable { onChange(m.format(m.cur + m.step)) }
-                        .padding(horizontal = 10.dp, vertical = 8.dp)
-                        .semantics { contentDescription = "Increase ${spec.label}" },
-                )
+                RedevelopStepGlyph("+", "Increase ${spec.label}", accent) { onChange(m.format(m.cur + m.step)) }
             }
             if (changed && defaultText != null) {
                 Text(
@@ -3045,7 +3039,7 @@ private fun SpektraDevNumericPill(
                     softWrap = false,
                     modifier = Modifier
                         .clickable { onChange(defaultText) }
-                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                        .padding(vertical = 4.dp)
                         .semantics { contentDescription = "Reset ${spec.label} to default" },
                 )
             }
@@ -3076,7 +3070,7 @@ private fun SpektraDevVectorPill(
         onClick = { expanded = !expanded },
     )
     if (open) {
-        Column(modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 2.dp, top = 1.dp, bottom = 6.dp)) {
+        Column(modifier = Modifier.fillMaxWidth().padding(top = 1.dp, bottom = 6.dp)) {
             for (i in parts.indices) {
                 val label = labels.getOrElse(i) { "Component ${i + 1}" }
                 SpektraCompactComponentEditor(
@@ -3113,39 +3107,43 @@ private fun SpektraCompactComponentEditor(
 ) {
     val m = SpektraNumericModel(valueText, defaultText, min, max, step, isInt)
     val changed = defaultText != null && valueText != defaultText
-    Row(
-        modifier = Modifier.fillMaxWidth().height(38.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            label,
-            style = FilmTokens.CaptionStyle,
-            color = Muted55,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        Text(
-            m.format(m.cur) + if (changed) " *" else "",
-            style = FilmTokens.DataTextStyle,
-            color = if (changed) accent else Color.White,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(horizontal = 4.dp),
-        )
-        Text(
-            "−", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
-            modifier = Modifier
-                .clickable { onChange(m.format(m.cur - m.step)) }
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-                .semantics { contentDescription = "Decrease $label" },
-        )
-        Text(
-            "+", style = FilmTokens.BodyStyle, color = accent, maxLines = 1, softWrap = false,
-            modifier = Modifier
-                .clickable { onChange(m.format(m.cur + m.step)) }
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-                .semantics { contentDescription = "Increase $label" },
-        )
+    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        Row(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                label,
+                style = FilmTokens.CaptionStyle,
+                color = Muted55,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).alignByBaseline(),
+            )
+            Text(
+                m.format(m.cur) + if (changed) " *" else "",
+                style = FilmTokens.DataTextStyle,
+                color = if (changed) accent else Color.White,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier
+                    .alignByBaseline()
+                    .clickable(enabled = changed) { defaultText?.let(onChange) }
+                    .semantics { contentDescription = "Reset $label to default" },
+            )
+        }
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            RedevelopStepGlyph("−", "Decrease $label", accent) { onChange(m.format(m.cur - m.step)) }
+            Box(modifier = Modifier.weight(1f)) {
+                RedevelopRangeSlider(
+                    value = m.cur.toFloat().coerceIn(m.low.toFloat(), m.high.toFloat()),
+                    min = m.low.toFloat(),
+                    max = m.high.toFloat(),
+                    totalSteps = if (m.intervals in 1..240) m.intervals else 0,
+                    onValue = { onChange(m.format(it.toDouble())) },
+                    accent = accent,
+                    hapticsOn = Prefs.haptics,
+                    description = label,
+                )
+            }
+            RedevelopStepGlyph("+", "Increase $label", accent) { onChange(m.format(m.cur + m.step)) }
+        }
     }
 }
