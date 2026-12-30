@@ -1,3 +1,4 @@
+import com.filmcamera.domain.AppVersion
 import com.filmcamera.domain.CameraUiState
 import com.filmcamera.domain.DevelopJob
 import com.filmcamera.domain.DevelopJobState
@@ -320,6 +321,35 @@ fun main() {
         val out = JpegIcc.inject(fakeJpeg, asset)
         val embedded = out.copyOfRange(insertAt + 18, insertAt + 18 + asset.size)
         headerOk && embedded.contentEquals(asset)
+    })
+
+    // --- Update checker version ordering ---
+    check("AppVersion parses tags, leading zeros and short forms", run {
+        val tag = AppVersion.parse("v1.3.03-beta.5")
+        val short = AppVersion.parse("1.3+build7")
+        tag == AppVersion(1, 3, 3, listOf("beta", "5")) &&
+            short == AppVersion(1, 3, 0) &&
+            AppVersion.parse("1") == AppVersion(1, 0, 0)
+    })
+    check("AppVersion orders release above prerelease of same core", run {
+        val beta = AppVersion.parse("1.3.50-beta.6")!!
+        val stable = AppVersion.parse("1.3.50")!!
+        beta < stable && stable > beta && beta.isPrerelease && !stable.isPrerelease
+    })
+    check("AppVersion compares prerelease identifiers numerically", run {
+        val b5 = AppVersion.parse("1.3.50-beta.5")!!
+        val b6 = AppVersion.parse("1.3.50-beta.6")!!
+        val b10 = AppVersion.parse("1.3.50-beta.10")!!
+        val alpha = AppVersion.parse("1.3.50-alpha.99")!!
+        alpha < b5 && b5 < b6 && b6 < b10
+    })
+    check("AppVersion detects newer stable over old beta", run {
+        val oldBeta = AppVersion.parse("1.3.03-beta.5")!!
+        val target = AppVersion.parse("1.3.50")!!
+        target > oldBeta && AppVersion.parse("1.3.02")!! < oldBeta
+    })
+    check("AppVersion rejects malformed versions", listOf("", "v", "1.x.0", "1.2.3-", "1.2.3-beta..1", "1.2.3.4").all {
+        AppVersion.parse(it) == null
     })
 
     println(if (failures == 0) "\nALL PASS" else "\n$failures FAILURES")

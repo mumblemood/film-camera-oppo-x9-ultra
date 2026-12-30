@@ -1026,6 +1026,10 @@ private fun RedevelopSheet(
     val developDesc = stringResource(R.string.develop)
     val evResetDesc = stringResource(R.string.redevelop_ev_reset)
     val reduceMotion = rememberReduceMotionFromSettings()
+    // One-slot look clipboard shared by every Develop sheet (persisted in Prefs).
+    var clipboard by remember { mutableStateOf(Prefs.copiedLook(context)) }
+    var showResetConfirm by remember { mutableStateOf(false) }
+    val packDefaultsCache = remember { HashMap<String, Map<String, String>>() }
     // Live preview zone: decodes the currently developed JPEG (sampled) and
     // reloads it whenever an in-place re-develop lands (refreshKey bump), so
     // with Auto preview on a slider change is visible at the top in seconds.
@@ -1056,6 +1060,11 @@ private fun RedevelopSheet(
     // Last applied re-develop settings for this photo: re-opening the sheet shows the
     // exact film/EV/sliders that produced the image on screen instead of defaults.
     val saved = remember(photoKey) { Prefs.redevelopState(context, photoKey) }
+    // Source look for the sheet's current values. Starts as the photo's saved
+    // state; Paste look temporarily points it at the clipboard state, Reset all
+    // clears it so the sheet behaves like a fresh stock sheet again.
+    var lookSource by remember(photoKey) { mutableStateOf(saved) }
+    var stateRevision by remember(photoKey) { mutableIntStateOf(0) }
     var selected by remember(photoKey, initialFilm) {
         mutableStateOf(
             Film.entries.firstOrNull { it.profileId == saved?.filmProfileId }
@@ -1066,7 +1075,7 @@ private fun RedevelopSheet(
     // Dual-engine (beta.61): effective mode = current Prefs at sheet open.
     // Saved-mode mismatch -> banner + engine-specific sliders reset to
     // defaultsFor(film, mode); shared sliders import from saved state.
-    val savedMode = saved?.let { runCatching { EngineMode.valueOf(it.engineMode) }.getOrDefault(EngineMode.SPEKTRAFILM) }
+    val savedMode = lookSource?.let { runCatching { EngineMode.valueOf(it.engineMode) }.getOrDefault(EngineMode.SPEKTRAFILM) }
         ?: EngineMode.SPEKTRAFILM
     // beta.83: engine mode choosable in-sheet (cross-mode re-develop from the
     // same DNG; both engines develop from RAW). Initial = photo's saved mode,
@@ -1074,7 +1083,7 @@ private fun RedevelopSheet(
     var effectiveMode by remember(photoKey) {
         mutableStateOf(if (saved != null) savedMode else initialEngineMode)
     }
-    val modeMismatch = saved != null && savedMode != effectiveMode
+    val modeMismatch = lookSource != null && savedMode != effectiveMode
     val simDefsInit = DigitalSimDefaults.forFilm(selected)
     fun <T> engPick(savedVal: T?, def: T): T = if (saved != null && !modeMismatch) savedVal ?: def else def
     // Cards open independently so expanding one never collapses another above
@@ -1164,8 +1173,8 @@ private fun RedevelopSheet(
     // per-photo state) resets the film-profile sliders to that stock's
     // researched defaults, so the sheet always starts from the recommended
     // values for the selected film.
-    LaunchedEffect(selected.profileId, effectiveMode) {
-        if (saved == null) {
+    LaunchedEffect(selected.profileId, effectiveMode, stateRevision) {
+        if (lookSource == null) {
             if (effectiveMode == EngineMode.DIGITAL_SIM) {
                 val d = DigitalSimDefaults.forFilm(selected)
                 // Mode-aware default (post-beta.83 local): Digital = 1.0, or 0
@@ -1212,25 +1221,24 @@ private fun RedevelopSheet(
     // translation for pre-parity saved states, otherwise pure defaults).
     // Switching film/paper resets to that pack's reference defaults, mirroring
     // the reference GUI's apply_profile_defaults.
-    LaunchedEffect(selected.profileId, paperIndex, effectiveMode) {
+    LaunchedEffect(selected.profileId, paperIndex, effectiveMode, stateRevision) {
         if (effectiveMode == EngineMode.SPEKTRAFILM) {
             val paperPid = selected.paperOptions().getOrNull(paperIndex)
                 ?: selected.paperProfileId ?: ""
-            val packId = if (paperPid.isBlank() || paperPid == selected.paperProfileId) selected.profileId
-                else "${selected.profileId}__$paperPid"
-            val defs = runCatching {
-                context.assets.open("packs/$packId/defaults.kv").bufferedReader().use { it.readText() }
-            }.map { SpektraDevelop.parseKv(it) }.getOrDefault(emptyMap())
+            val defs = loadSpektraPackDefaults(context, selected, paperPid, packDefaultsCache)
             spektraDefaults = defs
             val base = LinkedHashMap(defs)
-            val sameSaved = saved != null && saved.filmProfileId == selected.profileId &&
-                (saved.paperProfileId.isBlank() || saved.paperProfileId == paperPid)
-            if (sameSaved && saved!!.spektraOverrides.isNotBlank()) {
-                base.putAll(SpektraDevelop.parseKv(saved.spektraOverrides))
-            } else if (sameSaved) {
-                applyLegacySavedToSpektra(base, saved!!)
+            val src = lookSource
+            val sameSaved = src != null && src.filmProfileId == selected.profileId &&
+                (src.paperProfileId.isBlank() || src.paperProfileId == paperPid)
+            if (src != null && sameSaved) {
+                if (src.spektraOverrides.isNotBlank()) {
+                    base.putAll(SpektraDevelop.parseKv(src.spektraOverrides))
+                } else {
+                    applyLegacySavedToSpektra(base, src)
+                }
             }
-            if (base.isNotEmpty() && !(sameSaved && saved!!.spektraOverrides.isNotBlank())) {
+            if (base.isNotEmpty() && !(src != null && sameSaved && src.spektraOverrides.isNotBlank())) {
                 // Keep the quick gamut segmented (Prefs/saved) in sync when no
                 // explicit parity output-space override was restored.
                 base["io.output_color_space"] = if (gamutIndex == 1) "Display P3" else "sRGB"
@@ -1238,8 +1246,8 @@ private fun RedevelopSheet(
             // App UX default: Auto preview ON so slider changes are visible in
             // the sheet's preview zone. The reference default is OFF; an
             // explicitly saved OFF (stored in the overrides diff) is respected.
-            val savedExplicitAutoPreview = sameSaved && saved!!.spektraOverrides.isNotBlank() &&
-                SpektraDevelop.parseKv(saved.spektraOverrides).containsKey("workflow.auto_preview")
+            val savedExplicitAutoPreview = src != null && sameSaved && src.spektraOverrides.isNotBlank() &&
+                SpektraDevelop.parseKv(src.spektraOverrides).containsKey("workflow.auto_preview")
             if (!savedExplicitAutoPreview) base["workflow.auto_preview"] = "1"
             spektraValues.clear()
             spektraValues.putAll(base)
@@ -1350,6 +1358,185 @@ private fun RedevelopSheet(
         val rotationCw = if (rotationIndex == 0) -1 else (rotationIndex - 1) * 90
         onDevelop(selected, ev, gamutIndex, rotationCw, currentTweaks())
     }
+
+    // Shared look snapshot/apply helpers: Copy look, Paste look, Reset all and
+    // Develop all read the same state representation (Prefs.RedevelopState).
+    fun snapshotState(): Prefs.RedevelopState {
+        val tw = currentTweaks()
+        return Prefs.RedevelopState(
+            filmProfileId = selected.profileId,
+            ev = ev,
+            gamut = gamutIndex.coerceIn(0, 1),
+            rotationIndex = rotationIndex.coerceIn(0, 4),
+            paperProfileId = tw.paperProfileId,
+            halationScale = tw.halationScale,
+            grainScale = tw.grainScale,
+            bloomScale = tw.bloomScale,
+            caScale = tw.caScale,
+            printExposureCompensationEv = tw.printExposureCompensationEv,
+            autoPrintExposure = tw.autoPrintExposure,
+            scatterScale = tw.scatterScale,
+            halationSize = tw.halationSize,
+            boostScale = tw.boostScale,
+            grainSize = tw.grainSize,
+            dirAmount = tw.dirAmount,
+            dirSpread = tw.dirSpread,
+            unsharpScale = tw.unsharpScale,
+            bwCorrection = tw.bwCorrection,
+            printGamma = tw.printGamma,
+            printGammaR = tw.printGammaR,
+            printGammaG = tw.printGammaG,
+            printGammaB = tw.printGammaB,
+            lensBlurUm = tw.lensBlurUm,
+            scannerBlurUm = tw.scannerBlurUm,
+            viewGlare = tw.viewGlare,
+            preflashExposure = tw.preflashExposure,
+            preflashM = tw.preflashM,
+            preflashY = tw.preflashY,
+            filtrationM = tw.filtrationM,
+            filtrationY = tw.filtrationY,
+            diffusionStrength = tw.diffusionStrength,
+            diffusionFamily = tw.diffusionFamily,
+            diffusionSize = tw.diffusionSize,
+            diffusionWarmth = tw.diffusionWarmth,
+            starFilterType = tw.starFilterType,
+            engineMode = tw.engineMode.name,
+            drMode = tw.drMode,
+            claritySteps = tw.claritySteps,
+            spektraOverrides = tw.spektraOverrides,
+        )
+    }
+
+    // Applies a look (or stock defaults for the current film/engine when null)
+    // to every sheet control. Paste keeps the target photo's rotation.
+    fun applyState(src: Prefs.RedevelopState?, keepRotation: Boolean) {
+        val film = if (src != null) {
+            Film.entries.firstOrNull { it.profileId == src.filmProfileId } ?: return
+        } else selected
+        val mode = if (src != null) {
+            runCatching { EngineMode.valueOf(src.engineMode) }.getOrDefault(EngineMode.SPEKTRAFILM)
+        } else effectiveMode
+        val s = src ?: stockRedevelopState(film, mode, Prefs.gamut, Prefs.drMode)
+        val keepRotationIndex = rotationIndex
+        selected = film
+        effectiveMode = mode
+        paperIndex = if (mode == EngineMode.SPEKTRAFILM) {
+            val opts = film.paperOptions()
+            if (s.paperProfileId.isBlank()) 0
+            else opts.indexOf(s.paperProfileId).takeIf { it >= 0 } ?: 0
+        } else 0
+        ev = s.ev
+        gamutIndex = s.gamut.coerceIn(0, 1)
+        drMode = s.drMode
+        claritySteps = s.claritySteps
+        rotationIndex = if (keepRotation) keepRotationIndex else s.rotationIndex.coerceIn(0, 4)
+        halationScale = s.halationScale
+        grainScale = s.grainScale
+        bloomScale = s.bloomScale
+        caScale = s.caScale
+        printExpEv = s.printExposureCompensationEv
+        autoPrint = s.autoPrintExposure
+        scatterScale = s.scatterScale
+        halationSize = s.halationSize
+        boostScale = s.boostScale
+        grainSize = s.grainSize
+        dirAmount = s.dirAmount
+        dirSpread = s.dirSpread
+        unsharpScale = s.unsharpScale
+        bwCorrection = s.bwCorrection
+        printGamma = s.printGamma
+        printGammaR = s.printGammaR
+        printGammaG = s.printGammaG
+        printGammaB = s.printGammaB
+        lensBlurUm = s.lensBlurUm
+        scannerBlurUm = s.scannerBlurUm
+        viewGlare = s.viewGlare
+        preflashExposure = s.preflashExposure
+        preflashM = s.preflashM
+        preflashY = s.preflashY
+        filtrationM = s.filtrationM
+        filtrationY = s.filtrationY
+        diffusionStrength = s.diffusionStrength
+        diffusionFamily = s.diffusionFamily
+        diffusionSize = s.diffusionSize
+        diffusionWarmth = s.diffusionWarmth
+        starFilterType = s.starFilterType
+        // lookSource drives the pack/overrides loader; null = stock sheet.
+        lookSource = src
+        stateRevision++
+        autoPreviewRev++
+    }
+
+    fun isStockState(): Boolean {
+        val cur = snapshotState()
+        val stock = stockRedevelopState(selected, effectiveMode, Prefs.gamut, Prefs.drMode)
+        if (cur.copy(spektraOverrides = "") != stock.copy(spektraOverrides = "")) return false
+        if (effectiveMode == EngineMode.SPEKTRAFILM) {
+            val defs = loadSpektraPackDefaults(context, selected, stock.paperProfileId, packDefaultsCache)
+            val expected = LinkedHashMap(defs)
+            if (expected.isNotEmpty()) expected["io.output_color_space"] = if (stock.gamut == 1) "Display P3" else "sRGB"
+            expected["workflow.auto_preview"] = "1"
+            if (spektraValues.toMap() != expected) return false
+        }
+        return true
+    }
+
+    val copyLookAction: () -> Unit = {
+        val look = snapshotState().copy(rotationIndex = 0)
+        Prefs.saveCopiedLook(context, look)
+        clipboard = look
+        if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        Toast.makeText(
+            context,
+            context.getString(R.string.look_copied, selected.displayLabel(effectiveMode == EngineMode.DIGITAL_SIM)),
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    val pasteLookAction: () -> Unit = {
+        val look = clipboard
+        if (look != null) {
+            val film = Film.entries.firstOrNull { it.profileId == look.filmProfileId }
+            val mode = runCatching { EngineMode.valueOf(look.engineMode) }.getOrDefault(EngineMode.SPEKTRAFILM)
+            var valid = film != null && film in Film.visibleFilms(mode == EngineMode.DIGITAL_SIM)
+            if (valid && film != null) {
+                valid = if (mode == EngineMode.DIGITAL_SIM) {
+                    runCatching {
+                        context.assets.open("packs_sim/${film.profileId}/pack.sha256")
+                            .use { it.readBytes().isNotEmpty() }
+                    }.getOrDefault(false)
+                } else {
+                    val opts = film.paperOptions()
+                    val paperOk = look.paperProfileId.isBlank() || look.paperProfileId in opts
+                    val paperPid = look.paperProfileId.takeIf { it.isNotBlank() }
+                        ?: opts.firstOrNull() ?: film.paperProfileId ?: ""
+                    val packId = if (paperPid.isBlank() || paperPid == film.paperProfileId) film.profileId
+                        else "${film.profileId}__$paperPid"
+                    paperOk && runCatching {
+                        context.assets.open("packs/$packId/defaults.kv").use { it.readBytes().isNotEmpty() }
+                    }.getOrDefault(false)
+                }
+            }
+            if (!valid || film == null) {
+                Toast.makeText(context, R.string.look_paste_unavailable, Toast.LENGTH_SHORT).show()
+            } else {
+                applyState(look, keepRotation = true)
+                if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.look_pasted, film.displayLabel(mode == EngineMode.DIGITAL_SIM)),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    val resetAllAction: () -> Unit = {
+        applyState(null, keepRotation = false)
+        if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        Toast.makeText(context, R.string.look_reset_done, Toast.LENGTH_SHORT).show()
+    }
+    val canResetAll = !isStockState()
 
     val previewEngine = remember(context) { NativeFilmEngine(context.applicationContext) }
     val previewMutex = remember { Mutex() }
@@ -1636,6 +1823,32 @@ private fun RedevelopSheet(
                                     maxLines = 1, softWrap = false)
                             }
                         }
+                    }
+                    // Look clipboard actions: slim pill row directly under the film picker.
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(horizontal = RedevelopSheetPad, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RedevelopLookPill(
+                            label = stringResource(R.string.look_copy),
+                            enabled = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = copyLookAction,
+                        )
+                        RedevelopLookPill(
+                            label = stringResource(R.string.look_paste),
+                            enabled = clipboard != null,
+                            modifier = Modifier.weight(1f),
+                            onClick = pasteLookAction,
+                        )
+                        RedevelopLookPill(
+                            label = stringResource(R.string.look_reset_all),
+                            enabled = canResetAll,
+                            modifier = Modifier.weight(1f),
+                            onClick = { if (canResetAll) showResetConfirm = true },
+                        )
                     }
                     val categories = if (effectiveMode == EngineMode.SPEKTRAFILM) listOf(
                         "quick" to "Quick", "capture" to "Camera & Film", "print" to "Print",
@@ -2190,6 +2403,87 @@ private fun RedevelopSheet(
                 }
             }
         }
+
+        if (showResetConfirm) {
+            Box(
+                modifier = Modifier.matchParentSize()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable { showResetConfirm = false },
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .padding(horizontal = 40.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color(0xFF1C1C1E))
+                        .clickable(
+                            indication = null,
+                            interactionSource = remember { MutableInteractionSource() },
+                        ) {}
+                        .padding(20.dp),
+                ) {
+                    Text(
+                        stringResource(R.string.look_reset_confirm_title),
+                        color = Color.White, style = FilmTokens.BodyStyle, maxLines = 1,
+                    )
+                    Text(
+                        stringResource(
+                            R.string.look_reset_confirm_message,
+                            selected.displayLabel(effectiveMode == EngineMode.DIGITAL_SIM),
+                        ),
+                        color = Muted55, style = FilmTokens.CaptionStyle,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            stringResource(R.string.cancel), color = accent,
+                            modifier = Modifier.clickable { showResetConfirm = false }.padding(12.dp),
+                            maxLines = 1, softWrap = false,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            stringResource(R.string.reset), color = accent,
+                            modifier = Modifier.clickable {
+                                showResetConfirm = false
+                                resetAllAction()
+                            }.padding(12.dp),
+                            maxLines = 1, softWrap = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RedevelopLookPill(
+    label: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFF2C2C2E))
+            .clickable(enabled = enabled, onClick = onClick)
+            .semantics { contentDescription = label }
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = if (enabled) Color.White else Muted55.copy(alpha = 0.45f),
+            style = FilmTokens.CaptionStyle,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 
@@ -2532,6 +2826,62 @@ private fun loadSpektraManifestSpecs(context: android.content.Context): List<Spe
         }
     }
 }.getOrDefault(emptyList())
+
+/** Load (and cache) a pack's reference defaults.kv; empty when the pack is absent. */
+private fun loadSpektraPackDefaults(
+    context: android.content.Context,
+    film: Film,
+    paperPid: String,
+    cache: MutableMap<String, Map<String, String>>,
+): Map<String, String> {
+    val packId = if (paperPid.isBlank() || paperPid == film.paperProfileId) film.profileId
+        else "${film.profileId}__$paperPid"
+    return cache.getOrPut(packId) {
+        runCatching {
+            context.assets.open("packs/$packId/defaults.kv").bufferedReader().use { it.readText() }
+        }.map { SpektraDevelop.parseKv(it) }.getOrDefault(emptyMap())
+    }
+}
+
+/** Stock defaults for a film in the given engine mode (Reset all / sheet compare). */
+private fun stockRedevelopState(
+    film: Film,
+    mode: EngineMode,
+    gamut: Int,
+    drMode: Int,
+): Prefs.RedevelopState {
+    val base = Prefs.RedevelopState(
+        filmProfileId = film.profileId,
+        gamut = gamut.coerceIn(0, 1),
+        rotationIndex = 0,
+        paperProfileId = film.paperOptions().firstOrNull() ?: film.paperProfileId ?: "",
+        starFilterType = STAR_FILTER_OFF,
+        engineMode = mode.name,
+        drMode = drMode,
+    )
+    return if (mode == EngineMode.DIGITAL_SIM) {
+        val d = DigitalSimDefaults.forFilm(film)
+        base.copy(
+            halationScale = film.digitalHalationScaleEff,
+            grainScale = d.grainScale,
+            grainSize = d.grainSize,
+            autoPrintExposure = false,
+            scannerBlurUm = 0f,
+            viewGlare = 0f,
+        )
+    } else {
+        base.copy(
+            halationScale = film.halationScaleDefault,
+            grainScale = film.grainScaleDefault,
+            grainSize = film.grainSizeDefault,
+            scatterScale = film.scatterScaleDefault,
+            printGamma = film.printGammaDefault,
+            printGammaR = film.printGammaRDefault,
+            printGammaG = film.printGammaGDefault,
+            printGammaB = film.printGammaBDefault,
+        )
+    }
+}
 
 /** Translate a pre-parity saved sheet state into reference parameter values. */
 private fun applyLegacySavedToSpektra(values: MutableMap<String, String>, s: Prefs.RedevelopState) {

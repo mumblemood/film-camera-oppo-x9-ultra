@@ -2,6 +2,7 @@ package com.filmcamera.ui.settings
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
@@ -29,7 +30,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +49,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.filmcamera.R
 import com.filmcamera.data.Prefs
+import com.filmcamera.data.UpdateChecker
+import com.filmcamera.data.UpdateInfo
 import com.filmcamera.domain.GridType
 import com.filmcamera.engine.EngineMode
 import com.filmcamera.engine.displayLabel
@@ -84,11 +89,43 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
     var grid by remember { mutableStateOf(Prefs.grid) }
     var showLicenses by remember { mutableStateOf(false) }
     var showGridPicker by remember { mutableStateOf(false) }
+    var updateChecking by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    val updateScope = rememberCoroutineScope()
     val version = remember {
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
     }
     val displayFont = FilmTokens.displayFont()
     fun tick() { if (Prefs.haptics) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+    fun checkForUpdates() {
+        if (updateChecking) return
+        tick()
+        updateChecking = true
+        updateScope.launch {
+            val result = withContext(Dispatchers.IO) { UpdateChecker.checkForUpdate(version) }
+            updateChecking = false
+            result.fold(
+                onSuccess = { info ->
+                    if (info != null) {
+                        updateInfo = info
+                    } else {
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.update_up_to_date, version),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                },
+                onFailure = { e ->
+                    Toast.makeText(
+                        context,
+                        e.message?.takeIf { it.isNotBlank() } ?: context.getString(R.string.update_check_failed),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                },
+            )
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -199,17 +236,11 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
                 IosSeparator()
                 IosValueRow("Developed by", "ngocthanhgl")
                 IosSeparator()
-                IosChevronRow("Check for updates", value = null) {
-                    runCatching {
-                        context.startActivity(
-                            Intent(
-                                Intent.ACTION_VIEW,
-                                // Latest stable only: GitHub /releases/latest skips pre-releases,
-                                // so beta builds stay hidden from normal users.
-                                Uri.parse("https://github.com/ngocthanhgl/film-camera/releases/latest"),
-                            )
-                        )
-                    }
+                IosChevronRow(
+                    label = stringResource(R.string.check_for_updates),
+                    value = if (updateChecking) stringResource(R.string.update_checking) else null,
+                ) {
+                    if (!updateChecking) checkForUpdates()
                 }
                 IosSeparator()
                 IosChevronRow(stringResource(R.string.open_source_licenses), value = null) { showLicenses = !showLicenses }
@@ -227,7 +258,76 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
         }
     }
 
+    androidx.activity.compose.BackHandler(enabled = updateInfo != null) { updateInfo = null }
     androidx.activity.compose.BackHandler(enabled = showGridPicker) { showGridPicker = false }
+
+    updateInfo?.let { info ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .clickable { updateInfo = null },
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = 40.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color(0xFF1C1C1E))
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() },
+                    ) {}
+                    .padding(20.dp),
+            ) {
+                Text(
+                    stringResource(R.string.update_available_title),
+                    color = Color.White,
+                    style = FilmTokens.BodyStyle,
+                    maxLines = 1,
+                )
+                Text(
+                    stringResource(R.string.update_available_message, info.tagName.removePrefix("v")),
+                    color = Muted55,
+                    style = FilmTokens.CaptionStyle,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        stringResource(R.string.later),
+                        color = accent,
+                        modifier = Modifier.clickable { updateInfo = null }.padding(12.dp),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    Text(
+                        stringResource(R.string.view_release),
+                        color = accent,
+                        modifier = Modifier
+                            .clickable {
+                                updateInfo = null
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl)))
+                                }.onFailure {
+                                    Toast.makeText(
+                                        context,
+                                        R.string.update_open_failed,
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            }
+                            .padding(start = 8.dp, top = 12.dp, bottom = 12.dp, end = 12.dp),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+    }
 
     if (showGridPicker) {
         Box(
