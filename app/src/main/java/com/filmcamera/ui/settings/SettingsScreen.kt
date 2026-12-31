@@ -288,7 +288,7 @@ fun SettingsScreen(onBack: () -> Unit, onGridChanged: (GridType) -> Unit = {}) {
                     maxLines = 1,
                 )
                 Text(
-                    stringResource(R.string.update_available_message, "X9 (build ${info.build})"),
+                    stringResource(R.string.update_available_message, "X9 (${info.build.label})"),
                     color = Muted55,
                     style = FilmTokens.CaptionStyle,
                     modifier = Modifier.padding(top = 8.dp),

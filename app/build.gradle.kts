@@ -114,11 +114,23 @@ dependencies {
 // Oppo Find X9 Ultra fork: own package id so it installs next to the original Film Camera
 // app instead of replacing it (and needs no uninstall when the signing keys differ).
 // Kept in its own block at the end of the file so daily upstream merges don't conflict.
-// The launcher name is overridden in src/debug and src/release res ("Film Camera X9").
+// The launcher name is overridden in src/debug and src/release res.
 android {
     defaultConfig {
         applicationIdSuffix = ".x9ultra"
         // CI build number, compared with the "debug-<n>" releases by the in-app update check.
         System.getenv("X9_BUILD")?.takeIf { it.isNotBlank() }?.let { versionNameSuffix = "+$it" }
+        // Signed fork release (release-x9.yml): "<upstream version>.<n>", tagged "x9-<that>".
+        System.getenv("X9_RELEASE")?.takeIf { it.isNotBlank() }?.let {
+            val n = it.toInt()
+            require(n in 1..99) { "X9_RELEASE must be 1..99, was $n" }
+            versionNameSuffix = ".$n"
+            versionCode = versionCode!! * 100 + n
+        }
+    }
+    buildTypes {
+        // Test builds are signed with the public debug key and so cannot update the released
+        // app; a package id of their own lets both be installed side by side.
+        getByName("debug") { applicationIdSuffix = ".debug" }
     }
 }

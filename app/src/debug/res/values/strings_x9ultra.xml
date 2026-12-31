@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Oppo Find X9 Ultra fork: test builds install next to the released app (own package id
+     suffix, see app/build.gradle.kts), so they carry their own launcher name. -->
+<resources>
+    <string name="app_name">Film Camera X9 Test</string>
+</resources>
