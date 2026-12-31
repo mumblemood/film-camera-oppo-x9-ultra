@@ -12,6 +12,7 @@ import com.filmcamera.domain.Exposure
 import com.filmcamera.domain.Film
 import com.filmcamera.domain.FlashMode
 import com.filmcamera.domain.GridType
+import com.filmcamera.domain.LensRoles
 import com.filmcamera.domain.Teleconverter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,7 +24,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -76,8 +76,15 @@ class CameraViewModel : ViewModel() {
     private var bufferFallbackTried = false
     /** Pinch zoom restored from saved session (applied after the initial lens opens). */
     private var restoredZoom: Float? = null
+    /** Latest controller open generation; first-frame callbacks for older ones are ignored. */
+    @Volatile private var controllerOpenToken = 0
+    @Volatile private var started = false
 
     fun start(appContext: Context) {
+        // Guard against a second start() on the retained ViewModel (activity
+        // recreation): a second controller would orphan the first one's camera.
+        if (started) return
+        started = true
         this.appContext = appContext.applicationContext
         // Restore the saved session (film / EV / lens / zoom) synchronously, before the
         // UI composes its pager from uiState — otherwise the pager initializes at the
@@ -85,10 +92,23 @@ class CameraViewModel : ViewModel() {
         if (runCatching { Prefs.saveState }.getOrDefault(false)) {
             val savedFilm = Film.entries.firstOrNull { it.profileId == Prefs.lastFilmId }
             val savedLens = runCatching { CameraLens.valueOf(Prefs.sessionLens) }.getOrNull()
-            restoredZoom = Prefs.sessionZoom.takeIf { it in 0.5f..4f }
+            // Sanitise to the CameraUiState invariant (zoom 1..2): values written by
+            // older builds (0.5..4) must never reach copy() and crash-loop startup.
+            restoredZoom = Prefs.sessionZoom.takeIf { it.isFinite() }?.coerceIn(1f, 2f)
+            // beta.73: in Digital Sim, a restored non-verified stock coerces to
+            // Classic Chrome (beta.82: lineup trimmed to Classic Chrome + Velvia).
+            // beta.82: in Physics, a restored Digital-only (simOnly) stock coerces to Portra 400.
+            val restoredFilm = savedFilm ?: Film.PORTRA_400
+            val filmSel = when {
+                Prefs.engineMode == com.filmcamera.engine.EngineMode.DIGITAL_SIM &&
+                    !restoredFilm.simVerified -> Film.CLASSIC_CHROME
+                Prefs.engineMode != com.filmcamera.engine.EngineMode.DIGITAL_SIM &&
+                    restoredFilm.simOnly -> Film.PORTRA_400
+                else -> restoredFilm
+            }
             _uiState.update { st ->
                 st.copy(
-                    film = savedFilm ?: st.film,
+                    film = filmSel,
                     evComp = Exposure.clampEvComp(Prefs.sessionEv),
                     lens = savedLens ?: st.lens,
                 )
@@ -99,9 +119,12 @@ class CameraViewModel : ViewModel() {
         ctl.onFocusResult = { ok ->
             _uiState.update { it.copy(focusState = if (ok) 1 else 3) }
         }
-        ctl.onFirstFrame = {
-            val total = SystemClock.elapsedRealtime() - switchStartMs
-            if (_uiState.value.isSwitching) _uiState.update { it.copy(isSwitching = false) }
+        ctl.onFirstFrame = { seq ->
+            // Only the CURRENT switch's first frame may clear isSwitching (a late
+            // frame from the previous session must not re-enable the capsule mid-bind).
+            if (seq == controllerOpenToken && _uiState.value.isSwitching) {
+                _uiState.update { it.copy(isSwitching = false) }
+            }
         }
         pendingSurface?.let { surf ->
             if (runCatching { surf.isValid }.getOrDefault(false)) {
@@ -113,11 +136,12 @@ class CameraViewModel : ViewModel() {
         }
         viewModelScope.launch(Dispatchers.Default) {
             val infos = runCatching { ctl.discover() }.getOrDefault(emptyList())
+            // Ranked by focal length; phones with a short tele plus a periscope (Oppo Find
+            // X9 Ultra: 70mm + 230mm) keep all four cameras, see LensRoles.
             val found = mutableSetOf<CameraLens>()
             val mm = mutableMapOf<CameraLens, Int>()
-            for (info in infos) {
-                val lens = classify(info.mm) ?: continue
-                if (lens in found) continue
+            for ((lens, index) in LensRoles.assign(infos.map { it.focalMm })) {
+                val info = infos[index]
                 found += lens
                 specs[lens] = info
                 mm[lens] = info.mm
@@ -136,7 +160,8 @@ class CameraViewModel : ViewModel() {
             val initial = when {
                 tcMounted -> CameraLens.TELE
                 _uiState.value.lens in found -> _uiState.value.lens
-                else -> CameraLens.MAIN
+                CameraLens.MAIN in found -> CameraLens.MAIN
+                else -> found.first()
             }
             openLens(initial, seq = ++switchSeq)
             restoredZoom?.let { z ->
@@ -146,23 +171,16 @@ class CameraViewModel : ViewModel() {
         }
     }
 
-    /** Focal bands (35mm-equivalent). UW / MAIN / TELE keep the original boundaries
-     *  (<19, 19..34, >34) so 3-lens phones like the vivo X200 Pro (15/23/85) classify
-     *  exactly as before; only a lens longer than 150mm becomes TELE2 (e.g. the Oppo
-     *  Find X9 Ultra's 230mm periscope next to its 70mm tele). */
-    private fun classify(mm: Int): CameraLens? = when {
-        mm < 19 -> CameraLens.ULTRA_WIDE
-        mm <= 34 -> CameraLens.MAIN
-        mm <= 150 -> CameraLens.TELE
-        else -> CameraLens.TELE2
-    }
-
     fun previewSizeForLens(lens: CameraLens): android.util.Size? {
         val info = specs[lens] ?: return null
         return if (viewWpx > 0 && viewHpx > 0) info.bestPreview(viewWpx, viewHpx) else info.previewSize
     }
 
-    /** Latest TextureView size in px (stored only; buffer resizing happens pre-session). */
+    /** Latest TextureView size in px (stored only; buffers are sized before any
+     *  session is created). A real orientation/resize recreates the TextureView in
+     *  the UI (keyed on the frame size), so the session is rebuilt on a fresh
+     *  SurfaceTexture with the new buffer — resizing in place left the HAL on
+     *  stale geometry and stretched the preview. */
     fun setPreviewViewSize(w: Int, h: Int) {
         viewWpx = w
         viewHpx = h
@@ -197,6 +215,8 @@ class CameraViewModel : ViewModel() {
         ctl.setPreviewSurface(surface)
         if (initialOpenFailed) {
             initialOpenFailed = false
+            bufferFallbackTried = false
+            forcedBufferSize = null
             val lens = _uiState.value.lens
             _uiState.update { it.copy(rawSupported = true) }
             switchJob?.cancel()
@@ -205,16 +225,36 @@ class CameraViewModel : ViewModel() {
     }
 
     /** Activity resumed (e.g. back from Recents): re-apply buffer size and rebuild
-     *  the preview session if it is missing or bound to a stale surface. */
+     *  the preview session if it is missing or bound to a stale surface. A dead
+     *  controller (camera died/was evicted/paused) re-opens the bound lens. */
     fun onResumePreview() {
         applyBufferSize()
-        controller?.restartPreviewIfNeeded()
+        val ctl = controller ?: return
+        if (ctl.needsReopen()) {
+            val lens = boundLens
+            if (lens in specs) {
+                switchJob?.cancel()
+                switchJob = viewModelScope.launch { openLens(lens, seq = ++switchSeq) }
+                return
+            }
+        }
+        ctl.restartPreviewIfNeeded()
     }
 
-    fun onPreviewSurfaceDestroyed() {
+    /** Activity paused: release the camera so other apps/OS can use it (and the
+     *  torch cannot stream in the background). State is retained for resume. */
+    fun onPausePreview() {
+        controller?.pauseCamera()
+    }
+
+    fun onPreviewSurfaceDestroyed(st: android.graphics.SurfaceTexture? = null) {
+        // A rotated/recreated TextureView can deliver the old texture's destroy
+        // after the new surface arrived: never clear the live replacement.
+        if (st != null && pendingSurfaceTexture !== st) return
+        controller?.clearPreviewSurface()
+        runCatching { pendingSurface?.release() }
         pendingSurface = null
         pendingSurfaceTexture = null
-        controller?.clearPreviewSurface()
     }
 
     private suspend fun openLens(lens: CameraLens, seq: Int) {
@@ -232,12 +272,15 @@ class CameraViewModel : ViewModel() {
                 focusPoint = null,
                 focusState = 0,
                 isSwitching = true,
+                flashAvailable = info.flashAvailable,
                 sensorRotationDegrees = info.sensorRotation,
                 sensorAspect = if (info.pixelArray.height() > 0)
                     info.pixelArray.width().toFloat() / info.pixelArray.height() else it.sensorAspect,
             )
         }
-        val ok = withContext(Dispatchers.IO) { runCatching { ctl.openLens(info) }.getOrDefault(false) }
+        val token = ctl.beginOpenToken()
+        controllerOpenToken = token
+        val ok = withContext(Dispatchers.IO) { runCatching { ctl.openLens(info, token) }.getOrDefault(false) }
         val dt = SystemClock.elapsedRealtime() - t0
         if (seq != switchSeq) { ; return }
         if (!ok && !bufferFallbackTried) {
@@ -255,12 +298,29 @@ class CameraViewModel : ViewModel() {
             // Fall back to main physical camera.
             val main = specs[CameraLens.MAIN]
             if (main != null && lens != CameraLens.MAIN) {
-                val ok2 = withContext(Dispatchers.IO) { runCatching { ctl.openLens(main) }.getOrDefault(false) }
+                bufferFallbackTried = false
+                forcedBufferSize = null
+                applyBufferSize(CameraLens.MAIN)
+                val token2 = ctl.beginOpenToken()
+                controllerOpenToken = token2
+                val ok2 = withContext(Dispatchers.IO) { runCatching { ctl.openLens(main, token2) }.getOrDefault(false) }
+                if (seq != switchSeq) return
                 if (ok2) {
                     boundLens = CameraLens.MAIN
                     controller?.extraOrientation = 0
                     lensZoomBase = (info.focalMm / (specs[CameraLens.MAIN]?.focalMm ?: 23f)).coerceAtLeast(0.1f)
-                    _uiState.update { it.copy(lens = CameraLens.MAIN, isSwitching = false) }
+                    // Restore the MAIN sensor's own rotation/aspect (the failed lens's
+                    // optimistic values must not leak into subsequent shots).
+                    _uiState.update {
+                        it.copy(
+                            lens = CameraLens.MAIN,
+                            isSwitching = false,
+                            flashAvailable = main.flashAvailable,
+                            sensorRotationDegrees = main.sensorRotation,
+                            sensorAspect = if (main.pixelArray.height() > 0)
+                                main.pixelArray.width().toFloat() / main.pixelArray.height() else it.sensorAspect,
+                        )
+                    }
                     applyBiasAndZoom()
                     return
                 }
@@ -282,12 +342,21 @@ class CameraViewModel : ViewModel() {
 
     /** Switch lens: serialized; last tap wins. Physical session per lens (Camera2 direct). */
     fun switchLens(lens: CameraLens) {
+        // Never tear the session down under an in-flight capture.
+        if (_uiState.value.capture == com.filmcamera.domain.CaptureState.Capturing) return
         bufferFallbackTried = false
         forcedBufferSize = null
         val seq = ++switchSeq
         if (lens == boundLens && lens == _uiState.value.lens) {
-            // Same pill tapped: drop pinch offset, re-centre.
-            _uiState.update { it.copy(zoom = 1f) }
+            // Same pill tapped: if the session is dead this is the recovery path —
+            // re-open instead of pretending to re-centre on a black preview.
+            if (controller?.needsReopen() == true && lens in specs) {
+                switchJob?.cancel()
+                switchJob = viewModelScope.launch { openLens(lens, seq) }
+                return
+            }
+            // Drop any pinch offset, re-centre (and clear the now-stale focus reticle).
+            _uiState.update { it.copy(zoom = 1f, focusPoint = null, focusState = 0) }
             applyBiasAndZoom()
             return
         }
@@ -319,11 +388,17 @@ class CameraViewModel : ViewModel() {
 
     fun onFilmSelected(film: Film) {
         _uiState.update { it.copy(film = film) }
-        appContext?.let { ctx -> runCatching { Prefs.init(ctx); Prefs.lastFilmId = film.profileId } }
+        // lastFilm is a Save-State choice: only persist it when Save State is on
+        // (toggling it off later must not resurrect a film chosen while it was off).
+        appContext?.let { ctx -> runCatching { Prefs.init(ctx); if (Prefs.saveState) Prefs.lastFilmId = film.profileId } }
     }
 
     /** Flashlight torch on/off (always-on while enabled; no shutter trigger). */
     fun setFlashOn(on: Boolean) {
+        if (on && specs[boundLens]?.flashAvailable == false) {
+            _uiState.update { it.copy(flash = FlashMode.Off) }
+            return
+        }
         _uiState.update { it.copy(flash = if (on) FlashMode.On else FlashMode.Off) }
         controller?.setTorch(on)
     }
@@ -343,13 +418,23 @@ class CameraViewModel : ViewModel() {
 
     fun clearFocusIndicator() = _uiState.update { it.copy(focusPoint = null) }
 
-    /** Tap-to-focus at a display fraction; rotation handled inside the controller. */
+    /** Tap-to-focus at a display fraction; rotation handled inside the controller.
+     *  Only shows the searching reticle when a live session accepted the request
+     *  (tap before bind/switch previously stuck a permanent searching ring). */
     fun focusAtDisplay(fx: Float, fy: Float) {
-        _uiState.update { it.copy(focusPoint = fx.coerceIn(0f, 1f) to fy.coerceIn(0f, 1f), focusState = 0) }
-        val cw = Exposure.displayRotationCw(_uiState.value.sensorRotationDegrees, deviceDegreesProvider())
+        val x = fx.coerceIn(0f, 1f)
+        val y = fy.coerceIn(0f, 1f)
         // The viewfinder is shown turned 180° behind the teleconverter: map the tap back.
-        if (teleconverterActive()) controller?.focusAtDisplay(1f - fx, 1f - fy, cw)
-        else controller?.focusAtDisplay(fx, fy, cw)
+        val flip = teleconverterActive()
+        val accepted = controller?.focusAtDisplay(
+            if (flip) 1f - x else x, if (flip) 1f - y else y,
+            Exposure.displayRotationCw(_uiState.value.sensorRotationDegrees, deviceDegreesProvider()),
+        ) ?: false
+        if (accepted) {
+            _uiState.update { it.copy(focusPoint = x to y, focusState = 0) }
+        } else {
+            _uiState.update { it.copy(focusPoint = null, focusState = 0) }
+        }
     }
 
     /** True while the teleconverter is mounted AND the lens it sits on (TELE) is in use. */
@@ -400,28 +485,66 @@ class CameraViewModel : ViewModel() {
         return if (mounted && _teleconverterAvailable.value) mm + (CameraLens.TELE to Teleconverter.effectiveMm(tele)) else mm
     }
 
-    /** Pinch gesture factor (multiplicative). */
-    fun onPinchZoom(factor: Float) {
-        val pinch = (_uiState.value.zoom * factor).coerceIn(0.5f, 4f)
-        _uiState.update { it.copy(zoom = pinch) }
-        runCatching { if (Prefs.saveState) Prefs.sessionZoom = pinch }
-        applyBiasAndZoom()
-    }
-
-    fun setZoomRatioAbsolute(absoluteZoom: Float) {
-        val pinch = (absoluteZoom / lensZoomBase).coerceIn(0.5f, 4f)
-        _uiState.update { it.copy(zoom = pinch) }
-    }
-
     fun setGrid(grid: GridType) = _uiState.update { it.copy(grid = grid) }
 
     fun markCaptureStarted() = _uiState.update { it.copy(capture = com.filmcamera.domain.CaptureState.Capturing) }
     fun markCaptureIdle() = _uiState.update { it.copy(capture = com.filmcamera.domain.CaptureState.Idle) }
 
+    /**
+     * Atomically claim the single capture slot. Returns false when a capture is
+     * already in flight (double-tap / hardware key bounce) — the caller must not
+     * allocate a frame number or touch the controller in that case.
+     */
+    fun tryStartCapture(): Boolean {
+        if (_uiState.value.capture == com.filmcamera.domain.CaptureState.Capturing) return false
+        markCaptureStarted()
+        return true
+    }
+
     /** Capture one RAW frame to [file] from the currently open lens session. */
-    suspend fun captureRaw(file: File): Boolean {
-        val ok = controller?.captureRaw(file) ?: false
-        return ok
+    suspend fun captureRaw(file: File): RawCaptureOutcome {
+        applyCaptureSetup()
+        return controller?.captureRaw(file) ?: RawCaptureOutcome(false)
+    }
+
+    /** Shared capture setup (metering target + DR bias) for single/bracket. */
+    private fun applyCaptureSetup() {
+        // Beta.35 metering v2 (design 3.5): highlight target by pack class.
+        controller?.rawMeterTarget = if (_uiState.value.film.path == com.filmcamera.domain.FilmPath.POSITIVE_SCAN) {
+            com.filmcamera.domain.Exposure.RAW_METER_TARGET_SLIDE
+        } else {
+            com.filmcamera.domain.Exposure.RAW_METER_TARGET_NEG
+        }
+        // beta.64 Stage 8a (Mode B only): per-film DR capture bias (preview +
+        // metering frame + stills) and whiteEv-derived highlight target.
+        // Mode A: both zero -> every comp/target path is legacy verbatim.
+        val isDigitalSim = runCatching {
+            com.filmcamera.data.Prefs.engineMode == com.filmcamera.engine.EngineMode.DIGITAL_SIM
+        }.getOrDefault(false)
+        if (isDigitalSim) {
+            val defs = com.filmcamera.domain.DigitalSimDefaults.forFilm(_uiState.value.film)
+            // beta.82 T2: explicit DR200/400 capture underexposes by n EV on top
+            // of the recipe drEv; develop gains it back (sidecar drGainEv).
+            val drN = when (com.filmcamera.data.Prefs.drMode) { 200 -> 1f; 400 -> 2f; else -> 0f }
+            controller?.drBiasEv = defs.drEv - drN
+            controller?.drCaptureGainEv = drN
+            controller?.meterWhiteTarget = com.filmcamera.domain.Exposure.whiteMeterTarget(defs.whiteEv)
+        } else {
+            controller?.drBiasEv = 0f
+            controller?.drCaptureGainEv = 0f
+            controller?.meterWhiteTarget = 0f
+        }
+    }
+
+    /**
+     * HDR bracket (post-beta.85 local v2): meter once in the controller, then
+     * N stills at [evOffsets] EV reusing the plan (stillCompExtraSteps per
+     * still; preview untouched). Gains from RESULT exposure products.
+     */
+    suspend fun captureBracket(files: List<File>, evOffsets: List<Float>): BracketCaptureOutcome {
+        applyCaptureSetup()
+        return controller?.captureBrackets(files, evOffsets)
+            ?: BracketCaptureOutcome(false, RawCaptureOutcome(false), evOffsets)
     }
 
     fun currentZoomRatio(): Float = (lensZoomBase * _uiState.value.zoom).coerceAtLeast(0.1f)

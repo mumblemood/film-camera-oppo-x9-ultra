@@ -64,7 +64,7 @@ Film Camera takes the opposite approach: it starts from the RAW sensor data and 
 - **Eighteen film stocks:** negatives developed onto print paper (colour negatives onto RA-4 paper; movie negatives onto Kodak Vision 2383 print film) and positive (slide) scans, simulated from measured film curves (see the table below).
 - **RAW-first pipeline:** every shot starts as a full-sensor DNG. Keep it (Settings → Keep RAW) to re-develop the same frame on another stock later.
 - **Real exposure compensation:** the EV chip (±2.0 EV, ⅓-stop steps) drives the camera's own AE compensation, with haptic ticks and double-tap reset.
-- **Tap to focus:** a corner-bracket reticle sets focus and metering at the tap point. Pinch to zoom.
+- **Tap to focus:** a slim square outline reticle sets focus and metering at the tap point. Pinch to zoom.
 - **Phone-native interface:** an immersive full-bleed viewfinder, iOS-style glass controls, and grid overlays (thirds, golden ratio, 4×4, crosshair). The film roll has a paged viewer, pinch and double-tap zoom, hold-to-compare against the neutral RAW render, and re-develop.
 
 <p align="center">
@@ -113,6 +113,21 @@ neutral RAW render that hold-to-compare flips to in the viewer:
   </tr>
 </table>
 
+## Demo photos
+
+Real frames developed with Film Camera (vivo X200 Pro):
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/c200-spektra.jpg" alt="Fuji C200 developed with Spektra" width="100%"></td>
+    <td><img src="docs/screenshots/classic-chrome-digital.jpg" alt="Classic Chrome developed with Digital" width="100%"></td>
+  </tr>
+  <tr>
+    <td align="center"><em>Fuji C200 — Spektra</em></td>
+    <td align="center"><em>Classic Chrome — Digital</em></td>
+  </tr>
+</table>
+
 ## Film stocks
 
 | Stock | Film profile | Type |
@@ -146,7 +161,7 @@ Film and paper names are plain descriptive labels. Their trademarks belong to th
 
 The film tables are baked offline from the [spektrafilm](https://github.com/andreavolpato/spektrafilm) reference, pinned at `3bb2c2d2801ff68b92019cf1dbcbb133d60832bc`. CI validates them against the reference with a ΔE gate before they are allowed into a build.
 
-Nothing about the look is hand-tuned per photo. It is film physics, factorized for a phone.
+The core film and paper responses are factorized film physics, validated pointwise against the pinned reference. Runtime exposure placement, grain/scan defaults and the scanner-mode finish are additional calibrated stages and are **not** covered by that bake-time ΔE gate. Real-film scans supplied during development are look references (unknown stock/process), not matched ground truth; exact reproduction of an unknown film and scanner is not claimed.
 
 ## Install
 

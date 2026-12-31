@@ -1,4 +1,4 @@
-import java.util.Properties
+﻿import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -8,7 +8,7 @@ plugins {
     // KSP/Room deferred to M6 (no entities yet).
 }
 
-// Release signing: keystore.properties at repo root (NEVER committed — see .gitignore).
+// Release signing: keystore.properties at repo root (NEVER committed â€” see .gitignore).
 // CI (.github/workflows/release.yml) writes it from GitHub Actions secrets.
 // Local dev without the file builds unsigned debug/release normally.
 val keystorePropertiesFile = rootProject.file("keystore.properties")
@@ -19,15 +19,15 @@ val hasReleaseSigning = keystorePropertiesFile.exists()
 
 android {
     namespace = "com.filmcamera"
-    // compileSdk 37.1 required by Compose BOM 2026.11.01 / viewfinder 1.7 (spec §11.2).
+    // compileSdk 37.1 required by Compose BOM 2026.11.01 / viewfinder 1.7 (spec Â§11.2).
     compileSdk = 37
     defaultConfig {
         applicationId = "com.filmcamera"
-        // minSdk 26: above viewfinder min (23); revisit at first build. targetSdk: VERIFY FGS rules (§12).
+        // minSdk 26: above viewfinder min (23); revisit at first build. targetSdk: VERIFY FGS rules (Â§12).
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.0.07"
+        versionCode = 141
+        versionName = "1.3.50"
     }
     signingConfigs {
         // Fixed debug key, committed on purpose (debug keys are not secret): every CI
@@ -98,15 +98,15 @@ dependencies {
     implementation(libs.androidx.compose.material.icons)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
-    // CameraX 1.7.0 (spec §6.1). camera-compose provides CameraXViewfinder.
+    // CameraX 1.7.0 (spec Â§6.1). camera-compose provides CameraXViewfinder.
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.compose)
-    // Background develop (§12): WorkManager foreground-capable jobs.
+    // Background develop (Â§12): WorkManager foreground-capable jobs.
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.androidx.exifinterface)
-    // Roll/library store (§11.4 S3): Room added at M6 with matching KSP pin.
+    // Roll/library store (Â§11.4 S3): Room added at M6 with matching KSP pin.
     implementation(libs.kotlinx.coroutines.android)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
@@ -116,5 +116,9 @@ dependencies {
 // Kept in its own block at the end of the file so daily upstream merges don't conflict.
 // The launcher name is overridden in src/debug and src/release res ("Film Camera X9").
 android {
-    defaultConfig { applicationIdSuffix = ".x9ultra" }
+    defaultConfig {
+        applicationIdSuffix = ".x9ultra"
+        // CI build number, compared with the "debug-<n>" releases by the in-app update check.
+        System.getenv("X9_BUILD")?.takeIf { it.isNotBlank() }?.let { versionNameSuffix = "+$it" }
+    }
 }

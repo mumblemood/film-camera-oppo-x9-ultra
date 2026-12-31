@@ -1,8 +1,17 @@
 package com.filmcamera.ui.camera
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -22,6 +31,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -45,6 +55,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -53,10 +64,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -67,6 +80,7 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -85,6 +99,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.layout.offset
@@ -100,15 +118,22 @@ import kotlin.math.PI
 import com.filmcamera.R
 import com.filmcamera.capture.CameraViewModel
 import com.filmcamera.data.Prefs
+import com.filmcamera.engine.EngineMode
 import com.filmcamera.domain.CameraLens
 import com.filmcamera.domain.Film
 import com.filmcamera.domain.FlashMode
 import com.filmcamera.domain.FrameFit
 import com.filmcamera.domain.GridType
+import com.filmcamera.ui.AppIcon
+import com.filmcamera.ui.AppIcons
+import com.filmcamera.ui.Muted55
+import com.filmcamera.ui.rememberReduceMotionFromSettings
 import com.filmcamera.ui.theme.FilmTokens
 import com.filmcamera.ui.roll.loadThumbnail
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * S1 Camera — edge-to-edge clean viewfinder, all controls in the bottom dock.
@@ -125,6 +150,7 @@ fun CameraScreen(
     developingCount: Int = 0,
     developProgress: Float? = null,
     thumbUri: Uri? = null,
+    shutterPulse: Int = 0,
 ) {
     var showInfo by remember { mutableStateOf(false) }
     androidx.activity.compose.BackHandler(enabled = showInfo) { showInfo = false }
@@ -138,8 +164,34 @@ fun CameraScreen(
     // Optional teleconverter on the tele lens: its optics flip the frame, so the viewfinder
     // is turned 180° to show it upright. Never true on phones the converter doesn't fit.
     val tcActive = tcAvailable && state.teleconverter && state.lens == CameraLens.TELE
-    var blinkTick by remember { mutableIntStateOf(0) }
+    val coachContext = LocalContext.current
+    Prefs.init(coachContext)
+    // One-time first-run coach marks (after onboarding): an animated swipe demo
+    // teaching the film carousel and the EV control. Phase 1 = film, 2 = EV.
+    var coachPhase by remember {
+        mutableIntStateOf(if (runCatching { Prefs.cameraHintSeen }.getOrDefault(false)) 0 else 1)
+    }
+    fun dismissCoach() {
+        if (coachPhase != 0) {
+            coachPhase = 0
+            runCatching { Prefs.cameraHintSeen = true }
+        }
+    }
+    LaunchedEffect(coachPhase) {
+        when (coachPhase) {
+            1 -> {
+                delay(3800)
+                if (coachPhase == 1) coachPhase = 2
+            }
+            2 -> {
+                delay(3800)
+                dismissCoach()
+            }
+        }
+    }
     val blinkAlpha = remember { Animatable(0f) }
+    // HDR bracket toggle (post-beta.85 local): viewfinder corner button beside
+    // Grid (owner: utility row too tight). Prefs-backed; accent tint when on.
     // Auto-clear the reticle shortly after focus locks/fails (iOS-like fade-out).
     LaunchedEffect(state.focusState, state.focusPoint) {
         if (state.focusPoint != null && (state.focusState == 1 || state.focusState == 3)) {
@@ -147,8 +199,10 @@ fun CameraScreen(
             viewModel.clearFocusIndicator()
         }
     }
-    LaunchedEffect(blinkTick) {
-        if (blinkTick > 0) {
+    // Pulse comes from MainActivity.shoot(), so every capture path (screen shutter,
+    // volume shutter key, hardware camera key) gets the same viewfinder blink.
+    LaunchedEffect(shutterPulse) {
+        if (shutterPulse > 0) {
             blinkAlpha.snapTo(0f)
             blinkAlpha.animateTo(1f, tween(35))
             delay(45)
@@ -161,6 +215,10 @@ fun CameraScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.onResumePreview()
     }
+    // Backgrounded: release the camera (and torch) instead of holding the device.
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
+        viewModel.onPausePreview()
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(FilmTokens.Bg)) {
         val density = LocalDensity.current
@@ -170,6 +228,7 @@ fun CameraScreen(
         val availHPx = with(density) { maxHeight.toPx() } - bottomPx
         val frame = FrameFit.frameSizeFullSensor(
             screenW.value * density.density, availHPx, portrait = maxWidth < maxHeight,
+            sensorAspect = state.sensorAspect,
         )
         val frameW = with(density) { frame.width.toDp() }
         val frameH = with(density) { frame.height.toDp() }
@@ -180,40 +239,66 @@ fun CameraScreen(
                     .align(Alignment.CenterHorizontally)
                     .width(frameW).height(frameH),
             ) {
-                AndroidView(
-                    factory = { ctx ->
-                        TextureView(ctx).also { textureRef[0] = it }.apply {
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                    viewModel.setPreviewViewSize(w, h)
-                                    viewModel.setPreviewSurface(Surface(st), st)
+                // Keyed on the frame size: rotating the phone (or a lens whose
+                // sensor aspect differs) changes the viewfinder size. Resizing the
+                // existing TextureView/SurfaceTexture in place left the camera
+                // session on stale buffer geometry and stretched the preview after a
+                // lens switch; a fresh TextureView + SurfaceTexture + session (the
+                // same path as leaving to Settings and back) is always correct.
+                key(frameW, frameH) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).also { textureRef[0] = it }.apply {
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                        viewModel.setPreviewViewSize(w, h)
+                                        viewModel.setPreviewSurface(Surface(st), st)
+                                    }
+                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                        viewModel.setPreviewViewSize(w, h)
+                                    }
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                        // Identity-guarded: a stale destroy from the old
+                                        // TextureView must not tear down the new surface.
+                                        viewModel.onPreviewSurfaceDestroyed(st)
+                                        return true
+                                    }
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                                 }
-                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                    viewModel.setPreviewViewSize(w, h)
-                                }
-                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                    viewModel.onPreviewSurfaceDestroyed()
-                                    return true
-                                }
-                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                             }
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTapGestures { viewOffset ->
-                                val fx = viewOffset.x / size.width.coerceAtLeast(1)
-                                val fy = viewOffset.y / size.height.coerceAtLeast(1)
-                                viewModel.onFocusAt(fx, fy, 0)
-                                viewModel.focusAtDisplay(fx, fy)
+                        },
+                        modifier = Modifier.fillMaxSize()
+                            .pointerInput(Unit) {
+                                detectTapGestures { viewOffset ->
+                                    val fx = viewOffset.x / size.width.coerceAtLeast(1)
+                                    val fy = viewOffset.y / size.height.coerceAtLeast(1)
+                                    viewModel.onFocusAt(fx, fy, 0)
+                                    viewModel.focusAtDisplay(fx, fy)
+                                }
                             }
-                        }
-                        // After pointerInput: taps stay in display space (the ViewModel maps
-                        // them through the 180° turn for focus metering).
-                        .graphicsLayer { rotationZ = if (tcActive) 180f else 0f }
+                            // After pointerInput: taps stay in display space (the ViewModel maps
+                            // them through the 180° turn for focus metering).
+                            .graphicsLayer { rotationZ = if (tcActive) 180f else 0f }
 
-                )
+                    )
+                }
                 GridOverlay(state.grid)
+                if (!state.rawSupported) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.72f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
+                            Text(stringResource(R.string.raw_unavailable_title), color = Color.White, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                stringResource(R.string.raw_unavailable_message),
+                                color = Color.White.copy(alpha = 0.75f),
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(top = 8.dp),
+                            )
+                        }
+                    }
+                }
                 if (blinkAlpha.value > 0f) {
                     Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = blinkAlpha.value)))
                 }
@@ -239,15 +324,31 @@ fun CameraScreen(
                     onClick = { viewModel.setFlashOn(state.flash != FlashMode.On) },
                     icon = DockIcon.FLASH,
                     description = if (state.flash == FlashMode.On) "Flashlight on" else "Flashlight off",
-                    tint = if (state.flash == FlashMode.On) Color(state.film.accentArgb) else Color.White,
+                    tint = when {
+                        !state.flashAvailable -> Color.White.copy(alpha = 0.35f)
+                        state.flash == FlashMode.On -> Color(state.film.accentArgb)
+                        else -> Color.White
+                    },
                     modifier = Modifier.align(Alignment.TopStart).padding(12.dp),
                 )
+                if (coachPhase != 0) {
+                    CameraCoachCard(
+                        phase = coachPhase,
+                        accent = Color(state.film.accentArgb),
+                        reduceMotion = rememberReduceMotionFromSettings(),
+                        onDismiss = { dismissCoach() },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 14.dp)
+                            .padding(bottom = 14.dp),
+                    )
+                }
             }
             Box(modifier = Modifier.weight(1f)) {
             BottomDock(
                 film = state.film,
                 onFilmSelected = viewModel::onFilmSelected,
-                onShutter = { blinkTick++; onShutter() },
+                onShutter = onShutter,
                 onOpenRoll = onOpenRoll,
                 onOpenSettings = onOpenSettings,
                 onShowInfo = { showInfo = true },
@@ -260,6 +361,8 @@ fun CameraScreen(
                 lenses = viewModel.selectableLenses(lenses, state.teleconverter),
                 lens = state.lens,
                 switching = state.isSwitching,
+                capturing = state.capture == com.filmcamera.domain.CaptureState.Capturing,
+                shutterEnabled = state.rawSupported && state.capture != com.filmcamera.domain.CaptureState.Capturing,
                 lensMm = viewModel.displayLensMm(lensMm, state.teleconverter),
                 onLensSelected = { lens ->
                     viewModel.switchLens(lens)
@@ -312,7 +415,9 @@ fun CameraScreen(
                     )
                     // Swipe through stocks here: settling on a page selects that film,
                     // so you can read the info and immediately shoot with it.
-                    val infoFilms = Film.entries
+                    // beta.73: Digital Sim lists only verified stocks.
+                    val infoDigitalSim = remember { Prefs.engineMode } == EngineMode.DIGITAL_SIM
+                    val infoFilms = Film.visibleFilms(infoDigitalSim)
                     val infoPager = rememberPagerState(initialPage = infoFilms.indexOf(state.film).coerceAtLeast(0)) { infoFilms.size }
                     val infoHaptic = LocalHapticFeedback.current
                     LaunchedEffect(infoPager.currentPage) {
@@ -326,14 +431,14 @@ fun CameraScreen(
                     }
                     HorizontalPager(
                         state = infoPager,
-                        modifier = Modifier.fillMaxWidth().height(340.dp),
+                        modifier = Modifier.fillMaxWidth().height(300.dp),
                         flingBehavior = PagerDefaults.flingBehavior(
                             state = infoPager,
                             snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 400f),
                         ),
                     ) { page ->
                         Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                            FilmInfoContent(infoFilms[page])
+                            FilmInfoContent(infoFilms[page], infoDigitalSim)
                         }
                     }
                     Row(
@@ -358,6 +463,144 @@ fun CameraScreen(
     }
 }
 
+/**
+ * First-run camera coach marks: a compact glass card over the bottom of the
+ * viewfinder that demonstrates the horizontal swipe with a sliding finger.
+ * Phase 1 teaches the film carousel ("Switch film"); phase 2 teaches EV
+ * ("Too dark or too bright?"). Auto-advances, auto-dismisses, tap skips and
+ * persists the seen flag.
+ */
+@Composable
+private fun CameraCoachCard(
+    phase: Int,
+    accent: Color,
+    reduceMotion: Boolean,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isFilmPhase = phase == 1
+    val transition = rememberInfiniteTransition(label = "coachSwipe")
+    val swipe by transition.animateFloat(
+        initialValue = 0.12f,
+        targetValue = 0.88f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = if (isFilmPhase) 1100 else 950,
+                easing = FastOutSlowInEasing,
+            ),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "coachSwipeT",
+    )
+    val fingerPos = if (reduceMotion) 0.5f else swipe
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .background(Color(0xF01C1C1E))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(24.dp))
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() },
+            ) { onDismiss() }
+            .padding(horizontal = 18.dp, vertical = 14.dp)
+            .semantics {
+                contentDescription = if (isFilmPhase) {
+                    "Switch film. Swipe the film name left or right to change the stock. Tap to dismiss."
+                } else {
+                    "Too dark or too bright? Swipe EV right to brighten or left to darken. Double-tap EV to reset. Tap to dismiss."
+                }
+            },
+    ) {
+        AnimatedContent(
+            targetState = phase,
+            transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(150)) },
+            label = "coachPhase",
+        ) { p ->
+            val film = p == 1
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(accent),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (film) {
+                            AppIcon(AppIcons.Film, Color.Black, Modifier.size(17.dp))
+                        } else {
+                            Text(
+                                "EV",
+                                style = FilmTokens.DataTextStyle,
+                                color = Color.Black,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = if (film) "Switch film" else "Too dark or too bright?",
+                        style = FilmTokens.BodyStyle,
+                        color = Color.White,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = if (film) {
+                        "Swipe the film name left or right to change the stock."
+                    } else {
+                        "Swipe EV right to brighten or left to darken. Double-tap EV to reset."
+                    },
+                    style = FilmTokens.CaptionStyle,
+                    color = Color.White.copy(alpha = 0.72f),
+                    maxLines = 2,
+                )
+                Spacer(Modifier.height(6.dp))
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth().height(46.dp)) {
+                    val trackW = maxWidth * 0.78f
+                    val trackStart = maxWidth * 0.11f
+                    AppIcon(AppIcons.Back, Muted55, Modifier.align(Alignment.CenterStart).size(14.dp))
+                    AppIcon(AppIcons.ChevronRight, Muted55, Modifier.align(Alignment.CenterEnd).size(14.dp))
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .offset(x = trackStart)
+                            .width(trackW)
+                            .height(4.dp)
+                            .background(Color(0xFF39393D), RoundedCornerShape(50)),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .offset(x = trackStart + trackW * fingerPos - 22.dp)
+                            .size(44.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .shadow(3.dp, CircleShape)
+                                .background(Color.White, CircleShape)
+                                .border(0.5.dp, Color.Black.copy(alpha = 0.06f), CircleShape),
+                        )
+                    }
+                }
+                Text(
+                    text = "Tap to dismiss",
+                    style = FilmTokens.CaptionStyle,
+                    color = Muted55,
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun BottomDock(
     film: Film,
@@ -375,6 +618,8 @@ private fun BottomDock(
     lenses: Set<CameraLens>,
     lens: CameraLens,
     switching: Boolean,
+    capturing: Boolean = false,
+    shutterEnabled: Boolean = true,
     lensMm: Map<CameraLens, Int>,
     onLensSelected: (CameraLens) -> Unit,
     tcAvailable: Boolean = false,
@@ -399,9 +644,9 @@ private fun BottomDock(
     // +1 segment for the teleconverter toggle on phones it fits (Find X9 Ultra only).
     val lensCount = (lenses.size + if (tcAvailable) 1 else 0).coerceAtLeast(1)
     val lensSegW = ((screenWdp - 40.dp - 56.dp - 24.dp - 8.dp - 64.dp) / lensCount)
-        .coerceIn(44.dp, 52.dp)
+        .coerceIn(36.dp, 52.dp)
     val evChipW = (screenWdp - 40.dp - (lensSegW * lensCount + 8.dp) - 56.dp - 24.dp)
-        .coerceAtLeast(56.dp)
+        .coerceAtLeast(40.dp)
 
     // Hoisted descriptions — stringResource must not be called inside a semantics lambda.
     val shutterDesc = stringResource(R.string.shutter_take_photo)
@@ -412,7 +657,9 @@ private fun BottomDock(
     val lensDesc = stringResource(R.string.lens_control)
     val pickerDesc = stringResource(R.string.film_picker_open)
 
-    val films = Film.entries
+    // beta.73: Digital Sim lists only verified real-film stocks (Gold/Portra).
+    val digitalSim = remember { Prefs.engineMode } == EngineMode.DIGITAL_SIM
+    val films = Film.visibleFilms(digitalSim)
     val pagerState = rememberPagerState(initialPage = films.indexOf(film).coerceAtLeast(0)) { films.size }
 
     // Sync the pager to the (possibly restored) film BEFORE the selection effect
@@ -425,8 +672,10 @@ private fun BottomDock(
     }
     LaunchedEffect(pagerState.currentPage) {
         val selected = films[pagerState.currentPage]
-        if (selected != film) onFilmSelected(selected)
-        if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        if (selected != film) {
+            onFilmSelected(selected)
+            if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
     }
 
     val navBottom = with(LocalDensity.current) { WindowInsets.navigationBars.getBottom(this).toDp() }
@@ -461,7 +710,8 @@ private fun BottomDock(
                 segWidth = lensSegW,
                 lenses = lenses,
                 lens = lens,
-                enabled = !switching,
+                enabled = !switching && !capturing,
+                reduceMotion = reduceMotion,
                 lensMm = lensMm,
                 accent = accent,
                 inactive = inactive,
@@ -490,7 +740,7 @@ private fun BottomDock(
                 pageSpacing = 8.dp,
                 flingBehavior = PagerDefaults.flingBehavior(
                     state = pagerState,
-                    snapAnimationSpec = spring(dampingRatio = 1f, stiffness = 400f),
+                    snapAnimationSpec = if (reduceMotion) tween(120) else spring(dampingRatio = 1f, stiffness = 400f),
                 ),
             ) { page ->
                 val f = films[page]
@@ -516,13 +766,13 @@ private fun BottomDock(
                             }
                         }
                         .semantics {
-                            contentDescription = if (page == pagerState.currentPage) "Film ${f.label}. $pickerDesc" else "Film ${f.label}"
+                            contentDescription = if (page == pagerState.currentPage) "Film ${f.displayLabel(digitalSim)}. $pickerDesc" else "Film ${f.displayLabel(digitalSim)}"
                         },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
                     Text(
-                        text = f.label,
+                        text = f.displayLabel(digitalSim),
                         fontFamily = FilmTokens.displayFont(),
                         color = lerp(inactive, Color(f.accentArgb), t),
                         fontSize = (17.0 + 6.0 * t).sp,
@@ -591,6 +841,7 @@ private fun BottomDock(
             }
 
             var pressed by remember { mutableStateOf(false) }
+            val shutterEnabledState by rememberUpdatedState(shutterEnabled)
             val discScale by animateFloatAsState(
                 targetValue = if (pressed) 0.9f else 1f,
                 animationSpec = if (reduceMotion) tween(100) else spring(dampingRatio = 0.7f, stiffness = 500f),
@@ -609,10 +860,16 @@ private fun BottomDock(
                                 tryAwaitRelease()
                                 pressed = false
                             },
-                            onTap = { onShutter() },
+                            onTap = { if (shutterEnabledState) onShutter() },
                         )
                     }
-                    .semantics { contentDescription = shutterDesc },
+                    .semantics {
+                        contentDescription = shutterDesc
+                        role = Role.Button
+                        if (shutterEnabledState) {
+                            onClick { onShutter(); true }
+                        }
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Box(
@@ -634,7 +891,7 @@ private fun BottomDock(
 }
 
 /** Glass circular button — #1C1C1E @85%, 1dp white @12% border, thin rounded outline icon. */
-enum class DockIcon { INFO, SETTINGS, FLASH, GRID }
+enum class DockIcon { INFO, SETTINGS, FLASH, GRID, HDR_BRACKET }
 
 /** Glass circular button — Lucide pack icon (see AppIcons in IosChrome). */
 @Composable
@@ -662,6 +919,7 @@ private fun GlassIconButton(
                 DockIcon.SETTINGS -> com.filmcamera.ui.AppIcons.Settings
                 DockIcon.FLASH -> com.filmcamera.ui.AppIcons.Zap
                 DockIcon.GRID -> com.filmcamera.ui.AppIcons.Grid
+                DockIcon.HDR_BRACKET -> com.filmcamera.ui.AppIcons.Layers
             },
             tint = tint,
             modifier = Modifier.size(22.dp),
@@ -679,6 +937,7 @@ private fun LensCapsule(
     lenses: Set<CameraLens>,
     lens: CameraLens,
     enabled: Boolean = true,
+    reduceMotion: Boolean = false,
     lensMm: Map<CameraLens, Int>,
     accent: Color,
     inactive: Color,
@@ -703,12 +962,12 @@ private fun LensCapsule(
     // Critically damped spring (1f) so the pill settles without overshoot oscillation.
     val pillX by animateDpAsState(
         targetValue = 4.dp + segW * selectedIdx,
-        animationSpec = spring(dampingRatio = 1f, stiffness = 650f),
+        animationSpec = if (reduceMotion) tween(100) else spring(dampingRatio = 1f, stiffness = 650f),
         label = "lensPillX",
     )
     Box(
         modifier = Modifier
-            .width(segW * segCount + 8.dp)
+            .width(segW * segCount.coerceAtLeast(1) + 8.dp)
             .height(56.dp)
             .clip(RoundedCornerShape(50))
             .background(Color(0xFF1C1C1E).copy(alpha = 0.85f))
@@ -728,6 +987,14 @@ private fun LensCapsule(
             modifier = Modifier.padding(horizontal = 4.dp).height(56.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (ordered.isEmpty()) {
+                Box(
+                    modifier = Modifier.width(segW).height(56.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("—", color = inactive, fontSize = 13.sp, style = FilmTokens.DataTextStyle)
+                }
+            }
             ordered.forEach { l ->
                 val mm = mmOf(l)
                 val selected = l == lens
@@ -737,15 +1004,19 @@ private fun LensCapsule(
                         .height(56.dp)
                         .clip(RoundedCornerShape(50))
                         .clickable(enabled = enabled) {
-                            if (hapticsOn) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (runCatching { Prefs.haptics }.getOrDefault(true)) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onLensSelected(l)
                         }
-                        .semantics { contentDescription = "$mm millimeter" },
+                        .semantics {
+                            contentDescription = "$mm millimeter"
+                            this.selected = selected
+                            role = Role.Tab
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = "${mm}mm",
-                        color = if (selected) accent else inactive,
+                        color = if (selected) accent else inactive.copy(alpha = if (enabled) 1f else 0.55f),
                         fontSize = 13.sp,
                         style = FilmTokens.DataTextStyle,
                         maxLines = 1,
@@ -821,13 +1092,20 @@ private fun EvChip(
     }
     val chipDesc = announced(value)
 
+    // pointerInput(Unit) below never relaunches: read the CURRENT value/onValue
+    // through updated state, or the second drag of a visit uses a stale baseline
+    // and EV jumps against the finger.
+    val currentValue by rememberUpdatedState(value)
+    val currentOnValue by rememberUpdatedState(onValue)
+
     fun applySteps(steps: Int) {
         val clamped = steps.coerceIn(-6, 6)
         val newValue = clamped / 3f
-        if (newValue != value) {
-            onValue(newValue)
+        val cur = currentValue
+        if (newValue != cur) {
+            currentOnValue(newValue)
             if (hapticsOn) {
-                val crossedZero = (value > 0f && newValue <= 0f) || (value < 0f && newValue >= 0f)
+                val crossedZero = (cur > 0f && newValue <= 0f) || (cur < 0f && newValue >= 0f)
                 haptic.performHapticFeedback(
                     if (crossedZero) HapticFeedbackType.Confirm else HapticFeedbackType.TextHandleMove
                 )
@@ -856,7 +1134,7 @@ private fun EvChip(
                         dragging = true
                         startX = it.x
                         dragPx = 0f
-                        startSteps = kotlin.math.round(value * 3).toInt()
+                        startSteps = kotlin.math.round(currentValue * 3).toInt()
                     },
                     onHorizontalDrag = { change, _ ->
                         change.consume()
@@ -902,7 +1180,7 @@ private fun EvChip(
     }
 }
 
-/** Focus reticle — iOS-style yellow corner brackets centred exactly on the tap point. */
+/** Focus reticle — slim square outline centred exactly on the tap point (iOS-style yellow when focused, no centre dot). */
 @Composable
 private fun FocusReticle(xFraction: Float, yFraction: Float, focused: Boolean, failed: Boolean) {
     val color = when {
@@ -914,26 +1192,22 @@ private fun FocusReticle(xFraction: Float, yFraction: Float, focused: Boolean, f
         val density = LocalDensity.current
         val cx = with(density) { (xFraction * maxWidth.toPx()) }
         val cy = with(density) { (yFraction * maxHeight.toPx()) }
-        val boxPx = with(density) { 72.dp.toPx() }
+        val boxPx = with(density) { 64.dp.toPx() }
         Canvas(
             modifier = Modifier
                 .absoluteOffset(
                     x = with(density) { (cx - boxPx / 2).toDp() },
                     y = with(density) { (cy - boxPx / 2).toDp() },
                 )
-                .size(72.dp),
+                .size(64.dp),
         ) {
-            val sw = 2.5.dp.toPx()
-            val inset = 14.dp.toPx() // corner length
-            val w = size.width; val h = size.height
-            val corners = listOf(
-                Offset(0f, inset) to Offset(0f, 0f), Offset(0f, 0f) to Offset(inset, 0f),
-                Offset(w - inset, 0f) to Offset(w, 0f), Offset(w, 0f) to Offset(w, inset),
-                Offset(w, h - inset) to Offset(w, h), Offset(w, h) to Offset(w - inset, h),
-                Offset(inset, h) to Offset(0f, h), Offset(0f, h) to Offset(0f, h - inset),
+            val sw = 1.5.dp.toPx()
+            drawRect(
+                color = color,
+                topLeft = Offset(sw / 2, sw / 2),
+                size = androidx.compose.ui.geometry.Size(size.width - sw, size.height - sw),
+                style = Stroke(width = sw),
             )
-            corners.forEach { (a, b) -> drawLine(color, a, b, sw, cap = androidx.compose.ui.graphics.StrokeCap.Round) }
-            drawCircle(color, radius = 2.dp.toPx(), center = Offset(w / 2, h / 2))
         }
     }
 }
@@ -959,7 +1233,7 @@ private fun GridOverlay(type: GridType) {
 
 /** S2 film info sheet. */
 @Composable
-private fun FilmInfoContent(film: Film) {
+private fun FilmInfoContent(film: Film, digitalSim: Boolean = false) {
     val context = LocalContext.current
     val (descRes, bestRes) = when (film) {
         Film.PORTRA_400 -> R.string.film_portra_desc to R.string.film_portra_best
@@ -968,6 +1242,7 @@ private fun FilmInfoContent(film: Film) {
         Film.CLASSIC_CHROME -> R.string.film_chrome_desc to R.string.film_chrome_best
         Film.EKTAR_100 -> R.string.film_ektar_desc to R.string.film_ektar_best
         Film.PORTRA_800 -> R.string.film_portra800_desc to R.string.film_portra800_best
+        Film.PORTRA_800_PUSH1, Film.PORTRA_800_PUSH2 -> R.string.film_portra800_desc to R.string.film_portra800_best
         Film.PRO_400H -> R.string.film_pro400h_desc to R.string.film_pro400h_best
         Film.VELVIA_100 -> R.string.film_velvia_desc to R.string.film_velvia_best
         Film.KODACHROME_64 -> R.string.film_kodachrome_desc to R.string.film_kodachrome_best
@@ -980,19 +1255,26 @@ private fun FilmInfoContent(film: Film) {
         Film.VISION3_200T -> R.string.film_vision200t_desc to R.string.film_vision200t_best
         Film.VISION3_500T -> R.string.film_vision500t_desc to R.string.film_vision500t_best
         Film.VERITA_200D -> R.string.film_verita200d_desc to R.string.film_verita200d_best
+        Film.BASTIBE_PROVIA -> R.string.film_chrome_desc to R.string.film_chrome_best
+        Film.BASTIBE_ASTIA -> R.string.film_ektachrome_desc to R.string.film_ektachrome_best
+        Film.BASTIBE_PRONEGHI -> R.string.film_portra_desc to R.string.film_portra_best
+        Film.BASTIBE_PRONEGSTD -> R.string.film_portra160_desc to R.string.film_portra160_best
     }
     val glowLevel by produceState(initialValue = -1, film) {
-        value = runCatching {
-            val text = context.assets.open("packs/${film.profileId}/scalars.json").bufferedReader().readText()
-            val arr = org.json.JSONObject(text).getJSONObject("halation").getJSONArray("halation_strength")
-            val s0 = arr.optDouble(0, 0.05)
-            when { s0 < 0.03 -> 1; s0 < 0.065 -> 2; else -> 3 }
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val text = context.assets.open("packs/${film.profileId}/scalars.json").bufferedReader().use { it.readText() }
+                val arr = org.json.JSONObject(text).getJSONObject("halation").getJSONArray("halation_strength")
+                val s0 = arr.optDouble(0, 0.05)
+                when { s0 < 0.03 -> 1; s0 < 0.065 -> 2; else -> 3 }
+            }
         }.getOrDefault(when (film) {
-            Film.PORTRA_400, Film.EKTAR_100, Film.PORTRA_800, Film.PRO_400H,
+            Film.PORTRA_400, Film.EKTAR_100, Film.PORTRA_800, Film.PORTRA_800_PUSH1, Film.PORTRA_800_PUSH2, Film.PRO_400H,
             Film.PORTRA_160, Film.VISION3_50D, Film.VISION3_250D, Film.VISION3_200T -> 1
             Film.GOLD_200, Film.FUJI_C200, Film.XTRA_400, Film.ULTRAMAX_400 -> 3
             Film.CLASSIC_CHROME, Film.VELVIA_100, Film.KODACHROME_64,
-            Film.EKTACHROME_100, Film.VISION3_500T, Film.VERITA_200D -> 2
+            Film.EKTACHROME_100, Film.VISION3_500T, Film.VERITA_200D,
+            Film.BASTIBE_PROVIA, Film.BASTIBE_ASTIA, Film.BASTIBE_PRONEGHI, Film.BASTIBE_PRONEGSTD -> 2
         })
     }
     val grainLevel = when (film) {
@@ -1002,7 +1284,7 @@ private fun FilmInfoContent(film: Film) {
         else -> 2
     }
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp)) {
-        Text(film.label, style = MaterialTheme.typography.titleLarge.copy(fontFamily = FilmTokens.displayFont()),
+        Text(film.displayLabel(digitalSim), style = MaterialTheme.typography.titleLarge.copy(fontFamily = FilmTokens.displayFont()),
             color = FilmTokens.OnSurface)
         Box(modifier = Modifier.padding(top = 4.dp).width(48.dp).height(3.dp)
             .background(Color(film.accentArgb), RoundedCornerShape(2.dp)))
@@ -1015,7 +1297,13 @@ private fun FilmInfoContent(film: Film) {
         Row(modifier = Modifier.padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.glow_label), style = FilmTokens.BodyStyle, color = FilmTokens.OnSurface,
                 modifier = Modifier.width(64.dp))
-            LevelBars(glowLevel.coerceIn(1, 3), Color(film.accentArgb))
+            // -1 = still loading: reserve the row height but draw nothing yet
+            // (drawing level 1 briefly then jumping was a visible wrong-data flash).
+            if (glowLevel >= 0) {
+                LevelBars(glowLevel.coerceIn(1, 3), Color(film.accentArgb))
+            } else {
+                Box(modifier = Modifier.size(width = 36.dp, height = 14.dp))
+            }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.grain_label), style = FilmTokens.BodyStyle, color = FilmTokens.OnSurface,
@@ -1023,7 +1311,7 @@ private fun FilmInfoContent(film: Film) {
             LevelBars(grainLevel.coerceIn(1, 3), Color(film.accentArgb))
         }
         Text(stringResource(R.string.simulated_from_data), style = FilmTokens.CaptionStyle,
-            color = FilmTokens.OnSurfaceMuted, modifier = Modifier.padding(top = 16.dp, bottom = 32.dp))
+            color = FilmTokens.OnSurfaceMuted, modifier = Modifier.padding(top = 16.dp, bottom = 8.dp))
     }
 }
 

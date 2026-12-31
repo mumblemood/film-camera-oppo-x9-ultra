@@ -8,9 +8,18 @@ scanner B/W corrections off, unsharp off). Runtime scalars ship in scalars.json.
 
 Working space is LINEAR ProPhoto RGB end-to-end (LUT-A input and LUT-C/C' output):
 one pack serves both sRGB and Display P3 encodes (runtime converts at save).
-B/W-point scalars (m/q) are stock-constant (color_reference.py) — computed here
-from the reference service with corrections forced ON, exported, applied at
-runtime as a per-pixel Y scalar (scaling XYZ == scaling linear RGB).
+B/W-point scalars (m/q) map the BAKED scan-path endpoints onto linear
+white/black targets as a per-pixel Y scalar at runtime (scaling XYZ == scaling
+linear RGB):
+  Path N: paper curve d_min (white) / d_max (black) -> cmy_print -> rgb_out
+          targets sRGB-encoded 0.95 white / 0.01 black (linear 0.8900 / 0.000774;
+          spec §8.4 diffuse white 235-245, leaves 255 highlight headroom)
+  Path P: film density 0 (white) / film curve d_max (black) -> cmy_film -> rgb_out
+          targets linear 1.0 / 0.0 (slides clip honestly)
+(The reference service's non-lut y_white/y_black include print-exposure
+compensation that lut_mode disables, so they only reached ~0.84 linear / ~236
+sRGB on the baked path — see docs/VERIFY.md.) Filming exposure factor for
+Path P still comes from the reference service.
 
 Outputs per pack dir:
   lut_a.f16       log10(linear ProPhoto) grid -> LINEAR film layer raw (pre-halation)
@@ -78,38 +87,99 @@ def run_tap(pipeline, points, inject: str, collect: str, chunk: int = 200_000):
     return np.concatenate(outs, axis=0)
 
 
-def compute_bw_scalars(film_id: str, print_id: str | None, positive: bool):
-    """m/q for black_white_xyz_correction with BOTH corrections on, mirroring
-    ColorReferenceService._correction_fucntion. Fails loud if refs unset."""
+def prophoto_y_row() -> tuple[float, float, float]:
+    """Y row of linear ProPhoto RGB -> XYZ (D50), derived from the published
+    primaries/whitepoint exactly as cpp/color.h rgbToXyz(kProPhotoPrim, kD50)."""
     import numpy as np
-    from spektrafilm.runtime.params_builder import digest_params, init_params
-    from spektrafilm.runtime.pipeline import SimulationPipeline
+    primaries = [(0.7347, 0.2653), (0.1596, 0.8404), (0.0366, 0.0001)]
+    white = (0.3457, 0.3585)
 
-    params = init_params(film_profile=film_id, print_profile=print_id or film_id)
-    params.io.scan_film = positive
-    params.io.output_color_space = WORKING_GAMUT
-    params.io.output_cctf_encoding = False
-    params.scanner.white_correction = True
-    params.scanner.black_correction = True
-    params = digest_params(params)  # NOT lut_mode (that would force corrections off)
-    pipeline = SimulationPipeline(params)
-    # 1px neutral run triggers filming/printing correction ref updates end-to-end.
-    pipeline.process(np.full((1, 1, 3), 0.18), inject="rgb_in", collect="rgb_out")
-    svc = pipeline._color_reference_service
-    if svc._y_black is None or svc._y_white is None:
-        raise RuntimeError(
-            "B/W reference densities not computed by reference service — refusing to guess m/q. "
-            "Inspect ColorReferenceService._update_cmy_black_white_references for this stock/path.")
-    y_black = float(np.asarray(svc._y_black, dtype=np.float64).reshape(-1)[0])
-    y_white = float(np.asarray(svc._y_white, dtype=np.float64).reshape(-1)[0])
-    white_level, black_level = float(svc._white_level), float(svc._black_level)
+    def xy_to_xyz(x, y):
+        return np.array([x / y, 1.0, (1.0 - x - y) / y])
+
+    P = np.stack([xy_to_xyz(*p) for p in primaries], axis=1)  # columns = primaries
+    W = xy_to_xyz(*white)
+    S = np.linalg.solve(P, W)
+    M = P * S[None, :]
+    return tuple(float(v) for v in M[1])
+
+
+def compute_bw_scalars(film_id: str, print_id: str | None, positive: bool):
+    """m/q for black_white_xyz_correction calibrated against the BAKED scan path.
+
+    The reference service's own y_white/y_black (non-lut, print exposure
+    compensation active) do not match the tables we bake under lut_mode: paper
+    white in LUT-C has linear ProPhoto Y ~0.69-0.71, so its m/q left white at
+    ~0.84 linear (~236 sRGB) with a flat clipped highlight top. Measure white
+    and black through the same lut_mode taps that produce LUT-C / LUT-C':
+      Path N: cmy_print = paper curve d_min (paper white) / d_max (max black)
+      Path P: cmy_film  = 0 (clear film white) / film curve d_max (max density)
+    Y is linear ProPhoto luminance. Targets:
+      Path N: paper white -> sRGB 0.95 encoded (linear 0.8900, ~242 8-bit),
+              paper black -> sRGB 0.01 encoded (linear 0.000774, ~2 8-bit).
+              This is the spec §8.4 diffuse-white range (235-245) and leaves
+              highlight headroom below 255 so the baked film/paper shoulder
+              is not crushed into the top code values (mapping paper white to
+              1.0 clips all bright skies/walls flat to 255; beta.4 report).
+              The 0.4% runtime veiling glare then lifts the black floor to
+              ~15 and adds ~1-2 code values to highlights.
+      Path P: clear film white -> 1.0 / max density -> 0.0 (slides clip
+              honestly by design; unchanged).
+    The filming exposure correction (Path P) still comes from the reference
+    ColorReferenceService."""
+    import numpy as np
+
+    def srgb_decode_encoded(v: float) -> float:
+        """Linear-light value of an sRGB-encoded level (IEC 61966-2-1 EOTF)."""
+        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+    pipeline, params = make_pipeline(film_id, print_id, positive, lut_mode=True)
+    if positive:
+        white_pt = np.zeros(3)
+        black_pt = np.nanmax(np.asarray(params.film.data.density_curves, dtype=np.float64), axis=0)
+        inject = "cmy_film"
+    else:
+        paper_curves = np.asarray(params.print.data.density_curves, dtype=np.float64)
+        white_pt = np.nanmin(paper_curves, axis=0)
+        black_pt = np.nanmax(paper_curves, axis=0)
+        inject = "cmy_print"
+    rgb = run_tap(pipeline, np.stack([white_pt, black_pt]), inject, "rgb_out")
+    y_row = prophoto_y_row()
+    y_white = float(np.dot(y_row, rgb[0]))
+    y_black = float(np.dot(y_row, rgb[1]))
+    if positive:
+        white_level, black_level = 1.0, 0.0
+        target_desc = "linear white/black 1.0/0.0 (Path P clear film / max density)"
+    else:
+        white_level, black_level = srgb_decode_encoded(0.95), srgb_decode_encoded(0.01)
+        target_desc = "linear white/black 0.8900/0.000774 (sRGB-encoded 0.95/0.01; Path N paper white/black)"
     m = (white_level - black_level) / (y_white - y_black + 1e-10)
     q = black_level - m * y_black
-    filming_factor = float(np.asarray(svc.black_white_filming_exposure_correction()).reshape(-1)[0])  # Path P only; 1.0 for negatives
+
+    filming_factor = 1.0
+    if positive:
+        from spektrafilm.runtime.params_builder import digest_params, init_params
+        from spektrafilm.runtime.pipeline import SimulationPipeline
+
+        params = init_params(film_profile=film_id, print_profile=print_id or film_id)
+        params.io.scan_film = True
+        params.io.output_color_space = WORKING_GAMUT
+        params.io.output_cctf_encoding = False
+        params.scanner.white_correction = True
+        params.scanner.black_correction = True
+        params = digest_params(params)
+        pipeline = SimulationPipeline(params)
+        # 1px neutral run triggers the filming correction reference update.
+        pipeline.process(np.full((1, 1, 3), 0.18), inject="rgb_in", collect="rgb_out")
+        filming_factor = float(np.asarray(
+            pipeline._color_reference_service.black_white_filming_exposure_correction(),
+            dtype=np.float64).reshape(-1)[0])
+
     return {"enabled": True, "white_level": white_level, "black_level": black_level,
             "y_black": y_black, "y_white": y_white, "m": m, "q": q,
             "filming_exposure_factor": filming_factor,
-            "note": "Runtime: Ycorr=clip(m*Y+q,0,1); scale=Ycorr/max(Y,1e-10) applied to linear RGB (== XYZ scaling). Filming factor multiplies linear layer raw before log10 (Path P)."}
+            "calibration": f"baked scan-path endpoints (lut_mode taps) vs {target_desc}",
+            "note": "Runtime: Ycorr=clamp(m*Y+q,0,1) (reference clip); scale=Ycorr/max(Y,1e-10) applied to linear RGB (== XYZ scaling). Filming factor multiplies linear layer raw before log10 (Path P)."}
 
 
 def compute_print_factors(film_id: str, print_id: str) -> list[float]:
@@ -278,6 +348,9 @@ def main() -> int:
     _p.io.scan_film = args.positive
     _p = _digest(_p)
     h, g = _p.film_render.halation, _p.film_render.grain
+    # Develop-parity: low-level stock values are exactly the pinned reference
+    # digest (including its use/antihalation presets and DIR stock overrides).
+    # No app-specific per-stock gain, gamma or halation overrides are applied.
     scalars = {
         "note": "Runtime-applied scalars (NOT baked). B/W corrections ON (our DECISION, spec §8.4/§8.1-P); boost uses frame max.",
         "density_curve_gamma": float(_p.film_render.density_curve_gamma),
@@ -295,10 +368,15 @@ def main() -> int:
             "halation_renormalize": bool(h.halation_renormalize),
         },
         "dir_couplers": {
-            "active": bool(dc.active), "amount": float(dc.amount),
+            # Diffusion scalars from the NON-lut digest (_p): lut_mode zeroes
+            # diffusion_size_um (params_builder deactivate-spatial), which
+            # previously baked F24=0 and silently disabled runtime DIR spatial
+            # blur in every pack (beta.47 fix; matrix itself was unaffected).
+            "active": bool(_p.film_render.dir_couplers.active), "amount": float(_p.film_render.dir_couplers.amount),
             "matrix": [[float(x) for x in row] for row in matrix],
-            "diffusion_size_um": float(dc.diffusion_size_um), "diffusion_tail_um": float(dc.diffusion_tail_um),
-            "diffusion_tail_weight": float(dc.diffusion_tail_weight),
+            "diffusion_size_um": float(_p.film_render.dir_couplers.diffusion_size_um),
+            "diffusion_tail_um": float(_p.film_render.dir_couplers.diffusion_tail_um),
+            "diffusion_tail_weight": float(_p.film_render.dir_couplers.diffusion_tail_weight),
         },
         "grain": {
             "active": bool(g.active), "sublayers_active": bool(g.sublayers_active),
@@ -318,6 +396,13 @@ def main() -> int:
     }
     (outdir / "wires.json").write_text(json.dumps(wires, indent=2))
     (outdir / "scalars.json").write_text(json.dumps(scalars, indent=2))
+    # Small spectral profiles + exact reference GUI defaults used by the
+    # develop-parity runtime. These are not LUT-creator artifacts: they are the
+    # pinned profile arrays needed to rebuild the reference's own 17^3 runtime
+    # enlarger/scanner LUTs when a spectral control changes.
+    from spektra_export import write_defaults, write_profile
+    write_profile(outdir / "spectral.bin", args.film, args.print_id)
+    write_defaults(outdir / "defaults.kv", args.film, args.print_id)
     write_pack_bin(outdir, args, wires, scalars)
 
     hh = hashlib.sha256()

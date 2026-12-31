@@ -15,8 +15,9 @@ packs/
 *.f32
 __pycache__/
 
-# Baked packs are CI artifacts (regenerated from pinned reference)
+# Baked packs and exported Spektrafilm spectral data are CI artifacts
 app/src/main/assets/packs/
+app/src/main/assets/spektra/
 *.o
 # Owner-supplied on-device calibration shots (large JPEGs/DNGs; local only)
 debug/

@@ -9,6 +9,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.pow
 
 /**
  * Small per-film display LUTs for the film picker (fork addition, see cpp/preview.h).
@@ -26,48 +27,70 @@ object FilmPreviewLut {
         true
     }.getOrDefault(false)
 
-    private external fun nativeBakePreviewLut(packDir: String, size: Int, filmEv: Float, sceneEv: Float): ByteArray?
+    private external fun nativeBakePreviewLut(packDir: String, size: Int, filmEv: Float, sceneEv: Float, digitalSim: Boolean): ByteArray?
 
-    private val cache = ConcurrentHashMap<Film, ByteArray>()
-    private val failed = ConcurrentHashMap.newKeySet<Film>()
+    private val cache = ConcurrentHashMap<Pair<Film, EngineMode>, ByteArray>()
+    private val failed = ConcurrentHashMap.newKeySet<Pair<Film, EngineMode>>()
     /** One bake at a time: each bake loads a full pack (several MB) for a moment. */
     private val bakeLock = Mutex()
 
     /** Returns the film's preview LUT, baking it on first use; null when the pack is missing. */
-    suspend fun lutFor(context: Context, film: Film): ByteArray? {
-        cache[film]?.let { return it }
-        if (!loaded || film in failed) return null
+    suspend fun lutFor(context: Context, film: Film, mode: EngineMode): ByteArray? {
+        val key = film to mode
+        cache[key]?.let { return it }
+        if (!loaded || key in failed) return null
         return bakeLock.withLock {
-            cache[film] ?: withContext(Dispatchers.IO) {
+            cache[key] ?: withContext(Dispatchers.IO) {
                 val engine = NativeFilmEngine(context.applicationContext)
-                val dir = engine.ensurePack(film.profileId)
+                val dir = engine.ensurePack(film.profileId, mode)
                 // Same exposure the develop applies on every shot (baseline lift); viewfinder
                 // brightness already contains the metered exposure and the EV wheel.
                 val lut = dir?.let {
                     runCatching {
-                        nativeBakePreviewLut(it.absolutePath, SIZE, Exposure.DEFAULT_DEVELOP_EV, 0f)
+                        nativeBakePreviewLut(it.absolutePath, SIZE, Exposure.DEFAULT_DEVELOP_EV, 0f, mode == EngineMode.DIGITAL_SIM)
                     }.getOrNull()
                 }?.takeIf { it.size == SIZE * SIZE * SIZE * 3 }
-                if (lut != null) cache[film] = lut else failed += film
+                if (lut != null) cache[key] = lut else failed += key
                 lut
             }
         }
     }
 
-    /** Applies [lut] to [src] (trilinear), returning a new ARGB bitmap of the same size. */
-    fun apply(src: Bitmap, lut: ByteArray): Bitmap {
+    /**
+     * Exposure gain the develop will give this frame. The Spektrafilm engine exposes every
+     * scene so that its mean luminance lands on mid grey; Digital mode has no auto exposure.
+     */
+    fun exposureGain(src: Bitmap, mode: EngineMode): Float {
+        if (mode == EngineMode.DIGITAL_SIM) return 1f
+        val px = IntArray(src.width * src.height)
+        src.getPixels(px, 0, src.width, 0, 0, src.width, src.height)
+        val lin = FloatArray(256) { srgbDecode(it / 255f) }
+        var sum = 0.0
+        for (p in px) sum += 0.2126f * lin[(p shr 16) and 0xFF] + 0.7152f * lin[(p shr 8) and 0xFF] + 0.0722f * lin[p and 0xFF]
+        val mean = sum / px.size.coerceAtLeast(1)
+        return (MID_GREY / mean.coerceAtLeast(1e-4)).toFloat().coerceIn(0.125f, 8f)
+    }
+
+    private const val MID_GREY = 0.184
+
+    private fun srgbDecode(e: Float): Float = if (e <= 0.04045f) e / 12.92f else ((e + 0.055f) / 1.055f).pow(2.4f)
+    private fun srgbEncode(l: Float): Float = if (l <= 0.0031308f) 12.92f * l else 1.055f * l.pow(1f / 2.4f) - 0.055f
+
+    /** Applies [gain] (linear light) then [lut] (trilinear) to [src]; new ARGB bitmap of the same size. */
+    fun apply(src: Bitmap, lut: ByteArray, gain: Float = 1f): Bitmap {
         val w = src.width
         val h = src.height
         val px = IntArray(w * h)
         src.getPixels(px, 0, w, 0, 0, w, h)
         val n = SIZE
-        val scale = (n - 1) / 255f
+        // 8-bit channel value -> LUT coordinate, including the exposure gain.
+        val pos = FloatArray(256) { srgbEncode((srgbDecode(it / 255f) * gain).coerceIn(0f, 1f)) * (n - 1) }
         val stride = n * n * 3
         for (i in px.indices) {
             val p = px[i]
-            val rf = ((p shr 16) and 0xFF) * scale
-            val gf = ((p shr 8) and 0xFF) * scale
-            val bf = (p and 0xFF) * scale
+            val rf = pos[(p shr 16) and 0xFF]
+            val gf = pos[(p shr 8) and 0xFF]
+            val bf = pos[p and 0xFF]
             val r0 = rf.toInt().coerceAtMost(n - 2)
             val g0 = gf.toInt().coerceAtMost(n - 2)
             val b0 = bf.toInt().coerceAtMost(n - 2)

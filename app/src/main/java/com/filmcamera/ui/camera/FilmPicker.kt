@@ -57,8 +57,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.filmcamera.R
+import com.filmcamera.data.Prefs
 import com.filmcamera.domain.Film
 import com.filmcamera.domain.FilmPath
+import com.filmcamera.engine.EngineMode
 import com.filmcamera.engine.FilmPreviewLut
 import com.filmcamera.ui.theme.FilmTokens
 import kotlinx.coroutines.Dispatchers
@@ -102,7 +104,11 @@ internal fun FilmPickerSheet(
     val chart = remember { testChart(THUMB_EDGE) }
     var noViewfinder by remember { mutableStateOf(false) }
     // Current film first so the most relevant thumbnail appears first.
-    val order = remember(current) { listOf(current) + Film.entries.filter { it != current } }
+    // Same stocks and names as the carousel (Digital mode lists only its own).
+    val mode = remember { runCatching { Prefs.engineMode }.getOrDefault(EngineMode.SPEKTRAFILM) }
+    val digitalSim = mode == EngineMode.DIGITAL_SIM
+    val films = remember(digitalSim) { Film.visibleFilms(digitalSim) }
+    val order = remember(current, films) { films.sortedByDescending { it == current } }
 
     LaunchedEffect(source) {
         thumbs.clear()
@@ -110,11 +116,12 @@ internal fun FilmPickerSheet(
             val frame = if (source == PickerSource.VIEWFINDER) runCatching { captureViewfinder(THUMB_EDGE) }.getOrNull() else null
             noViewfinder = source == PickerSource.VIEWFINDER && frame == null
             val src = frame ?: chart
+            val gain = withContext(Dispatchers.Default) { FilmPreviewLut.exposureGain(src, mode) }
             for (film in order) {
                 if (!isActive) break
-                val lut = FilmPreviewLut.lutFor(context, film)
+                val lut = FilmPreviewLut.lutFor(context, film, mode)
                 val img = withContext(Dispatchers.Default) {
-                    (if (lut != null) FilmPreviewLut.apply(src, lut) else null)?.asImageBitmap()
+                    (if (lut != null) FilmPreviewLut.apply(src, lut, gain) else null)?.asImageBitmap()
                 }
                 if (img != null) thumbs[film] = img else thumbs.remove(film)
             }
@@ -205,8 +212,8 @@ internal fun FilmPickerSheet(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        items(Film.entries, key = { it.name }) { film ->
-                            GridCell(film, thumbs[film], film == current) { choose(film) }
+                        items(films, key = { it.name }) { film ->
+                            GridCell(film, film.displayLabel(digitalSim), thumbs[film], film == current) { choose(film) }
                         }
                     }
                     PickerLayout.LIST -> LazyColumn(
@@ -214,8 +221,8 @@ internal fun FilmPickerSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        items(Film.entries, key = { it.name }) { film ->
-                            ListRow(film, thumbs[film], film == current) { choose(film) }
+                        items(films, key = { it.name }) { film ->
+                            ListRow(film, film.displayLabel(digitalSim), thumbs[film], film == current) { choose(film) }
                         }
                     }
                 }
@@ -259,8 +266,8 @@ private fun Thumb(film: Film, image: ImageBitmap?, selected: Boolean, modifier: 
 }
 
 @Composable
-private fun GridCell(film: Film, image: ImageBitmap?, selected: Boolean, onClick: () -> Unit) {
-    val desc = "Film ${film.label}"
+private fun GridCell(film: Film, label: String, image: ImageBitmap?, selected: Boolean, onClick: () -> Unit) {
+    val desc = "Film $label"
     Column(
         modifier = Modifier
             .clip(RoundedCornerShape(12.dp))
@@ -270,7 +277,7 @@ private fun GridCell(film: Film, image: ImageBitmap?, selected: Boolean, onClick
     ) {
         Thumb(film, image, selected, Modifier.fillMaxWidth())
         Text(
-            text = film.label,
+            text = label,
             color = if (selected) Color(film.accentArgb) else FilmTokens.OnSurface,
             fontSize = 14.sp,
             maxLines = 1,
@@ -287,8 +294,8 @@ private fun GridCell(film: Film, image: ImageBitmap?, selected: Boolean, onClick
 }
 
 @Composable
-private fun ListRow(film: Film, image: ImageBitmap?, selected: Boolean, onClick: () -> Unit) {
-    val desc = "Film ${film.label}"
+private fun ListRow(film: Film, label: String, image: ImageBitmap?, selected: Boolean, onClick: () -> Unit) {
+    val desc = "Film $label"
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -303,7 +310,7 @@ private fun ListRow(film: Film, image: ImageBitmap?, selected: Boolean, onClick:
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                text = film.label,
+                text = label,
                 color = if (selected) Color(film.accentArgb) else FilmTokens.OnSurface,
                 fontSize = 17.sp,
                 maxLines = 1,
@@ -364,7 +371,7 @@ private fun bestRes(film: Film): Int = when (film) {
     Film.FUJI_C200 -> R.string.film_c200_best
     Film.CLASSIC_CHROME -> R.string.film_chrome_best
     Film.EKTAR_100 -> R.string.film_ektar_best
-    Film.PORTRA_800 -> R.string.film_portra800_best
+    Film.PORTRA_800, Film.PORTRA_800_PUSH1, Film.PORTRA_800_PUSH2 -> R.string.film_portra800_best
     Film.PRO_400H -> R.string.film_pro400h_best
     Film.VELVIA_100 -> R.string.film_velvia_best
     Film.KODACHROME_64 -> R.string.film_kodachrome_best
@@ -377,6 +384,10 @@ private fun bestRes(film: Film): Int = when (film) {
     Film.VISION3_200T -> R.string.film_vision200t_best
     Film.VISION3_500T -> R.string.film_vision500t_best
     Film.VERITA_200D -> R.string.film_verita200d_best
+    Film.BASTIBE_PROVIA -> R.string.film_chrome_best
+    Film.BASTIBE_ASTIA -> R.string.film_ektachrome_best
+    Film.BASTIBE_PRONEGHI -> R.string.film_portra_best
+    Film.BASTIBE_PRONEGSTD -> R.string.film_portra160_best
 }
 
 /**

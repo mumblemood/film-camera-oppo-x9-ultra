@@ -42,11 +42,13 @@
     <string name="roll_title">Roll</string>
     <string name="roll_empty">No photos yet. Take your first shot.</string>
     <string name="back_to_camera">Back to camera</string>
+    <string name="back_action">Back</string>
     <string name="share">Share</string>
     <string name="delete">Delete</string>
-    <string name="compare_hold">Hold to compare</string>
+    <string name="compare_hold">Tap to compare raw</string>
     <string name="redevelop_as">Re-develop</string>
     <string name="redevelop_unavailable">Original RAW not kept for this photo.</string>
+    <string name="redevelop_need_keep_raw">Enable Keep RAW (DNG) in Settings first to re-develop photos.</string>
     <string name="redevelop_exposure">Exposure</string>
     <string name="redevelop_ev_reset">Reset exposure</string>
     <string name="settings_title">Settings</string>
@@ -63,7 +65,22 @@
     <string name="preview_section">Preview</string>
     <string name="about_section">About</string>
     <string name="version_format">Version %1$s</string>
-    <string name="licenses_text">Film modeling powered by spektrafilm (GPLv3 code; profiles/data CC BY-SA 4.0 with attribution — see docs/adr/0001 in the source repository). This app is GPLv3. AndroidX / Jetpack Compose / CameraX (Apache-2.0). Kotlin (Apache-2.0). Icons: Lucide (ISC License, https://lucide.dev). Kodak, Portra, Gold and Fujifilm are trademarks of their owners; film names are used as plain descriptive labels only.</string>
+    <string name="licenses_text">Film Camera is licensed under the GNU General Public License v3.0 (see LICENSE).
+
+Third-party code and data:
+• spektrafilm — GPL v3 (code), CC BY-SA 4.0 (profiles/data), with attribution.
+• bastibe LUTs (Digital Sim) — GPL-3.0.
+• t3mujinpack HaldCLUTs — MIT (Copyright (c) 2017 Joao Almeida).
+• PoLUT Kodak Gold 200 cascade LUT — GPL-3.0.
+• Halation model follows koellmann/film-lab — MIT, with coefficients recalibrated from published data.
+• AndroidX / Jetpack Compose / CameraX — Apache License 2.0.
+• Kotlin — Apache License 2.0.
+• libjpeg-turbo — IJG + Modified (3-clause) BSD.
+• Lucide icons — ISC License (https://lucide.dev).
+
+Kodak, Portra, Gold, Fujifilm and other film names are trademarks of their owners; used as plain descriptive labels only.
+
+Source: https://github.com/ngocthanhgl/film-camera</string>
 
     <!-- Film info sheets (S2, owner copy §11.4) -->
     <string name="film_portra_desc">Natural skin, soft contrast, gentle colour, very little glow.</string>
@@ -117,4 +134,23 @@
     <string name="develop">Develop</string>
     <string name="delete_confirm">Delete this photo? The original RAW is kept.</string>
     <string name="cancel">Cancel</string>
+    <string name="look_copy">Copy look</string>
+    <string name="look_paste">Paste look</string>
+    <string name="look_reset_all">Reset all</string>
+    <string name="look_copied">Look copied — %1$s</string>
+    <string name="look_pasted">Look pasted — %1$s</string>
+    <string name="look_paste_unavailable">This look can\'t be applied on this build.</string>
+    <string name="look_reset_confirm_title">Reset all</string>
+    <string name="look_reset_confirm_message">Reset all adjustments to stock defaults for %1$s? Your film and engine stay selected; rotation returns to Auto.</string>
+    <string name="look_reset_done">Reset to stock defaults</string>
+    <string name="reset">Reset</string>
+    <string name="check_for_updates">Check for updates</string>
+    <string name="update_checking">Checking…</string>
+    <string name="update_up_to_date">You\'re on the latest version (%1$s)</string>
+    <string name="update_check_failed">Couldn\'t check for updates. Try again.</string>
+    <string name="update_available_title">Update available</string>
+    <string name="update_available_message">Film Camera %1$s is available on GitHub Releases.</string>
+    <string name="later">Later</string>
+    <string name="view_release">View release</string>
+    <string name="update_open_failed">Couldn\'t open the release page.</string>
 </resources>

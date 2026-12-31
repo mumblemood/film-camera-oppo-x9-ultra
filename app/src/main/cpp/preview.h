@@ -21,4 +21,8 @@ namespace fc {
 int bakePreviewLut(const std::string& packDir, int size, float filmEv, float sceneEv,
                    std::vector<uint8_t>& out);
 
+// Same output layout for a Digital-mode pack (sim.bin + sim_lut.f16): fixed anchor
+// exposure + the pack's log-domain LUT. DR curve, glow and grain are skipped.
+int bakeSimPreviewLut(const std::string& packDir, int size, float filmEv, std::vector<uint8_t>& out);
+
 }  // namespace fc

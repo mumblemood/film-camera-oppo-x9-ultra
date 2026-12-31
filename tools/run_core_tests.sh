@@ -19,6 +19,12 @@ OUT="$(mktemp -d)/core-test.jar"
   app/src/main/java/com/filmcamera/domain/Exposure.kt \
   app/src/main/java/com/filmcamera/domain/CameraUiState.kt \
   app/src/main/java/com/filmcamera/domain/Teleconverter.kt \
+  app/src/main/java/com/filmcamera/domain/LensRoles.kt \
+  app/src/main/java/com/filmcamera/domain/ForkBuild.kt \
+  app/src/main/java/com/filmcamera/domain/DigitalSimDefaults.kt \
+  app/src/main/java/com/filmcamera/domain/SpektraDevelop.kt \
+  app/src/main/java/com/filmcamera/domain/JpegIcc.kt \
+  app/src/main/java/com/filmcamera/domain/AppVersion.kt \
   app/src/main/java/com/filmcamera/engine/FilmEngine.kt \
   core-test/CoreTestMain.kt \
   -include-runtime -d "$OUT"

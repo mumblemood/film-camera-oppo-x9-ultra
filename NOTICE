@@ -1,0 +1,48 @@
+Film Camera
+===========
+
+This project is licensed under the GNU General Public License v3.0
+(see LICENSE).
+
+Third-party data incorporated at bake time (fetched pinned and
+sha256-verified by bake/bake_sim.py, never shipped as-is):
+
+- bastibe LUTs used in Digital Sim (Mode B) colour cores for the
+  Fujifilm Provia 100F slot ("Classic Chrome" recipe) and the
+  Fujifilm Velvia 100 slot:
+  https://github.com/bastibe/Fujifilm-Auto-Settings-for-Darktable
+  @ 79a458ce9bc28c870091c978b829aaed8dbdb45a
+  (Fuji XTrans V8/classic_chrome.png, Fuji XTrans V8/velvia.png;
+  upstream README declares GPL, adopted here as GPL-3.0.)
+
+- t3mujinpack HaldCLUTs remain MIT (Copyright (c) 2017 Joao Almeida);
+  see their entries in bake/sim_sources.json and docs/VERIFY.md.
+
+- PoLUT Kodak Gold 200 cascade LUT used in Digital Sim (Mode B) colour
+  core for the Kodak Gold 200 slot:
+  https://github.com/TomPoczos/PoLUT
+  @ 8172157b6600394d718ea2091c501805b2108eb5
+  (LUTs/negative-gold-200/Gold200_Classic_Normal.cube, 33^3 Adobe RGB
+  cube; GPL-3.0 per upstream LICENSE, adopted here as GPL-3.0. The
+  cascade data was digitized by PoLUT from Kodak Alaris publication
+  PDFs -- Gold 200 negative curves E-7022, Portra Endura paper curves
+  -- independently of spektrafilm. Cube fetched pinned +
+  sha256-verified at bake time, sampled onto the log grid, never
+  shipped as-is. Supersedes the film-lab Hald core from the previous
+  local commit, which was never pushed and is no longer used.)
+
+- Halation model in Digital Sim (Mode B): additive threshold form
+  (scatter only above 0.70 linear luminance, soft-knee cap for RAW
+  highlights) follows koellmann/film-lab filmlab/effects.py (MIT):
+  https://github.com/koellmann/film-lab
+  @ 3015fd3b2561d279d46bdadcabc3f2a3f5724188 (filmlab/effects.py,
+  film.py). Coefficients recalibrated to the measured halation of
+  Montmea, "Study of film texture" (ENS Louis-Lumiere / ARRI master's
+  thesis, 2023, Kodak Vision3 500T edge-spread measurement: filter-
+  corrected coefficients R~0.139 G~0.077 B~0.046, sigma ~36um on a
+  24mm cine frame) with stills-film sigma geometry (65um/36mm);
+  Gold-specific relative halation values (intensity / radius /
+  tint ratios vs Vision3 500T) consulted from the published-data
+  dossiers at https://filmlabpro.com/published-data (Kodak Gold
+  200 dossier, source Kodak F-4017); see engine.cpp Mode B halation
+  block and docs/VERIFY.md.

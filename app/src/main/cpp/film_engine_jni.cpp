@@ -4,6 +4,9 @@
 #include <jni.h>
 #include <android/log.h>
 
+#include <algorithm>
+#include <cmath>
+#include <new>
 #include <string>
 
 #include "engine.h"
@@ -27,15 +30,28 @@ Java_com_filmcamera_engine_NativeFilmEngine_nativeDevelop(
     jstring dngPath, jstring outputPath,
     jstring profileId, jstring paperProfileId,
     jfloat filmEv, jfloat appliedAeBiasEv, jfloat kDevice,
-    jint gamut, jboolean png16, jstring assetsDir, jint rotationDegrees, jfloat sceneEv,
-    jfloat halationScale, jfloat grainScale, jfloat bloomScale, jfloat caScale) {
+    jint gamut, jstring assetsDir, jint rotationDegrees, jfloat sceneEv,
+    jfloat halationScale, jfloat grainScale, jfloat bloomScale, jfloat caScale,
+    jboolean autoPrintExposure, jfloat printExposureCompensationEv,
+    jfloat scatterScale, jfloat halationSize, jfloat boostScale, jfloat grainSize,
+    jfloat dirAmount, jfloat dirSpread, jfloat unsharpScale, jboolean bwCorrection,
+    jfloat printGamma, jfloat printGammaR, jfloat printGammaG, jfloat printGammaB,
+    jfloat lensBlurUm, jfloat scannerBlurUm,
+    jboolean scannerWhiteCorrection, jboolean scannerBlackCorrection, jfloat scannerWhiteLevel, jfloat scannerBlackLevel,
+    jfloat densityCurveGamma, jfloat glarePercent, jfloat glareRoughness, jfloat glareBlur,
+    jfloat viewGlare,
+    jfloat preflashExposure, jfloat preflashM, jfloat preflashY,
+    jfloat filtrationM, jfloat filtrationY,
+    jfloat diffusionStrength, jint diffusionFamily, jfloat diffusionSize, jfloat diffusionWarmth,
+    jint starFilterType, jint engineMode, jint drMode, jfloat drGainEv, jfloat wbShiftR, jfloat wbShiftB, jfloat claritySteps,
+    jstring spektraOverrides, jfloat resolutionScale) {
   (void)paperProfileId;  // pack selection is by film profile dir; paper encoded in pack choice
   if (!dngPath || !outputPath || !profileId || !assetsDir) return -2;
-  if (png16) {
-    LOGE("16-bit PNG not supported yet (JPEG path only)");
-    return -3;
-  }
-  std::string packDir = jstr(env, assetsDir) + "/packs/" + jstr(env, profileId);
+  // Modes: 0 Spektra (physics packs), 1 Digital (sim packs), 2 Spektra Beta
+  // (physics packs + scanner finish). Clamping to 1 previously routed Scanner
+  // captures into Digital and made the native scanner stage unreachable.
+  const int modeClamped = std::clamp((int)engineMode, 0, 2);
+  std::string packDir = jstr(env, assetsDir) + (modeClamped == 1 ? "/packs_sim/" : "/packs/") + jstr(env, profileId);
   // Progress callback via thiz.onNativeProgress(float) — best effort.
   jmethodID progressMid = nullptr;
   {
@@ -44,23 +60,81 @@ Java_com_filmcamera_engine_NativeFilmEngine_nativeDevelop(
     if (env->ExceptionCheck()) { env->ExceptionClear(); progressMid = nullptr; }
   }
   fc::EngineParams params;
-  params.filmEv = filmEv;
-  params.appliedAeBiasEv = appliedAeBiasEv;
-  params.kDevice = kDevice;
+  auto fin = [](float v, float fallback) { return std::isfinite(v) ? v : fallback; };
+  params.filmEv = fin(filmEv, 0.f);
+  params.appliedAeBiasEv = fin(appliedAeBiasEv, -0.3f);
+  params.kDevice = fin(kDevice, 1.f);
+  if (params.kDevice <= 0.f) params.kDevice = 1.f;
   params.gamut = gamut;
   params.rotationDegrees = rotationDegrees;
-  params.sceneEv = sceneEv;
-  params.halationScale = halationScale;
-  params.grainScale = grainScale;
-  params.bloomScale = bloomScale;
-  params.caScale = caScale;
+  params.sceneEv = fin(sceneEv, 0.f);
+  params.halationScale = fin(halationScale, 1.f);
+  params.grainScale = fin(grainScale, 1.f);
+  params.bloomScale = fin(bloomScale, 0.f);
+  params.caScale = fin(caScale, 0.f);
+  params.autoPrintExposure = autoPrintExposure != JNI_FALSE;
+  params.printExposureCompensationEv = fin(printExposureCompensationEv, 0.f);
+  params.scatterScale = fin(scatterScale, 1.f);
+  params.halationSize = fin(halationSize, 1.f);
+  params.boostScale = fin(boostScale, 1.f);
+  params.grainSize = fin(grainSize, 1.f);
+  params.dirAmount = fin(dirAmount, 1.f);
+  params.dirSpread = fin(dirSpread, 1.f);
+  params.unsharpScale = fin(unsharpScale, 1.f);
+  params.bwCorrection = bwCorrection != JNI_FALSE;
+  params.printGamma = fin(printGamma, 1.f);
+  params.printGammaR = fin(printGammaR, 1.f);
+  params.printGammaG = fin(printGammaG, 1.f);
+  params.printGammaB = fin(printGammaB, 1.f);
+  params.lensBlurUm = fin(lensBlurUm, 0.f);
+  params.scannerBlurUm = fin(scannerBlurUm, 6.f);
+  params.scannerWhiteCorrection = scannerWhiteCorrection != JNI_FALSE;
+  params.scannerBlackCorrection = scannerBlackCorrection != JNI_FALSE;
+  params.scannerWhiteLevel = fin(scannerWhiteLevel, 0.98f);
+  params.scannerBlackLevel = fin(scannerBlackLevel, 0.01f);
+  params.densityCurveGamma = fin(densityCurveGamma, 1.f);
+  params.glarePercent = fin(glarePercent, 0.03f);
+  params.glareRoughness = fin(glareRoughness, 0.7f);
+  params.glareBlur = fin(glareBlur, 0.5f);
+  params.viewGlare = fin(viewGlare, fc::kDefaultViewGlare);
+  params.preflashExposure = fin(preflashExposure, 0.f);
+  params.preflashM = fin(preflashM, 0.f);
+  params.preflashY = fin(preflashY, 0.f);
+  params.filtrationM = fin(filtrationM, 0.f);
+  params.filtrationY = fin(filtrationY, 0.f);
+  params.diffusionStrength = fin(diffusionStrength, 0.f);
+  params.diffusionFamily = diffusionFamily;
+  params.diffusionSize = fin(diffusionSize, 1.f);
+  params.diffusionWarmth = fin(diffusionWarmth, 0.f);
+  params.starFilterType = std::clamp((int)starFilterType, 0, 3);
+  params.engineMode = modeClamped;
+  params.drMode = (drMode == -1 || drMode == 100 || drMode == 200 || drMode == 400) ? (int)drMode : 0;
+  params.drGainEv = std::clamp(fin(drGainEv, 0.f), 0.f, 2.f);
+  params.wbShiftR = std::clamp(fin(wbShiftR, 1.f), 0.25f, 4.f);
+  params.wbShiftB = std::clamp(fin(wbShiftB, 1.f), 0.25f, 4.f);
+  params.claritySteps = std::clamp(fin(claritySteps, 0.f), -5.f, 5.f);
+  params.importedLutDir = jstr(env, assetsDir) + "/imported_fuji";  // beta.62 user LUTs (app-private)
+  params.spektraOverrides = jstr(env, spektraOverrides);
+  params.spektraCoreDir = jstr(env, assetsDir) + "/spektra";
+  params.resolutionScale = std::clamp(fin(resolutionScale, 1.0f), 0.1f, 1.0f);
+  params.useSpektraParity = (modeClamped == 0);
   auto cb = [&](float f) {
     if (progressMid) {
       env->CallVoidMethod(thiz, progressMid, (jfloat)f);
       if (env->ExceptionCheck()) env->ExceptionClear();
     }
   };
-  int rc = fc::developFilm(jstr(env, dngPath), jstr(env, outputPath), packDir, params, cb);
+  int rc;
+  try {
+    rc = fc::developFilm(jstr(env, dngPath), jstr(env, outputPath), packDir, params, cb);
+  } catch (const std::bad_alloc&) {
+    LOGE("developFilm bad_alloc pack=%s", packDir.c_str());
+    return -5;
+  } catch (...) {
+    // Never let a C++ exception cross JNI (it terminates the process).
+    LOGE("developFilm unknown exception pack=%s", packDir.c_str());
+    return -4;
+  }
   if (rc != 0) LOGE("developFilm rc=%d pack=%s", rc, packDir.c_str());
   return rc;
 }

@@ -35,8 +35,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -91,6 +95,7 @@ fun Hairline(modifier: Modifier = Modifier) {
 object AppIcons {
     val Back = com.filmcamera.R.drawable.ic_lucide_chevron_left
     val ChevronRight = com.filmcamera.R.drawable.ic_lucide_chevron_right
+    val ChevronDown = com.filmcamera.R.drawable.ic_lucide_chevron_down
     val Check = com.filmcamera.R.drawable.ic_lucide_check
     val Info = com.filmcamera.R.drawable.ic_lucide_info
     val Settings = com.filmcamera.R.drawable.ic_lucide_settings
@@ -103,6 +108,7 @@ object AppIcons {
     val Aperture = com.filmcamera.R.drawable.ic_lucide_aperture
     val Zap = com.filmcamera.R.drawable.ic_lucide_zap
     val Grid = com.filmcamera.R.drawable.ic_lucide_layout_grid
+    val Layers = com.filmcamera.R.drawable.ic_lucide_layers
 }
 
 /** One Lucide glyph, tinted. Size comes from [modifier] (default 22dp). */
@@ -197,7 +203,11 @@ fun IosToggle(
             .clip(RoundedCornerShape(50))
             .background(if (checked) accent else Color(0xFF39393D))
             .clickable { onChange(!checked) }
-            .semantics { contentDescription = description },
+            .semantics {
+                contentDescription = description
+                this.toggleableState = androidx.compose.ui.state.ToggleableState(checked)
+                role = Role.Switch
+            },
     ) {
         Box(
             modifier = Modifier
@@ -228,34 +238,41 @@ fun IosSegmented(
             .border(1.dp, GlassBorder, RoundedCornerShape(50))
             .semantics { contentDescription = description },
     ) {
-        val segW = maxWidth / options.size
+        val sel = selected.coerceIn(0, (options.size - 1).coerceAtLeast(0))
+        // Inset pill (4dp all around, lens-capsule language): the selected
+        // segment floats inside the track instead of bleeding to its edges.
+        val segW = (maxWidth - 8.dp) / options.size
         val offset by animateDpAsState(
-            targetValue = segW * selected,
+            targetValue = 4.dp + segW * sel,
             animationSpec = if (reduceMotion) tween(100) else spring(dampingRatio = 0.75f, stiffness = 320f),
             label = "segmentSlide",
         )
         Box(
             modifier = Modifier
-                .offset(x = offset)
+                .offset(x = offset, y = 4.dp)
                 .width(segW)
-                .height(48.dp)
+                .height(40.dp)
                 .clip(RoundedCornerShape(50))
                 .background(accent),
         )
-        Row(modifier = Modifier.matchParentSize()) {
+        Row(modifier = Modifier.matchParentSize().padding(horizontal = 4.dp)) {
             options.forEachIndexed { index, label ->
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
                         .clickable { onSelect(index) }
-                        .semantics { contentDescription = label },
+                        .semantics {
+                            contentDescription = label
+                            this.selected = index == sel
+                            role = Role.Tab
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = label,
                         style = FilmTokens.DataTextStyle,
-                        color = if (index == selected) Color.Black else Muted55,
+                        color = if (index == sel) Color.Black else Muted55,
                         maxLines = 1,
                         softWrap = false,
                     )

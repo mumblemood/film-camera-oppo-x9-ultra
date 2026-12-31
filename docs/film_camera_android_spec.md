@@ -167,7 +167,7 @@ val imageCapture = ImageCapture.Builder().setOutputFormat(OUTPUT_FORMAT_RAW).bui
 
 ### 6.2 Metadata the develop stage needs
 
-If you write DNG with `DngCreator`, the standard tags are filled from `CameraCharacteristics` and `CaptureResult`. Android recommends enabling the lens shading map for best DNG quality. [SRC] Request `STATISTICS_LENS_SHADING_MAP_MODE_ON`.
+If you write DNG with `DngCreator`, the standard tags are filled from `CameraCharacteristics` and `CaptureResult`. Android recommends enabling the lens shading map for best DNG quality. [SRC] Request `STATISTICS_LENS_SHADING_MAP_MODE_ON` together with a supported non-OFF `SHADING_MODE` (the map is identity when shading is OFF); the Camera2 controller saves the returned `STATISTICS_LENS_SHADING_CORRECTION_MAP` as a `.lsm` sidecar next to the DNG for the native develop stage.
 
 If you handle raw buffers yourself, you need:
 
@@ -189,7 +189,7 @@ Film has far more highlight latitude than a phone sensor, and the film shoulder 
 Run these steps in order, in float16 or float32:
 
 1. **Levels:** `lin = (raw - black[ch]) / (white - black[ch])` per CFA channel, using dynamic levels when present.
-2. **Lens shading:** apply the lens shading map (upsampled to sensor size) when `SENSOR_INFO_LENS_SHADING_APPLIED` is false. Otherwise apply only the residual map reported.
+2. **Lens shading:** apply the captured shading map (bilinearly upsampled over the active pixel array, per CFA channel [R, Geven, Godd, B]) to the raw mosaic after levels. Apply the reported map regardless of `SENSOR_INFO_LENS_SHADING_APPLIED`: it is the complete map when false and the residual map when true (Camera2 docs). [SRC]
 3. **Hot/defective pixels:** use the hot-pixel map or median correction.
 4. **Multi-frame merge** (v2+).
 5. **White balance:** default **as-shot** (AWB neutral point) [DECISION]. Make it a setting. A "film-honest" mode (fixed daylight WB, letting the film and print stage respond) is a later experiment. spektrafilm's own RAW importer offers as-shot, daylight, tungsten and custom white balance. [SRC]
@@ -259,7 +259,7 @@ Rules:
 ### 8.4 Exposure model [DECISION]
 
 - Film exposure compensation `film_ev` defaults to **0** (box speed), with an optional per-film default offset found during calibration.
-- The engine's highlights sit on the film and paper shoulders and do not hit 100% white or black by default. [SRC] For a finished JPEG, tune the scanner's **post-compression scale** and white/black points per film so diffuse white lands at a print-like level (start by targeting about 235–245 in 8-bit for a white reflector) and blacks are not crushed. Use *highlight boost* so clipped sensor highlights still glow into halation. These numbers are starting points. **[VERIFY visually per film.]**
+- The engine's highlights sit on the film and paper shoulders and do not hit 100% white or black by default. [SRC] For a finished JPEG, tune the scanner's **post-compression scale** and white/black points per film so diffuse white lands at a print-like level (start by targeting about 235–245 in 8-bit for a white reflector) and blacks are not crushed. Use *highlight boost* so clipped sensor highlights still glow into halation. These numbers are starting points. **[VERIFY visually per film.]** The runtime calibration follows this for Path N: paper white maps to sRGB 0.95 encoded (linear 0.890, ~242–243 8-bit) and paper black to sRGB 0.01 encoded, leaving highlight headroom below 255; Path P maps clear film to linear 1.0 so slide highlights clip honestly.
 - For Classic Chrome the white and black points are corrected automatically by the reference, so tune `film_ev` first, then the *pre-compression boost* and *post-compression scale*. [SRC]
 
 ---
@@ -480,7 +480,7 @@ The **edge-print label** echoes film rebate markings, for example `PORTRA 400 �
 ```
 
 - **Compare** (press and hold) shows the neutral develop of the same DNG without film. It proves the simulation is doing something.
-- **Re-develop as…** opens the film selector and renders the kept DNG on another stock as a new image (the original stays). This needs the DNG to be kept (section 10).
+- **Re-develop as…** opens the film/paper selector and renders the kept DNG over the current photo in place (same MediaStore URI, no duplicate photo in Roll) and remembers every applied slider/value per photo so re-opening the sheet shows what produced the current image. This needs the DNG to be kept (section 10).
 - **ⓘ** shows capture data (ISO, shutter, lens), film and paper, engine version and data-pack hash.
 
 #### S5: Settings
