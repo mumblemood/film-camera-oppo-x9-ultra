@@ -41,7 +41,7 @@ The camera app, the film engine and the look of the films are the original autho
 - **Hasselblad teleconverter:** with the optional converter from the Find X9 Ultra photography kit on the 70&nbsp;mm lens, tap **TC** at the end of the lens selector. You shoot at 300&nbsp;mm, and the upside-down image from the converter is turned the right way up. The other lenses are locked while TC is on, because the converter can cover them.
 - **Film picker with live previews:** tap the film name to see every film at once, as a grid or a list, applied to your current viewfinder image or to a test chart. The previews show colour and tone; grain and halation only appear in the developed photo.
 - **A clear copy of every photo:** each shot is also saved without film, in `Pictures/FilmCamera Clear`. Hold-to-compare in the viewer uses it, so comparing works even with *Keep RAW* turned off.
-- **Installs next to the original:** the fork has its own app ID (`com.filmcamera.x9ultra`), so you can keep both apps on one phone.
+- **Installs next to the original:** the fork has its own app IDs (`com.filmcamera.x9ultra`, and `com.filmcamera.x9ultra.debug` for test builds), so you can keep it and the original on one phone.
 - **Its own update check:** Settings → *Check for updates* looks for new builds of this fork, not of the original.
 
 ## Device support
@@ -175,9 +175,9 @@ There is no signed release of this fork yet, only debug builds. They are publish
 2. Sideload it on your phone (allow installs from your browser or file manager).
 3. Open the app, read the one-time introduction, and allow camera access when asked.
 
-To update, install a newer build over the old one. Your settings and photos stay. A future signed release will use a different key, so switching to it will probably mean uninstalling the debug build once.
+To update, install a newer test build over the old one. Your settings and photos stay.
 
-Debug builds currently appear as "Film Camera" on the home screen, the same name as the original app.
+Builds after `debug-26` are called **Film Camera X9 Test** on the home screen and are a separate app with their own data. They do not replace `debug-26` or older, which appear as "Film Camera", the same name as the original. Keep an old build installed if you want to carry its photos and settings over: the planned signed release, **Film Camera X9**, is designed to install over builds up to `debug-26` on Android 9 and later. Uninstalling an old build deletes its kept RAW files and settings.
 
 Photos are saved to `DCIM/FilmCamera`. If you enable *Keep RAW* in Settings, the DNG stays on your device, so you can re-develop any photo on another stock from the viewer.
 
@@ -214,7 +214,7 @@ If you don't want to build locally, run the **CI** workflow from the Actions tab
 
 </details>
 
-Debug builds are signed with the fixed test key in `app/debug.keystore`, so they install over each other. Release builds are signed with a keystore described by `keystore.properties` at the repository root (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`). The release workflow (`.github/workflows/release.yml`) creates it from GitHub Actions secrets, which each fork has to set up itself. **Never commit a release keystore.**
+Debug builds are signed with the fixed test key in `app/debug.keystore`, so they install over each other. Signed releases of this fork are made by hand with the **Release X9 (signed)** workflow; see [docs/RELEASE-X9.md](docs/RELEASE-X9.md). `release.yml` belongs to the original project and is not used here. **Never commit a release keystore.**
 
 Pure-Kotlin domain tests (no Android SDK needed):
 
