@@ -24,3 +24,5 @@ debug/
 
 # Fixed debug signing key (intentionally versioned, see app/build.gradle.kts)
 !app/debug.keystore
+# "debug/" above also matches the debug source set, which is real source
+!app/src/debug/

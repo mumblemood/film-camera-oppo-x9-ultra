@@ -1,0 +1,172 @@
+name: Release X9 (signed)
+
+# Signed release of this fork, started by hand (Actions > Release X9 > Run workflow, on master).
+# Publishes "x9-<upstream version>.<n>"; n counts up by itself. How it works, how the key is
+# kept and how to restore it: docs/RELEASE-X9.md.
+# release.yml is the original project's workflow (tags v*) and is left untouched for the sync.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-x9
+  cancel-in-progress: false
+
+env:
+  KEY_TAG: signing-key
+  KEY_FILE: film-camera-x9-signing-key.p12
+  KEY_ALIAS: x9
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Next version number
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BASE=$(grep -oP '^\s*versionName = "\K[^"]+' app/build.gradle.kts)
+          grep -Eq '^[0-9]+(\.[0-9]+){2}$' <<<"$BASE" || { echo "::error::Unexpected versionName '$BASE'"; exit 1; }
+          TAGS=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/x9-" --jq '.[].ref | sub("refs/tags/"; "")')
+          LAST=$(sed -n "s/^x9-${BASE//./\\.}\.\([0-9]\+\)$/\1/p" <<<"$TAGS" | sort -n | tail -n1)
+          N=$(( ${LAST:-0} + 1 ))
+          {
+            echo "X9_RELEASE=$N"
+            echo "VERSION=$BASE.$N"
+            echo "ANY_RELEASE=$([ -n "$TAGS" ] && echo yes || echo no)"
+          } >> "$GITHUB_ENV"
+          echo "Releasing $BASE.$N"
+
+      # The key is made here once, encrypted with RELEASE_KEY_PASSWORD, and kept in a draft
+      # release (visible to the repo owner only). It is never printed or stored in the repo.
+      - name: Load signing key (create it on the very first release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${#KEY_PASSWORD}" -lt 24 ]; then
+            echo "::error::Secret RELEASE_KEY_PASSWORD is missing or shorter than 24 characters (docs/RELEASE-X9.md)"; exit 1
+          fi
+          KEY="$RUNNER_TEMP/release.p12"
+          DRAFTS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.draft and .tag_name == \"$KEY_TAG\") | .assets[] | select(.name == \"$KEY_FILE\") | .id")
+          if [ -n "$DRAFTS" ]; then
+            [ "$(wc -l <<<"$DRAFTS")" = 1 ] || { echo "::error::More than one signing key draft found"; exit 1; }
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$DRAFTS" > "$KEY"
+          elif [ "$ANY_RELEASE" = yes ]; then
+            echo "::error::The signing key draft is gone. Restore it from the backup (docs/RELEASE-X9.md); a new key could not update installed apps."; exit 1
+          else
+            keytool -genkeypair -storetype PKCS12 -keystore "$KEY" -storepass:env KEY_PASSWORD \
+              -alias "$KEY_ALIAS" -keyalg RSA -keysize 4096 -validity 36500 -dname "CN=Film Camera X9"
+            cp "$KEY" "$RUNNER_TEMP/$KEY_FILE"
+            gh release create "$KEY_TAG" "$RUNNER_TEMP/$KEY_FILE" --repo "$GITHUB_REPOSITORY" --draft \
+              --title "Signing key - do not publish or delete" \
+              --notes "Encrypted signing key of Film Camera X9. Keep this draft and a copy of the file; see docs/RELEASE-X9.md."
+          fi
+          keytool -list -keystore "$KEY" -storepass:env KEY_PASSWORD -alias "$KEY_ALIAS" > /dev/null \
+            || { echo "::error::RELEASE_KEY_PASSWORD does not open the signing key"; exit 1; }
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-37.1 build-tools;37.0.0 platform-tools cmake;3.22.1"
+
+      - name: Set up Python 3.13 (bake toolchain)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Checkout pinned spektrafilm reference (bake only, never shipped)
+        uses: actions/checkout@v4
+        with:
+          repository: andreavolpato/spektrafilm
+          ref: 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc
+          path: ref-spektrafilm
+          persist-credentials: false
+
+      - name: Install bake runtime deps
+        run: pip install --quiet -r bake/requirements-bake.txt
+
+      # Same key as ci.yml, so this normally reuses the packs of the last CI run on master.
+      - name: Restore baked packs cache
+        id: packs
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/packs
+          key: film-packs-v4-${{ hashFiles('bake/bake_tables.py', 'bake/spektra_export.py', 'bake/validate_spektra.py', 'bake/validate.py', 'bake/requirements-bake.txt', 'app/src/main/java/com/filmcamera/domain/Film.kt', '.github/workflows/ci.yml', '.github/workflows/release.yml') }}-3bb2c2d2801
+
+      # The bake and test commands are taken from ci.yml, so films added upstream are
+      # included without keeping a second copy of the list here.
+      - name: Bake assets and run core tests (steps of ci.yml)
+        env:
+          PYTHONPATH: ref-spektrafilm/src
+          PACKS_CACHED: ${{ steps.packs.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          step() {
+            echo "::group::$1"
+            P="$1" yq -r '.jobs.build.steps[] | select((.name // "") | test("^" + strenv(P))) | .run' .github/workflows/ci.yml > "$RUNNER_TEMP/step.sh"
+            [ -s "$RUNNER_TEMP/step.sh" ] || { echo "::error::ci.yml has no step '$1'"; exit 1; }
+            bash -e "$RUNNER_TEMP/step.sh"
+            echo "::endgroup::"
+          }
+          step "Export Spektrafilm"
+          if [ "$PACKS_CACHED" != true ]; then step "Bake film packs"; fi
+          step "Bake digital-sim packs"
+          step "Verify Spektrafilm"
+          step "Verify film packs"
+          step "Core domain tests"
+
+      - name: Build release APK
+        run: ./gradlew :app:lintRelease assembleRelease --stacktrace
+
+      # Builds before the first release were signed with the public debug key. The signing
+      # lineage (APK signature v3) proves the hand-over to the new key, so Android 9+ installs
+      # the release as an update and keeps photos and settings. The old key gets no way back.
+      - name: Sign
+        env:
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          OLD=(--ks app/debug.keystore --ks-key-alias androiddebugkey --ks-pass pass:android)
+          NEW=(--ks "$RUNNER_TEMP/release.p12" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KEY_PASSWORD)
+          mkdir -p dist
+          APK="dist/FilmCameraX9-$VERSION.apk"
+          "$APKSIGNER" rotate --out "$RUNNER_TEMP/lineage" --old-signer "${OLD[@]}" --new-signer "${NEW[@]}"
+          "$APKSIGNER" sign --lineage "$RUNNER_TEMP/lineage" --rotation-min-sdk-version 28 --out "$APK" \
+            "${OLD[@]}" --next-signer "${NEW[@]}" app/build/outputs/apk/release/app-arm64-v8a-release-unsigned.apk
+          "$APKSIGNER" verify --min-sdk-version 28 --print-certs "$APK" | tee "$RUNNER_TEMP/certs"
+          grep -q "CN=Film Camera X9" "$RUNNER_TEMP/certs"
+          "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$APK" | tee "$RUNNER_TEMP/badging" | head -n 1
+          grep -q "name='com.filmcamera.x9ultra' .*versionName='$VERSION'" "$RUNNER_TEMP/badging"
+          grep -q "application-label:'Film Camera X9'" "$RUNNER_TEMP/badging"
+
+      - name: Remove signing key from runner
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.p12" "$RUNNER_TEMP/$KEY_FILE"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "x9-$VERSION" dist/*.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --latest --title "Film Camera X9 $VERSION" --generate-notes

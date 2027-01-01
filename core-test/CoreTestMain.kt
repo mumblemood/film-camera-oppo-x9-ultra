@@ -376,9 +376,22 @@ fun main() {
         AppVersion.parse(it) == null
     })
 
-    check("fork build numbers from version name and release tag",
-        ForkBuild.installed("1.3.50+24") == 24 && ForkBuild.installed("1.3.50") == 0 && ForkBuild.installed("1.3.50+x") == 0 &&
-            ForkBuild.fromTag("debug-24") == 24 && ForkBuild.fromTag("v1.3.50") == null && ForkBuild.fromTag("debug-24b") == null)
+    check("fork builds from version name and release tag",
+        ForkBuild.installed("1.3.50+24") == ForkBuild(false, listOf(24)) &&
+            ForkBuild.installed("1.3.50") == ForkBuild(false, listOf(0)) &&
+            ForkBuild.installed("1.3.50+x") == ForkBuild(false, listOf(0)) &&
+            ForkBuild.installed("1.3.50.2") == ForkBuild(true, listOf(1, 3, 50, 2)) &&
+            ForkBuild.fromTag("debug-24") == ForkBuild(false, listOf(24)) &&
+            ForkBuild.fromTag("debug-24")!!.label == "build 24" && ForkBuild.fromTag("x9-1.3.50.2")!!.label == "1.3.50.2" &&
+            ForkBuild.fromTag("x9-1.3.50.2") == ForkBuild(true, listOf(1, 3, 50, 2)) &&
+            listOf("v1.3.50", "debug-24b", "x9-1.3.50", "x9-", "signing-key").all { ForkBuild.fromTag(it) == null })
+    check("fork updates stay within their channel and compare numerically", run {
+        fun newer(tag: String, installed: String) = ForkBuild.fromTag(tag)!!.isNewerThan(ForkBuild.installed(installed))
+        newer("x9-1.3.50.2", "1.3.50.1") && newer("x9-1.3.50.10", "1.3.50.9") && newer("x9-1.4.0.1", "1.3.50.9") &&
+            !newer("x9-1.3.50.1", "1.3.50.1") && !newer("x9-1.3.50.9", "1.4.0.1") &&
+            newer("debug-25", "1.3.50+24") && !newer("debug-24", "1.3.50+24") &&
+            !newer("debug-99", "1.3.50.1") && !newer("x9-1.3.50.1", "1.3.50+24")
+    })
 
     println(if (failures == 0) "\nALL PASS" else "\n$failures FAILURES")
     exitProcess(if (failures == 0) 0 else 1)
