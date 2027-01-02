@@ -9,7 +9,7 @@
   <img alt="Platform: Android" src="https://img.shields.io/badge/platform-Android-F5B93A?style=flat-square&labelColor=123C3A">
   <img alt="Built for OPPO Find X9 Ultra" src="https://img.shields.io/badge/built%20for-OPPO%20Find%20X9%20Ultra-F5B93A?style=flat-square&labelColor=123C3A">
   <img alt="Four lenses" src="https://img.shields.io/badge/camera-four%20lenses-F5B93A?style=flat-square&labelColor=123C3A">
-  <img alt="Latest build" src="https://img.shields.io/github/v/release/mumblemood/film-camera-oppo-x9-ultra?include_prereleases&label=latest%20build&style=flat-square&color=F5B93A&labelColor=123C3A">
+  <img alt="Latest release" src="https://img.shields.io/github/v/release/mumblemood/film-camera-oppo-x9-ultra?label=release&style=flat-square&color=F5B93A&labelColor=123C3A">
   <img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL%203.0-F5B93A?style=flat-square&labelColor=123C3A">
 </p>
 
@@ -47,7 +47,7 @@ The camera app, the film engine and the look of the films are the original autho
 ## Device support
 
 > [!WARNING]
-> **This fork is made for the OPPO Find X9 Ultra. Every build so far is a debug build for testing.**
+> **This fork is made for the OPPO Find X9 Ultra.**
 >
 > All four lenses have been confirmed working on a real Find X9 Ultra in an early build. The teleconverter mode has not been tested with the actual converter yet.
 
@@ -169,15 +169,15 @@ The core film and paper responses are factorized film physics, validated pointwi
 
 ## Install
 
-There is no signed release of this fork yet, only debug builds. They are published automatically as pre-releases named `debug-<number>`.
-
-1. Open the [releases page](https://github.com/mumblemood/film-camera-oppo-x9-ultra/releases) and take the build with the highest number. Download `app-arm64-v8a-debug.apk`.
+1. Download the APK from the [latest release](https://github.com/mumblemood/film-camera-oppo-x9-ultra/releases/latest) (`FilmCameraX9-<version>.apk`).
 2. Sideload it on your phone (allow installs from your browser or file manager).
-3. Open the app, read the one-time introduction, and allow camera access when asked.
+3. Open **Film Camera X9**, read the one-time introduction, and allow camera access when asked.
 
-To update, install a newer test build over the old one. Your settings and photos stay.
+To update, install a newer release over the old one. Your settings and photos stay. *Settings > Check for updates* tells you when there is one.
 
-Builds after `debug-26` are called **Film Camera X9 Test** on the home screen and are a separate app with their own data. They do not replace `debug-26` or older, which appear as "Film Camera", the same name as the original. Keep an old build installed if you want to carry its photos and settings over: the planned signed release, **Film Camera X9**, is designed to install over builds up to `debug-26` on Android 9 and later. Uninstalling an old build deletes its kept RAW files and settings.
+**Coming from a debug build up to `debug-26`** (shown as "Film Camera", like the original)? On Android 9 and later, install the release over it and your settings and kept RAW files stay. Don't uninstall the old build first, that would delete them.
+
+Test builds are published automatically as pre-releases named `debug-<number>`. They install as a separate app, **Film Camera X9 Test**, with their own data.
 
 Photos are saved to `DCIM/FilmCamera`. If you enable *Keep RAW* in Settings, the DNG stays on your device, so you can re-develop any photo on another stock from the viewer.
 
